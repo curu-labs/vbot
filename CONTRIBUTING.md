@@ -4,8 +4,8 @@ Thank you for your interest in contributing to **VBot**! This document outlines 
 
 ## Prerequisites
 
-- **Go** `>= 1.24`
-- **Rust** `>= 1.85` (`cargo`, `rustfmt`, `clippy`)
+- **Go** `>= 1.26.2` (see [`cloud/go.mod`](cloud/go.mod))
+- **Rust** stable (`cargo`, `rustfmt`, `clippy`; matching the CI toolchain)
 - **Node.js** `>= 20.19` (or `>= 22.12`) and **pnpm** `10.x`
 - Platform dependencies for Tauri 2 (only needed when compiling the native desktop shell `vcoder-desktop` with `--features tauri-shell`):
   - **macOS**: Xcode Command Line Tools
@@ -14,29 +14,9 @@ Thank you for your interest in contributing to **VBot**! This document outlines 
 
 ## Local Development Setup
 
-1. Clone the repository and install frontend dependencies:
-   ```bash
-   git clone https://github.com/weank1984/VBot.git
-   cd VBot
-   pnpm install
-   ```
-2. Build the web workbench, Rust runner, and Go control plane:
-   ```bash
-   pnpm build
-   cargo build --manifest-path crates/Cargo.toml -p vcoder-runner
-   go -C cloud build -o bin/ ./cmd/...
-   ```
-3. Start a local development stack:
-   ```bash
-   cp .env.example .env
-   ./cloud/bin/bot-controld \
-     -addr 127.0.0.1:8787 \
-     -db ./data/vbot.sqlite \
-     -sandbox-driver local \
-     -sandbox-runner-bin ./crates/target/debug/vcoder-runner \
-     -web-dist ./apps/desktop-web/dist \
-     -dev-sso
-   ```
+Follow the [source setup in the README](README.md#从源码本地运行) to build the workbench, load local configuration, start the control plane, sign in, and configure a model. The same section includes the optional Tauri desktop command; install the platform dependencies above before using it.
+
+Use the checks below to validate your changes before submitting a pull request.
 
 ## Architectural Guardrails
 

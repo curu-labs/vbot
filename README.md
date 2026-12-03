@@ -3,76 +3,62 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/weank1984/VBot/actions/workflows/ci.yml/badge.svg)](https://github.com/weank1984/VBot/actions/workflows/ci.yml)
 
-**VBot** 是一个开源的 **Tauri 2 桌面 AI 工作台 + 端云同构 Rust 执行引擎 + 7×24 常驻云端 AI 同事（Persistent AI Teammates）平台**。
+**可自行部署的 AI 同事工作台，让 AI 参与代码开发、PR 评审和例行巡检。**
 
-它将多租户无状态 Go 控制面（`bot-controld`）、同构 Rust 工作区执行器（`vcoder-runner`）与原生 Tauri 桌面端（`vcoder-desktop` + `apps/desktop-web`）收敛在同一仓库内：你既可以让 AI 同事直接操作本机打开的代码目录，也可以交由每用户专属的持久云端电脑（Machine）在合上笔记本后继续 7×24 巡检、提 PR、查排障、跑浏览器与推送飞书审批。
+为 AI 配置岗位、记忆、工具权限和定时任务，在桌面或 Web 工作台中交办任务、查看结果并处理审批。任务可以在本机目录中执行，也可以交给云端工作区处理。VBot 面向希望管理自己的 AI 工作环境、把重复工作交给 AI 的开发者与小团队。
 
----
+[开始试用](#从源码本地运行) · [项目状态](#项目状态) · [架构与开发指南](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/weank1984/VBot/issues)
 
-## 核心特性
+## 可以用来做什么
 
-- **单一无状态控制内核 + 端云同构 Rust Runner**：模型推理、检查点持久化与权限网关集中在 Go 控制面；文件读写、多文件原子 Diff / Rewind、Git Worktree 隔离、PTY 终端与沙箱命令统一由 Rust `vcoder-runner` 在本机或云端 Machine 执行。
-- **持久 AI 同事（Persistent AI Teammates）**：
-  - 8 套开箱即用的声明式岗位模板（首席助理、SWE 研发工程师、PR 评审员、值班哨兵、Plane 项目管家、QA 走查员、提交守门员、飞书礼宾官）。
-  - 双层长期记忆（跨同事共享 `user_facts` + 岗位私有 `bot_memories`）与云端技能库（内置引导技能 + 自建 SOP 技能 + SHA-256 乐观锁一键撤销）。
-  - 5 段 Cron / 间隔例行任务（支持试跑 Dry Run）、`wait_for(timer | process_exit)` 事件自唤醒与 `no_update` 静默结束。
-  - 支持声明式 `BotSpec` JSON 导入导出与 `XXXX-XXXX` 8 位分享码跨用户一键克隆岗位。
-- **零密钥进沙箱的原生 SWE 与外部应用生态**：
-  - 所有 GitHub / Gitea Token、Streamable HTTP MCP 凭据与用户级 BYOK 模型密钥均在控制面经 **AES-256-GCM** 加密存储，**零明文进入云电脑或终端环境变量**。
-  - 原生 Git Worktree 代码隔离 + 单张 Diff 审批卡受控推送 `swe/*` 分支建 PR（`swe_propose_pr`），支持 PR 行级评审与历史未决线程复查关闭（`pr_fetch` / `pr_comment` / `pr_resolve_thread`）。
-  - 内置 8 款常用外部应用目录、OAuth 授权码 / GitHub 设备码登录与 DNS 重绑定 SSRF 防护。
-- **人工审批、飞书双向同步与云桌面接管**：
-  - 等待人工审批、提问或桌面接管时，会话状态序列化为 SQL `TurnCheckpoint` 并**立即释放 Goroutine 与并发槽位**。
-  - 支持全局待办收件箱在线微调命令参数放行（`allow_with_patch`）、飞书扫码建应用与双向幂等审批卡片同步、以及零重依赖 CDP 浏览器快照与 noVNC 人工接管续跑（`request_takeover`）。
+| 场景 | 交给 AI 的任务 | 你来确认的结果 |
+| :--- | :--- | :--- |
+| **代码开发** | 阅读仓库、修复问题，在独立 Git 工作树中修改代码并运行测试 | 审阅 Diff，批准后创建分支和 PR |
+| **PR 评审** | 分析变更、定位风险，复查尚未解决的评审意见 | 查看带文件与行号的分析，审批后回写评审意见 |
+| **例行巡检** | 按计划检查构建、日志或项目状态，整理异常与建议 | 查看报告和待办；无变化时可静默结束 |
 
----
+岗位模板提供首席助理、SWE 工程师、代码评审员、巡检值班员等起点。每位同事可维护岗位记忆与技能，也可向其他同事请教或移交任务。外部协作支持 GitHub/Gitea、MCP 应用与飞书；这些集成需要单独连接和授权，浏览器接管还需要部署云端浏览器服务。
 
-## 系统架构
+## 项目状态
 
-```text
-Tauri 2 Desktop (apps/desktop-web + crates/vcoder-desktop)                 Feishu / Webhooks
-  ├── 本地模式：内嵌本地 vcoder-runner 直接读写本机项目目录 ──┐                      │
-  └── 云端模式：同事花名册 / 全局待办收件箱 / 云桌面接管视图  │                      │
-                                │ WSS (单调 seq 事件流)       │                      ▼
-                                ▼                             ▼                HTTPS 回调
-              统一云端控制面：cloud/cmd/bot-controld (Go + SQLite/PostgreSQL + Redis)
-              [SWE Agent Loop + TurnCheckpoint + Bots/双层记忆/云端技能/调度/Vault/MCP]
-                                │                             ▲
-                                │ HTTP 供给指令                │ 出站 WSS (/ws/runner, 幂等执行)
-                                ▼                             │
-                      cloud/cmd/provisionerd ──启停/休眠──▶ 每用户持久云端 Machine (/workspace)
-                                                              ├── vcoder-runner (FS/Diff/Rewind/PTY/Worktree)
-                                                              └── vm-browserd (按需 CDP 浏览器 & Xvnc 接管)
-```
+**开发中，适合开发者从源码试用与参与贡献。** 仓库已包含工作台、任务控制、本地/云端执行、岗位、审批和定时任务等功能，目前重点完善故障恢复、定时任务可靠投递与日常使用体验。
 
-详细架构边界、模块职责与里程碑记录见 [架构与开发指南](docs/DEVELOPMENT.md)。
+- “7×24 常驻 AI 同事”和“1000+ 并发用户”是建设目标；长期运行可靠性、真实任务完成率和并发容量仍需验证。
+- 下方使用 **单机控制面 + SQLite + 本地进程执行器**，用于体验基本流程。云端持久工作区与多实例部署仍需完成存储、恢复和运维验收，部署清单应作为开发参考。
+- 定时任务的“试跑”会实际调用模型并执行工具，仍受权限与审批规则约束，并非无副作用模拟。
 
----
+功能迁移记录、后续工作与验收要求见[架构与开发指南](docs/DEVELOPMENT.md)。
 
-## 快速开始
+## 从源码本地运行
 
-### 环境要求
+先通过 Web 工作台体验，无需编译桌面窗口。以下命令适用于 macOS / Linux 的 Bash 或 Zsh，均在仓库根目录执行。
 
-- **Go** `>= 1.24`
-- **Rust** `>= 1.85`（Cargo）
-- **Node.js** `>= 20.19`（或 `>= 22.12`）与 **pnpm** `10.x`
+### 1. 准备环境并构建
 
-### 1. 安装依赖与构建前端 / Runner
+需要 **Go ≥ 1.26.2**（以 [go.mod](cloud/go.mod) 为准）、**Rust stable / Cargo**、**Node.js 20.19+ 或 22.12+**、**pnpm 10.x** 和 Git。运行任务还需要可用的 Anthropic 或 OpenAI 兼容模型服务及 API Key，模型费用由所选服务收取。
 
 ```bash
-pnpm install
+git clone https://github.com/weank1984/VBot.git
+cd VBot
+
+pnpm install --frozen-lockfile
 pnpm build
-
-cargo build --manifest-path crates/Cargo.toml -p vcoder-runner
-go -C cloud build -o bin/ ./cmd/...
+cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+go -C cloud build -o bin/bot-controld ./cmd/bot-controld
 ```
 
-### 2. 本地一键启动（SQLite + 本地沙箱驱动）
+### 2. 启动本地控制面
 
-复制环境变量模板并填入 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`（也可启动后在界面左下角「模型/管理」中配置个人 BYOK 密钥）：
+首次运行时复制配置模板；已有 `.env` 会保留。按本指南使用界面配置个人模型时，模板中的模型 API Key 可留空。
 
 ```bash
-cp .env.example .env
+test -f .env || cp .env.example .env
+mkdir -p data
+
+# 服务不会自动读取 .env，需将配置导出到当前终端。
+set -a
+. ./.env
+set +a
 
 ./cloud/bin/bot-controld \
   -addr 127.0.0.1:8787 \
@@ -83,57 +69,67 @@ cp .env.example .env
   -dev-sso
 ```
 
-浏览器访问 `http://127.0.0.1:8787` 即可打开 Web 工作台；或运行 `pnpm start:app -- --workspace /path/to/repo` 启动原生 Tauri 桌面客户端。
+保持该终端运行。示例配置与开发登录仅供本机试用；对外部署需要配置正式身份认证和独立密钥。本地进程执行器以当前用户权限运行，不提供容器级隔离。
 
-### 3. Docker Compose 集群化部署（PostgreSQL + Redis + Provisioner）
+### 3. 登录、配置模型并完成第一次任务
+
+1. 打开[本地开发登录入口](http://127.0.0.1:8787/auth/login?origin=http%3A%2F%2F127.0.0.1%3A8787)，登录后会回到 Web 工作台。
+2. 打开左下角 **「模型/管理」→「自定义模型 (BYOK)」**，选择服务类型、填写 API Key 和可用的默认模型，勾选 **「启用自定义模型」** 后保存。官方服务的 Base URL 可留空；自定义网关填写根地址，当前实现会追加 `/v1/messages` 或 `/v1/chat/completions`，不要重复填写 `/v1`。
+3. 选择花名册中的 **「首席助理」**，发送下面的只读任务；如需手动创建同事，可使用同名模板。首次连接会按需启动本地执行器。
+
+   > 请只读检查当前执行工作区：报告工作区路径，列出顶层文件与目录；如果为空，请如实说明。不要修改文件或安装依赖。
+
+看到实际工具执行记录与目录结果，即完成了第一轮基本验证。若岗位单独指定了模型，请确保它与所选服务兼容；未指定时使用个人默认模型。
+
+此启动方式的工作区默认位于系统临时目录下的 `vcoder-cloud-sandboxes/<machine_id>`，并不是克隆下来的 VBot 仓库，也不应作为重要数据的长期存储位置。操作自己的项目目录需要配置桌面端的本地执行器，开发入口见下方说明。
+
+<details>
+<summary>开发者可选：启动 Tauri 桌面工作台</summary>
+
+先安装[桌面端平台依赖](CONTRIBUTING.md#prerequisites)，保持控制面运行，再在仓库根目录打开另一个终端。将路径替换为要操作的项目目录：
 
 ```bash
-docker build -f deploy/machine.Dockerfile -t vbot-machine:latest .
-docker compose -f deploy/docker-compose.yml up --build
+pnpm start:app -- \
+  --cloud-url http://127.0.0.1:8787 \
+  --workspace /absolute/path/to/repo
 ```
 
----
+该命令会构建前端和 Tauri 宿主后启动窗口。当前桌面端还需要有效的控制面访问令牌：在「云端控制面连接」中填写服务地址与令牌，点击「保存并连接」，并确认已选中本地执行器。桌面 SSO 与内嵌执行器的认证衔接尚需完善，首次体验建议先使用上面的 Web 流程。模块说明见 [Rust 工作区文档](crates/README.md)。
 
-## 目录结构
+</details>
 
-| 目录 | 说明 |
+## 本地与云端如何协作
+
+```text
+桌面 / Web 工作台 / 飞书
+            │ 任务、审批、结果
+            ▼
+      Go 控制面 ────────── 模型服务与外部应用
+      会话、岗位、记忆、调度、凭据
+            │ 工具调用
+            ├── 本地 Rust Runner → 本机项目目录
+            └── 云端 Rust Runner → 云端工作区
+```
+
+**本地与云端指的是工具执行位置。** 两种模式都由控制面组织任务并请求模型，控制面可以自行部署。本地执行时，任务使用的代码片段、工具输出等上下文仍会传到控制面和配置的模型服务；数据处理范围取决于你的部署与模型配置。
+
+桌面端采用 **Tauri 2 + React WebView**，工具执行统一使用 **Rust Runner**。云端部署还需要配置机器供给与工作区存储；[Compose 示例](deploy/docker-compose.yml)和 [Kubernetes 清单](cloud/deploy/k8s/agent-core-stack.yaml)供开发者参考，完整边界见[架构与开发指南](docs/DEVELOPMENT.md)。
+
+## 文档与开发
+
+| 想了解什么 | 从这里开始 |
 | :--- | :--- |
-| [`apps/desktop-web`](apps/desktop-web/README.md) | React + Vite + Tailwind CSS v4 工作台界面（同事花名册、待办收件箱、岗位抽屉、云桌面接管、BYOK/管理面板） |
-| [`packages`](packages/README.md) | 通用对话渲染与前端协议类型底座（`@vcoder/shared`、`@vcoder/ui`） |
-| [`crates`](crates/README.md) | Rust Cargo Workspace：`vcoder-desktop`（Tauri 2 宿主）与 `vcoder-runner` 等同构执行库 |
-| [`cloud`](cloud/README.md) | Go 云端服务：`bot-controld`（控制面）、`provisionerd`（容器供给守护）、`vm-browserd`（CDP 浏览器与接管守护） |
-| [`deploy`](deploy/README.md) | 持久云电脑 `machine.Dockerfile`、`docker-compose.yml` 与 Kubernetes 部署清单 |
-| [`specs/agent-rpc`](specs/agent-rpc/README.md) | 客户端 ↔ 控制面 ↔ Runner JSON-RPC 2.0 协议契约与黄金测试样本 |
-| [`docs`](docs/DEVELOPMENT.md) | 架构与开发指南及技术调研报告 |
+| 开发环境、测试与提交规范 | [贡献指南](CONTRIBUTING.md) |
+| 产品边界、架构、迁移记录与后续计划 | [架构与开发指南](docs/DEVELOPMENT.md) |
+| 控制面与云端服务 | [Cloud 文档](cloud/README.md) |
+| 桌面界面与 Rust 执行器 | [前端工作台](apps/desktop-web/README.md) · [Rust 工作区](crates/README.md) |
+| 客户端、控制面与执行器之间的协议 | [Agent RPC 契约](specs/agent-rpc/README.md) |
+| 共享 UI 的上游与同步规则 | [Packages 文档](packages/README.md) |
 
----
+## 参与贡献
 
-## 开发与测试门禁
+欢迎通过 [Issue](https://github.com/weank1984/VBot/issues) 报告问题或讨论需求，通过 Pull Request 贡献改进。反馈运行问题时，请附上系统环境、启动方式、复现步骤与脱敏日志。
 
-```bash
-# 前端只读镜像校验、TypeScript 类型检查与构建
-pnpm check:ui-sync
-pnpm typecheck
-pnpm build
+提交改动前请阅读[贡献指南](CONTRIBUTING.md)和[行为准则](CODE_OF_CONDUCT.md)。安全漏洞请按[安全策略](SECURITY.md)报告。
 
-# Rust 全工作区单测与 Tauri 宿主特性检查
-cargo test --locked --workspace --manifest-path crates/Cargo.toml
-cargo check --locked --manifest-path crates/Cargo.toml -p vcoder-desktop --features tauri-shell,custom-protocol
-
-# Go 控制面全包竞态测试（含端到端测试）
-go -C cloud test -count=1 -race ./...
-```
-
----
-
-## 参与贡献与安全
-
-欢迎提交 Issue 与 Pull Request！动手前请先阅读：
-
-- [贡献指南 (CONTRIBUTING.md)](CONTRIBUTING.md)
-- [行为准则 (CODE_OF_CONDUCT.md)](CODE_OF_CONDUCT.md)
-- [安全策略与漏洞报告 (SECURITY.md)](SECURITY.md)
-
-## 开源许可
-
-本项目基于 [MIT License](LICENSE) 开源。
+VBot 基于 [MIT License](LICENSE) 开源。
