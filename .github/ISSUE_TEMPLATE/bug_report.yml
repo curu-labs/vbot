@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a reproducible bug in VBot Desktop, Runner, or Cloud Control Plane
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options:
+        - Cloud Control Plane (cloud/)
+        - Rust Runner / Sandbox (crates/vcoder-runner)
+        - Tauri Desktop Shell (crates/vcoder-desktop)
+        - Desktop Web UI (apps/desktop-web)
+        - Deployment / Docker / K8s (deploy/)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug vs. expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start bot-controld with ...
+        2. Trigger ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "macOS 15 / Ubuntu 24.04, Go 1.24, Rust 1.85"

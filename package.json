@@ -1,0 +1,51 @@
+{
+  "name": "vbot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "VBot Tauri Desktop Workbench, Homogeneous Runner & Cloud AI Teammates",
+  "license": "MIT",
+  "homepage": "https://github.com/weank1984/VBot#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/weank1984/VBot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/weank1984/VBot/issues"
+  },
+  "scripts": {
+    "sync:ui": "node scripts/sync-ui.mjs",
+    "check:ui-sync": "node scripts/sync-ui.mjs --check",
+    "build": "pnpm check:ui-sync && pnpm -C apps/desktop-web build",
+    "typecheck": "pnpm check:ui-sync && pnpm -C apps/desktop-web typecheck",
+    "dev:web": "pnpm -C apps/desktop-web dev",
+    "build:app": "node scripts/tauri-desktop.mjs build",
+    "dev:app": "node scripts/tauri-desktop.mjs dev",
+    "start:app": "node scripts/tauri-desktop.mjs start"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@tauri-apps/cli": "^2.12.6",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.7",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "tailwindcss": "^4.1.0",
+    "typescript": "~5.9.3"
+  },
+  "packageManager": "pnpm@10.22.0",
+  "engines": {
+    "node": ">=20.19.0 || >=22.12.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ],
+    "overrides": {
+      "react": "19.2.3",
+      "react-dom": "19.2.3",
+      "@types/react": "19.2.7",
+      "@types/react-dom": "19.2.7"
+    }
+  }
+}

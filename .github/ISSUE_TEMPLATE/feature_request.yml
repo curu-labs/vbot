@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose an enhancement, new AI teammate capability, or integration
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Sketch how this should work across UI, Control Plane, and/or Runner.
+    validations:
+      required: true

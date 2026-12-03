@@ -1,0 +1,358 @@
+/* 封装可复用的多属性组件样式 */
+@layer components {};
+
+/* 第三方库覆写：传统 CSS 库 / 运行时 DOM，保持低于工具类，业务侧仍可覆盖 */
+@layer components {
+  /* Shiki 代码块内部节点覆盖：Shiki 以内联 style 输出配色，只能靠 !important 覆盖（非层级问题） */
+  .vc-shiki-host pre {
+    margin: 0 !important;
+    padding: 2px 10px 10px !important;
+    background: transparent !important;
+    overflow-x: auto;
+  }
+
+  .vc-shiki-host code {
+    font-family: var(--vc-font-mono) !important;
+    font-size: 12px !important;
+    line-height: 1.55 !important;
+    background: transparent !important;
+  }
+
+  .vc-shiki-host .shiki {
+    background-color: transparent !important;
+  }
+
+  /* xterm 终端容器适配：xterm.css 由宿主入口以 layer(base) 引入，此处覆盖才能生效 */
+  .vc-xterm-host .xterm {
+    height: 100%;
+    padding: 6px 8px;
+  }
+}
+
+/* 第三方库覆写：Tailwind 生态组件 */
+/* Streamdown */
+.vc-markdown {
+  --vc-markdown-line-height: 1.625;
+  line-height: var(--vc-markdown-line-height);
+  color: var(--vc-foreground);
+  font-family: var(--vc-font-sans);
+  font-size: 13.5px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vc-markdown > :first-child {
+  margin-top: 0;
+}
+
+.vc-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.vc-markdown :where(h1, h2, h3, h4, h5, h6) {
+  margin-top: 16px;
+  margin-bottom: 6px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.vc-markdown :where(h1, h2, h3, h4, h5, h6):first-child {
+  margin-top: 0;
+}
+
+.vc-markdown h1 { font-size: 1.22em; }
+.vc-markdown h2 { font-size: 1.14em; }
+.vc-markdown h3 { font-size: 1.07em; }
+
+.vc-markdown p {
+  margin-bottom: 10px;
+}
+
+.vc-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.vc-markdown p + :where(ul, ol) {
+  margin-top: -4px;
+}
+
+.vc-markdown :where(ul, ol) {
+  margin-bottom: 10px;
+  padding-left: 20px;
+}
+
+.vc-markdown ul { list-style-type: disc; }
+.vc-markdown ol { list-style-type: decimal; }
+
+.vc-markdown :where(ul, ol) > li::marker {
+  font-weight: 600;
+}
+
+.vc-markdown li {
+  margin-bottom: 3px;
+  padding-left: 4px;
+}
+
+.vc-markdown li:last-child {
+  margin-bottom: 0;
+}
+
+.vc-markdown li > p {
+  margin: 0;
+}
+
+.vc-markdown li > p + p {
+  margin-top: 6px;
+}
+
+.vc-markdown li > :where(ul, ol) {
+  margin-top: 3px;
+  margin-bottom: 3px;
+}
+
+.vc-markdown li:has(> input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -20px;
+}
+
+.vc-markdown input[type="checkbox"] {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border: 1.5px solid var(--vc-border);
+  border-radius: 3px;
+  margin-right: 8px;
+  vertical-align: middle;
+  cursor: default;
+  position: relative;
+}
+
+.vc-markdown input[type="checkbox"]:checked {
+  background: var(--vc-secondary);
+  border-color: var(--vc-border);
+}
+
+.vc-markdown input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  color: var(--vc-foreground);
+  width: 7px;
+  height: 4px;
+  top: 3px;
+  left: 2.5px;
+  border-left: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+}
+
+.vc-markdown blockquote {
+  margin: 10px 0;
+  padding: 3px 0 3px 12px;
+  color: var(--vc-secondary-foreground);
+  border-left: 2.5px solid var(--vc-border);
+  font-style: italic;
+}
+
+.vc-markdown blockquote p {
+  margin: 0;
+}
+
+.vc-markdown table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10px 0;
+  font-size: 13px;
+}
+
+.vc-markdown :where(th, td) {
+  padding: 6px 8px;
+  border: 1px solid var(--vc-border);
+}
+
+.vc-markdown th {
+  background-color: var(--vc-accent);
+  font-weight: 600;
+  text-align: left;
+}
+
+.vc-markdown tr:nth-child(2n) {
+  background-color: color-mix(in srgb, var(--vc-foreground) 3%, transparent);
+}
+
+.vc-markdown hr {
+  height: 1px;
+  margin: 14px 0;
+  background-color: var(--vc-border);
+  border: 0;
+}
+
+.vc-markdown details {
+  margin: 12px 0;
+  border: 1px solid var(--vc-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.vc-markdown details summary {
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--vc-foreground) 3%, transparent);
+  cursor: pointer;
+  font-weight: 500;
+  user-select: none;
+}
+
+.vc-markdown details summary:hover {
+  background: var(--vc-accent);
+}
+
+.vc-markdown details[open] summary {
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.vc-markdown details > *:not(summary) {
+  padding: 8px 10px;
+}
+
+.vc-markdown strong,
+.vc-markdown [data-streamdown="strong"] {
+  font-weight: 600;
+}
+
+/* Streamdown 以内联 style 设置 max-height，只能用 !important 覆盖（非层级问题） */
+.vc-markdown [data-streamdown="table-wrapper"] > div {
+  max-height: none !important;
+}
+
+.vc-markdown [data-sd-animate] {
+  animation: riseIn 150ms ease both;
+}
+
+/* 仅主助手与子代理正文启用；在 @layer 外覆盖 Streamdown 内部工具类。 */
+.vc-chat-markdown {
+  line-height: 1.5;
+}
+
+.vc-chat-markdown > :is([data-streamdown="heading-1"], [data-streamdown="heading-2"], [data-streamdown="heading-3"]) {
+  line-height: normal;
+  margin-block: 1.5em 0.875em;
+}
+
+.vc-chat-markdown > [data-streamdown="heading-1"] { font-size: 1.54em; }
+.vc-chat-markdown > [data-streamdown="heading-2"] { font-size: 1.23em; }
+.vc-chat-markdown > [data-streamdown="heading-3"] { font-size: 1em; }
+
+.vc-chat-markdown > p,
+.vc-chat-markdown [data-streamdown="blockquote"] p {
+  margin-block-start: 0;
+  margin-block-end: 16px;
+}
+
+.vc-chat-markdown :is([data-streamdown="unordered-list"], [data-streamdown="ordered-list"]) {
+  padding-inline-start: var(--vc-list-indent);
+  list-style-position: outside;
+}
+
+.vc-chat-markdown [data-streamdown="unordered-list"] { --vc-list-indent: 24px; }
+.vc-chat-markdown [data-streamdown="ordered-list"] { --vc-list-indent: 28px; }
+
+.vc-chat-markdown > :is([data-streamdown="unordered-list"], [data-streamdown="ordered-list"]) {
+  margin-block: 1em;
+}
+
+/* 同层的 .vc-markdown li:last-child 不应清除聊天正文的末项间距。 */
+.vc-markdown.vc-chat-markdown [data-streamdown="list-item"] {
+  margin-block: 4px;
+  padding: 0;
+}
+
+.vc-chat-markdown [data-streamdown="list-item"] > :is([data-streamdown="unordered-list"], [data-streamdown="ordered-list"]) {
+  margin-block-start: 0;
+  margin-block-end: 0;
+}
+
+.vc-chat-markdown [data-streamdown="list-item"]:has(> input[type="checkbox"]),
+.vc-chat-markdown [data-streamdown="list-item"]:has(> p > input[type="checkbox"]) {
+  list-style-type: none;
+  margin-inline-start: calc(4px - var(--vc-list-indent));
+}
+
+.vc-chat-markdown [data-streamdown="blockquote"] {
+  margin-block: 0;
+  padding-inline: 10px 16px;
+  padding-block: 0;
+  color: inherit;
+  font-style: normal;
+  border: 0;
+  border-inline-start: 5px solid var(--vc-border);
+  border-radius: 2px;
+  background: var(--vc-secondary);
+}
+
+.vc-chat-markdown > [data-streamdown="blockquote"] + [data-streamdown="blockquote"] {
+  margin-block-start: 8px;
+}
+
+.vc-chat-markdown [data-streamdown="blockquote"] p:last-child {
+  margin-block-end: 0;
+}
+
+/* 保持首尾重置的权重高于上面的单个元素排版规则。 */
+.vc-markdown.vc-chat-markdown > :where(
+  p,
+  [data-streamdown="heading-1"],
+  [data-streamdown="heading-2"],
+  [data-streamdown="heading-3"],
+  [data-streamdown="unordered-list"],
+  [data-streamdown="ordered-list"],
+  [data-streamdown="blockquote"]
+) {
+  &:first-child {
+    margin-block-start: 0;
+  }
+  &:last-child {
+    margin-block-end: 0;
+  }
+}
+
+.vc-chat-markdown :where(
+  [data-streamdown="table-wrapper"], [data-slot="code-block"], [data-slot="mermaid-wrapper"], [data-slot="file-path-block"]
+) {
+  line-height: var(--vc-markdown-line-height);
+}
+
+.vc-chat-markdown [data-slot="inline-code"]:not([data-variant]) {
+  margin-inline: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  font-size: 0.846em;
+  font-weight: 400;
+  line-height: calc(1.5em / 0.846);
+  color: var(--vc-muted-foreground);
+  background: var(--vc-muted);
+}
+
+.vc-chat-markdown [data-streamdown="table-wrapper"] {
+  border-width: 0;
+  padding: 0;
+}
+
+/* Streamdown table-wrapper 自带 my-4 flex flex-col gap-2 p-2 等 */
+.vc-markdown [data-streamdown="table-wrapper"] {
+  margin: 0 0 10px;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.vc-markdown [data-streamdown="table-wrapper"] table {
+  margin: 0;
+}
+
+/* Streamdown img 自带 max-w-full rounded-lg */
+.vc-markdown img {
+  max-width: 100%;
+  border-radius: 6px;
+  border: 1px solid var(--vc-border);
+  margin: 8px 0;
+}

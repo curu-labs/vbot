@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: vbot
+      POSTGRES_PASSWORD: vbot_dev_password
+      POSTGRES_DB: vbot
+    volumes:
+      - vbot_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vbot"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  provisionerd:
+    build:
+      context: ../cloud
+      dockerfile_inline: |
+        FROM golang:1.24-alpine AS build
+        WORKDIR /src
+        COPY . .
+        RUN go build -o /provisionerd ./cmd/provisionerd
+        FROM docker:27-cli
+        COPY --from=build /provisionerd /usr/local/bin/provisionerd
+        ENTRYPOINT ["provisionerd"]
+    environment:
+      PROVISIONER_TOKEN: ${PROVISIONER_TOKEN:-vbot-internal-prov-token}
+      HOST_MACHINES_DIR: ${HOST_MACHINES_DIR:-/tmp/vbot-machines}
+      VBOT_MACHINE_IMAGE: ${VBOT_MACHINE_IMAGE:-vbot-machine:latest}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOST_MACHINES_DIR:-/tmp/vbot-machines}:${HOST_MACHINES_DIR:-/tmp/vbot-machines}
+
+  bot-controld:
+    build:
+      context: ../cloud
+      dockerfile_inline: |
+        FROM golang:1.24-alpine AS build
+        WORKDIR /src
+        COPY . .
+        RUN go build -o /bot-controld ./cmd/bot-controld
+        FROM alpine:3.20
+        RUN apk add --no-install-recommends ca-certificates
+        COPY --from=build /bot-controld /usr/local/bin/bot-controld
+        ENTRYPOINT ["bot-controld"]
+    ports:
+      - "8787:8787"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      provisionerd:
+        condition: service_started
+    environment:
+      VCODER_PG_DSN: postgres://vbot:vbot_dev_password@postgres:5432/vbot?sslmode=disable
+      VCODER_REDIS_ADDR: redis:6379
+      VCODER_JWT_SECRET: ${VCODER_JWT_SECRET:-change-me-in-production}
+      VCODER_MASTER_KEY: ${VCODER_MASTER_KEY:-change-me-vault-master-key}
+      VCODER_SANDBOX_DRIVER: provisioner
+      VCODER_PROVISIONER_URL: http://provisionerd:8795
+      VCODER_PROVISIONER_TOKEN: ${PROVISIONER_TOKEN:-vbot-internal-prov-token}
+      VCODER_SANDBOX_WS_URL: ws://host.docker.internal:8787/ws/runner
+      VCODER_LLM_BASE_URL: ${VCODER_LLM_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+volumes:
+  vbot_pgdata:

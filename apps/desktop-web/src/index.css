@@ -1,0 +1,4 @@
+@import '@vcoder/ui/styles/globals.css';
+@import '@xterm/xterm/css/xterm.css' layer(base);
+@source './**/*.{ts,tsx}';
+@source '../../../packages/ui/src/**/*.{ts,tsx}';

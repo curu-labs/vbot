@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@vcoder/agent-core/models": ["./packages/core-contracts/src/models/index.ts"],
+      "@vcoder/agent-core/permissions": ["./packages/core-contracts/src/permissions/index.ts"],
+      "@vcoder/agent-core/runtime": ["./packages/core-contracts/src/runtime/index.ts"],
+      "@vcoder/agent-core/sdk": ["./packages/core-contracts/src/sdk/index.ts"],
+      "@vcoder/agent-core/tools/catalog": ["./packages/core-contracts/src/tools/catalog.ts"],
+      "@vcoder/agent-core/types": ["./packages/core-contracts/src/types/index.ts"],
+      "@vcoder/shared": ["./packages/shared/src/index.ts"],
+      "@vcoder/shared/permissions": ["./packages/shared/src/permissions.ts"],
+      "@vcoder/shared/rpc": ["./packages/shared/src/rpc/index.ts"],
+      "@vcoder/ui": ["./packages/ui/src/index.ts"],
+      "@vcoder/ui/*": ["./packages/ui/src/*"]
+    },
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "erasableSyntaxOnly": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedSideEffectImports": true
+  }
+}
