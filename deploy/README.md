@@ -1,9 +1,8 @@
-# Deployment & Machine Image (`deploy/`)
+# Local Dev Deployment & Reference Manifests (`deploy/`)
 
-统一维护云端控制面编排、持久 Machine 镜像构建与生产集群部署清单。
+本目录保留供 `vbot` 仓库本地源码联调使用的容器构建与编排参考：
 
-## 规划内容
+- `machine.Dockerfile`：基于本地源码上下文构建持久云工作区测试镜像（内置 `vcoder-runner`、`vm-browserd` 与按需拉起的 TigerVNC + `xfwm4` + Chromium）。
+- `docker-compose.yml`：基于本地源码直接编译拉起 `bot-controld` + PostgreSQL + Redis + `provisionerd` 联调环境。
 
-- `machine.Dockerfile`：基于 Debian 13 构建每用户持久云端电脑镜像，内置静态编译的 `vcoder-runner`（主执行器）、`vm-browserd`（CDP 浏览器与桌面守护）及按需启动的 TigerVNC + `xfwm4` + Chromium。
-- `docker-compose.yml`：单机一键拉起 `bot-controld` + PostgreSQL + Redis + `provisionerd` 开发与私有化环境。
-- `k8s/`：面向 1000+ 并发用户的多 Pod 控制面、网络出口策略（沙箱禁直连内网控制库）与 Sandbox VM 资源配额清单。
+> **独立自托管与生产部署**：不依赖本地源码工作区的独立镜像构建、预构建镜像 Compose 栈与生产集群清单统一维护在 **[curu-labs/vbot-deploy](https://github.com/curu-labs/vbot-deploy)**。

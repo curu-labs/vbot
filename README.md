@@ -109,7 +109,7 @@ pnpm start:app -- \
 
 **本地与云端指的是工具执行位置。** 两种模式都由控制面组织任务并请求模型，控制面可以自行部署。本地执行时，任务使用的代码片段、工具输出等上下文仍会传到控制面和配置的模型服务；数据处理范围取决于你的部署与模型配置。
 
-桌面端采用 **Tauri 2 + React WebView**，工具执行统一使用 **Rust Runner**。云端部署还需要配置机器供给与工作区存储；[Compose 示例](deploy/docker-compose.yml)和 [Kubernetes 清单](cloud/deploy/k8s/agent-core-stack.yaml)供开发者参考，完整边界见[架构与开发指南](docs/DEVELOPMENT.md)。
+桌面端采用 **Tauri 2 + React WebView**，工具执行统一使用 **Rust Runner**。云端部署还需要配置机器供给与工作区存储；本仓内的 [Compose 示例](deploy/docker-compose.yml)与 [Kubernetes 清单](cloud/deploy/k8s/agent-core-stack.yaml)用于本地源码联调参考，独立镜像构建与自托管部署清单见 **[vbot-deploy](https://github.com/curu-labs/vbot-deploy)**，完整边界见[架构与开发指南](docs/DEVELOPMENT.md)。
 
 ## 文档与开发
 
@@ -121,6 +121,8 @@ pnpm start:app -- \
 | 桌面界面与 Rust 执行器 | [前端工作台](apps/desktop-web/README.md) · [Rust 工作区](crates/README.md) |
 | 客户端、控制面与执行器之间的协议 | [Agent RPC 契约](specs/agent-rpc/README.md) |
 | 共享 UI 的上游与同步规则 | [Packages 文档](packages/README.md) |
+| 官方与社区岗位模板、可复用技能库 | [vbot-hub](https://github.com/curu-labs/vbot-hub) |
+| 云工作区镜像构建与独立自托管部署 | [vbot-deploy](https://github.com/curu-labs/vbot-deploy) |
 
 ## 参与贡献
 
