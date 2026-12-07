@@ -27,15 +27,25 @@ jobs:
       - run: pnpm build
 
   rust:
-    name: Rust Workspace Tests
+    name: Rust Workspace & Tauri Host
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates
       - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
+      - name: Check Tauri native host features
+        run: |
+          mkdir -p apps/desktop-web/dist
+          test -f apps/desktop-web/dist/index.html || printf '<!doctype html><html></html>\n' > apps/desktop-web/dist/index.html
+          cargo check --locked --manifest-path crates/Cargo.toml -p vcoder-desktop --features tauri-shell,custom-protocol
 
   cloud-go:
     name: Go Control Plane (-race)
@@ -48,7 +58,7 @@ jobs:
           workspaces: crates
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24.x"
+          go-version-file: cloud/go.mod
           cache-dependency-path: cloud/go.sum
       - name: Build vcoder-runner for E2E tests
         run: cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner

@@ -11,12 +11,44 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/weank1984/VBot/cloud/internal/sandboxpool"
 )
 
 var validContainerIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,62}$`)
+
+// normalizeDockerCPUs converts Kubernetes CPU quantities (`2000m`, `500m`, `2`, `1.5`)
+// into valid Docker `--cpus` decimal core strings (`2`, `0.5`, `2`, `1.5`).
+func normalizeDockerCPUs(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if milli, ok := strings.CutSuffix(s, "m"); ok {
+		v, err := strconv.ParseFloat(strings.TrimSpace(milli), 64)
+		if err != nil || v <= 0 {
+			return "", fmt.Errorf("invalid millicore cpu limit %q", raw)
+		}
+		return strconv.FormatFloat(v/1000.0, 'f', -1, 64), nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 {
+		return "", fmt.Errorf("invalid cpu limit %q", raw)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64), nil
+}
+
+// normalizeDockerMemory converts Kubernetes binary memory quantities (`2Gi`, `512Mi`, `1024Ki`)
+// into Docker `--memory` flags (`2g`, `512m`, `1024k`).
+func normalizeDockerMemory(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(s, "i"))
+}
 
 func main() {
 	addr := flag.String("addr", ":8795", "HTTP listen address for provisionerd")
@@ -51,40 +83,62 @@ func main() {
 			return fmt.Errorf("invalid sandbox_id %q", spec.SandboxID)
 		}
 		hostWS := filepath.Join(*machinesDir, spec.SandboxID, "workspace")
-		if err := os.MkdirAll(hostWS, 0o755); err != nil {
+		if err := os.MkdirAll(hostWS, 0o777); err != nil {
 			return err
 		}
+		_ = os.Chmod(hostWS, 0o777)
+		_ = os.Chown(hostWS, 1000, 1000)
+
 		img := strings.TrimSpace(spec.Image)
 		if img == "" {
 			img = *defaultImage
 		}
 
-		// If container already exists (hibernated via `docker stop`), start it with preserved volume!
-		inspectCmd := exec.Command(*dockerBin, "inspect", "--format", "{{.State.Running}}", spec.SandboxID)
+		// If container already exists (hibernated via `docker stop`), start it with preserved volume
+		// unless a freshly rotated `VCODER_DEVICE_TOKEN` requires recreating the container around `hostWS`.
+		inspectCmd := exec.Command(*dockerBin, "inspect", "--format", "{{.State.Running}}|{{range .Config.Env}}{{println .}}{{end}}", spec.SandboxID)
 		if out, err := inspectCmd.CombinedOutput(); err == nil {
-			if strings.TrimSpace(string(out)) == "true" {
+			parts := strings.SplitN(string(out), "|", 2)
+			running := strings.TrimSpace(parts[0]) == "true"
+			var existingToken string
+			if len(parts) == 2 {
+				for _, line := range strings.Split(parts[1], "\n") {
+					if after, ok := strings.CutPrefix(strings.TrimSpace(line), "VCODER_DEVICE_TOKEN="); ok {
+						existingToken = after
+						break
+					}
+				}
+			}
+			tokenStale := spec.DeviceToken != "" && existingToken != spec.DeviceToken
+			if running && !tokenStale {
 				return nil
 			}
-			if startOut, serr := exec.Command(*dockerBin, "start", spec.SandboxID).CombinedOutput(); serr != nil {
-				return fmt.Errorf("docker start %s: %w (%s)", spec.SandboxID, serr, strings.TrimSpace(string(startOut)))
+			if !tokenStale {
+				if startOut, serr := exec.Command(*dockerBin, "start", spec.SandboxID).CombinedOutput(); serr != nil {
+					return fmt.Errorf("docker start %s: %w (%s)", spec.SandboxID, serr, strings.TrimSpace(string(startOut)))
+				}
+				return nil
 			}
-			return nil
+			_, _ = exec.Command(*dockerBin, "rm", "-f", spec.SandboxID).CombinedOutput()
 		}
 
 		args := []string{
 			"run", "-d",
 			"--name", spec.SandboxID,
 			"--security-opt", "no-new-privileges",
+			"--add-host=host.docker.internal:host-gateway",
 			"-v", hostWS + ":/workspace",
 			"-e", "VCODER_CONTROL_WS=" + spec.ControlPlaneWSURL,
 			"-e", "VCODER_RUNNER_ID=" + spec.SandboxID,
 			"-e", "VCODER_DEVICE_TOKEN=" + spec.DeviceToken,
 		}
-		if spec.CPULimit != "" {
-			args = append(args, "--cpus", strings.TrimSuffix(spec.CPULimit, "m"))
+		if cpus, err := normalizeDockerCPUs(spec.CPULimit); err != nil {
+			return err
+		} else if cpus != "" {
+			args = append(args, "--cpus", cpus)
 		}
-		if spec.MemoryLimit != "" {
-			args = append(args, "--memory", strings.ToLower(strings.TrimSuffix(spec.MemoryLimit, "i")))
+		if mem := normalizeDockerMemory(spec.MemoryLimit); mem != "" {
+			args = append(args, "--memory", mem)
 		}
 		args = append(args, img)
 		out, err := exec.Command(*dockerBin, args...).CombinedOutput()

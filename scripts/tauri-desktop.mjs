@@ -22,9 +22,10 @@ try {
   } else if (mode === 'start') {
     run('cargo', ['build', '--locked', '--manifest-path', 'crates/Cargo.toml', '-p', 'vcoder-desktop', '--features', 'tauri-shell']);
     const executable = resolve(root, 'crates/target/debug', process.platform === 'win32' ? 'vcoder-desktop.exe' : 'vcoder-desktop');
-    run(executable, args);
+    const startArgs = args.includes('--web-dist') ? args : ['--web-dist', resolve(root, 'apps/desktop-web/dist'), ...args];
+    run(executable, startArgs);
   } else {
-    const watcher = spawn(pnpm, [...pnpmPrefix, '-C', 'apps/desktop-web', 'exec', 'vite', 'build', '--watch'], { cwd: root, stdio: 'inherit' });
+    const watcher = spawn(pnpm, [...pnpmPrefix, '-C', 'apps/desktop-web', 'exec', 'vite', 'build', '--watch', '--emptyOutDir', 'false'], { cwd: root, stdio: 'inherit' });
     const appArgs = args.includes('--web-dist') ? args : ['--web-dist', resolve(root, 'apps/desktop-web/dist'), ...args];
     const app = spawn(pnpm, [...pnpmPrefix, 'exec', 'tauri', 'dev', '--features', 'tauri-shell', '--no-dev-server', '--', '--locked', '--', ...appArgs], { cwd: desktop, stdio: 'inherit' });
     const stop = () => { watcher.kill(); app.kill(); };

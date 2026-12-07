@@ -25,10 +25,10 @@ services:
     build:
       context: ../cloud
       dockerfile_inline: |
-        FROM golang:1.24-alpine AS build
+        FROM golang:1.26-alpine AS build
         WORKDIR /src
         COPY . .
-        RUN go build -o /provisionerd ./cmd/provisionerd
+        RUN CGO_ENABLED=0 go build -o /provisionerd ./cmd/provisionerd
         FROM docker:27-cli
         COPY --from=build /provisionerd /usr/local/bin/provisionerd
         ENTRYPOINT ["provisionerd"]
@@ -42,15 +42,24 @@ services:
 
   bot-controld:
     build:
-      context: ../cloud
+      context: ..
       dockerfile_inline: |
-        FROM golang:1.24-alpine AS build
+        FROM node:22-alpine AS web-build
+        RUN corepack enable && corepack prepare pnpm@10.22.0 --activate
+        WORKDIR /repo
+        COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.webview.base.json ./
+        COPY scripts/ ./scripts/
+        COPY packages/ ./packages/
+        COPY apps/desktop-web/ ./apps/desktop-web/
+        RUN pnpm install --frozen-lockfile && pnpm build
+        FROM golang:1.26-alpine AS go-build
         WORKDIR /src
-        COPY . .
-        RUN go build -o /bot-controld ./cmd/bot-controld
+        COPY cloud/ ./
+        RUN CGO_ENABLED=0 go build -o /bot-controld ./cmd/bot-controld
         FROM alpine:3.20
-        RUN apk add --no-install-recommends ca-certificates
-        COPY --from=build /bot-controld /usr/local/bin/bot-controld
+        RUN apk add --no-cache ca-certificates
+        COPY --from=go-build /bot-controld /usr/local/bin/bot-controld
+        COPY --from=web-build /repo/apps/desktop-web/dist /usr/share/vbot/web
         ENTRYPOINT ["bot-controld"]
     ports:
       - "8787:8787"
@@ -66,11 +75,13 @@ services:
       VCODER_REDIS_ADDR: redis:6379
       VCODER_JWT_SECRET: ${VCODER_JWT_SECRET:-change-me-in-production}
       VCODER_MASTER_KEY: ${VCODER_MASTER_KEY:-change-me-vault-master-key}
+      VCODER_DEV_SSO: ${VCODER_DEV_SSO:-1}
+      VCODER_WEB_DIST: /usr/share/vbot/web
       VCODER_SANDBOX_DRIVER: provisioner
       VCODER_PROVISIONER_URL: http://provisionerd:8795
       VCODER_PROVISIONER_TOKEN: ${PROVISIONER_TOKEN:-vbot-internal-prov-token}
       VCODER_SANDBOX_WS_URL: ws://host.docker.internal:8787/ws/runner
-      VCODER_LLM_BASE_URL: ${VCODER_LLM_BASE_URL:-}
+      VBOT_LLM_BASE_URL: ${VBOT_LLM_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
