@@ -729,11 +729,13 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 
 	var envelope struct {
 		Type      string `json:"type"`
+		Token     string `json:"token"`
 		Challenge string `json:"challenge"`
 		Header    struct {
 			EventID   string `json:"event_id"`
 			EventType string `json:"event_type"`
 			AppID     string `json:"app_id"`
+			Token     string `json:"token"`
 		} `json:"header"`
 		Event struct {
 			Sender struct {
@@ -750,6 +752,14 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 	}
 	if err := json.Unmarshal(rawBody, &envelope); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	incomingTok := envelope.Header.Token
+	if incomingTok == "" {
+		incomingTok = envelope.Token
+	}
+	if !fb.VerifyWebhookToken(r.Context(), nil, envelope.Header.AppID, incomingTok) {
+		http.Error(w, "invalid feishu verification token", http.StatusForbidden)
 		return
 	}
 
@@ -836,9 +846,18 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	fb := cp.ensureFeishuBridge()
+	if fb == nil {
+		http.Error(w, "feishu unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	var payload struct {
 		Challenge string `json:"challenge"`
-		Action    struct {
+		Token     string `json:"token"`
+		Header    struct {
+			Token string `json:"token"`
+		} `json:"header"`
+		Action struct {
 			Value struct {
 				ApprovalID  string `json:"approval_id"`
 				QuestionID  string `json:"question_id"`
@@ -858,12 +877,26 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		return
 	}
 	val := payload.Action.Value
-	reqCtx := r.Context()
-	if val.SessionID != "" && cp.Store != nil {
-		if sessMeta, serr := cp.Store.GetSession(reqCtx, val.SessionID); serr == nil {
-			reqCtx = tenant.WithPrincipal(reqCtx, tenant.Principal{OrgID: sessMeta.OrgID, UserID: sessMeta.UserID})
-		}
+	gateID := strings.TrimSpace(val.ApprovalID)
+	if gateID == "" {
+		gateID = strings.TrimSpace(val.QuestionID)
 	}
+	cardRec, hasCard := fb.GetCardRecord(r.Context(), gateID)
+	if !hasCard || (val.SessionID != "" && cardRec.SessionID != val.SessionID) {
+		http.Error(w, "unknown or unauthorized feishu approval card", http.StatusForbidden)
+		return
+	}
+	cardOwner := tenant.Principal{OrgID: cardRec.OrgID, UserID: cardRec.UserID}
+	incomingTok := payload.Header.Token
+	if incomingTok == "" {
+		incomingTok = payload.Token
+	}
+	if !fb.VerifyWebhookToken(r.Context(), &cardOwner, "", incomingTok) {
+		http.Error(w, "invalid feishu verification token", http.StatusForbidden)
+		return
+	}
+	reqCtx := tenant.WithPrincipal(r.Context(), cardOwner)
+	val.SessionID = cardRec.SessionID
 	if val.QuestionID != "" && cp.Engine != nil {
 		qKey := val.QuestionKey
 		if qKey == "" {

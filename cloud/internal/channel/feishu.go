@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -528,6 +529,46 @@ func (b *FeishuBridge) CardStatus(ctx context.Context, approvalID string) string
 		approvalID,
 	).Scan(&status)
 	return status
+}
+
+func (b *FeishuBridge) GetCardRecord(ctx context.Context, gateID string) (FeishuCardRecord, bool) {
+	if b == nil || strings.TrimSpace(gateID) == "" {
+		return FeishuCardRecord{}, false
+	}
+	var rec FeishuCardRecord
+	err := b.db.QueryRowContext(
+		ctx,
+		b.rebind(`SELECT approval_id, session_id, org_id, user_id, message_id, status, updated_at_ms FROM feishu_approval_cards WHERE approval_id = ?`),
+		strings.TrimSpace(gateID),
+	).Scan(&rec.ApprovalID, &rec.SessionID, &rec.OrgID, &rec.UserID, &rec.MessageID, &rec.Status, &rec.UpdatedAtMs)
+	return rec, err == nil
+}
+
+// VerifyWebhookToken validates `header.token` / `token` when `verification_token` is configured for `(org_id, user_id)` or `app_id`.
+func (b *FeishuBridge) VerifyWebhookToken(ctx context.Context, caller *tenant.Principal, appID, incomingToken string) bool {
+	if b == nil {
+		return false
+	}
+	var expected string
+	if caller != nil && caller.UserID != "" {
+		_ = b.db.QueryRowContext(
+			ctx,
+			b.rebind(`SELECT verification_token FROM feishu_configs WHERE org_id = ? AND user_id = ?`),
+			caller.OrgID, caller.UserID,
+		).Scan(&expected)
+	} else if strings.TrimSpace(appID) != "" {
+		_ = b.db.QueryRowContext(
+			ctx,
+			b.rebind(`SELECT verification_token FROM feishu_configs WHERE app_id = ? AND verification_token <> '' LIMIT 1`),
+			strings.TrimSpace(appID),
+		).Scan(&expected)
+	}
+	expected = strings.TrimSpace(expected)
+	if expected == "" {
+		return true
+	}
+	got := strings.TrimSpace(incomingToken)
+	return len(got) == len(expected) && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
 // PushQuestionCard pushes an interactive `AskUserQuestion` card to Feishu so users can answer

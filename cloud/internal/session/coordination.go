@@ -18,7 +18,10 @@ import (
 
 var ErrTurnNotActive = errors.New("turn is no longer active")
 
-const rewindLeaseMaxAgeMs = 2 * 60 * 1000
+const (
+	rewindLeaseMaxAgeMs = 2 * 60 * 1000
+	DefaultTurnLeaseMs  = 45_000
+)
 
 func turnBusy(status TurnStatus) bool {
 	return status == TurnRunning || status == TurnAwaitingApproval || status == TurnAwaitingQuestion
@@ -92,12 +95,166 @@ func (s *SQLStore) QueueIfBusy(ctx context.Context, sessionID string, item queue
 }
 
 func (s *SQLStore) TryStartTurn(ctx context.Context, sessionID, turnID string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_turn_id = ?, turn_status = 'running' WHERE session_id = ? AND turn_status NOT IN ('running', 'awaiting_approval', 'awaiting_question', 'rewinding')`), turnID, sessionID)
+	leaseUntil := time.Now().UnixMilli() + DefaultTurnLeaseMs
+	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_turn_id = ?, turn_status = 'running', turn_lease_until_ms = ?, turn_owner = ? WHERE session_id = ? AND turn_status NOT IN ('running', 'awaiting_approval', 'awaiting_question', 'rewinding')`), turnID, leaseUntil, s.instanceID, sessionID)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+func (s *SQLStore) RenewTurnLease(ctx context.Context, sessionID, turnID string, leaseUntilMs int64) error {
+	if leaseUntilMs <= 0 {
+		leaseUntilMs = time.Now().UnixMilli() + DefaultTurnLeaseMs
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE sessions SET turn_lease_until_ms = ? WHERE session_id = ? AND active_turn_id = ? AND turn_status = 'running'`),
+		leaseUntilMs, sessionID, turnID,
+	)
+	return err
+}
+
+// repairDanglingToolUsesTx closes any unanswered `tool_use` blocks on `active_leaf_id` inside `tx`
+// when a turn terminates via cancellation, crash recovery, or checkpoint expiry.
+func (s *SQLStore) repairDanglingToolUsesTx(ctx context.Context, tx *sql.Tx, sessionID, turnID, reason string) {
+	var leafID string
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT active_leaf_id FROM sessions WHERE session_id = ?`), sessionID).Scan(&leafID); err != nil || leafID == "" {
+		return
+	}
+	var roleStr, blocksRaw string
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT role, blocks_json FROM entries WHERE id = ? AND session_id = ?`), leafID, sessionID).Scan(&roleStr, &blocksRaw); err != nil || Role(roleStr) != RoleAssistant {
+		return
+	}
+	var blocks []ContentBlock
+	if json.Unmarshal([]byte(blocksRaw), &blocks) != nil {
+		return
+	}
+	var repairBlocks []ContentBlock
+	for _, b := range blocks {
+		if b.Type == "tool_use" && b.ToolCallID != "" {
+			repairBlocks = append(repairBlocks, ContentBlock{
+				Type:       "tool_result",
+				ToolCallID: b.ToolCallID,
+				Content:    reason,
+				IsError:    true,
+			})
+		}
+	}
+	if len(repairBlocks) == 0 {
+		return
+	}
+	rawRepair, err := json.Marshal(repairBlocks)
+	if err != nil {
+		return
+	}
+	var nextSeq int64
+	_ = tx.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?`), sessionID).Scan(&nextSeq)
+	repairID := "msg_" + uuid.NewString()
+	nowMs := time.Now().UnixMilli()
+	if _, err := tx.ExecContext(
+		ctx,
+		s.rebind(`INSERT INTO entries (id, session_id, turn_id, event_seq, parent_id, role, subtype, blocks_json, streamed_thinking_json, preserved_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, '', ?, '', '', ?)`),
+		repairID, sessionID, turnID, nextSeq, leafID, string(RoleUser), string(rawRepair), nowMs,
+	); err == nil {
+		_, _ = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_leaf_id = ? WHERE session_id = ?`), repairID, sessionID)
+	}
+}
+
+// ReapOrphanedTurns recovers `running` turns whose worker died (immediately on startup in single-node SQLite,
+// or once `turn_lease_until_ms <= nowMs` across multi-pod PostgreSQL clusters).
+func (s *SQLStore) ReapOrphanedTurns(ctx context.Context, nowMs int64, startup bool) ([]ReapedTurn, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if startup && !s.postgres {
+		// Single-node SQLite has no peer pods; clear any interrupted `rewinding` lease immediately too.
+		_, _ = s.db.ExecContext(ctx, `UPDATE sessions SET turn_status = 'idle', active_turn_id = '', turn_lease_until_ms = 0, turn_owner = '' WHERE turn_status = 'rewinding'`)
+	}
+	var rows *sql.Rows
+	var err error
+	if startup && !s.postgres {
+		rows, err = s.db.QueryContext(
+			ctx,
+			`SELECT session_id, org_id, user_id, active_turn_id FROM sessions WHERE turn_status = 'running' LIMIT 200`,
+		)
+	} else {
+		rows, err = s.db.QueryContext(
+			ctx,
+			s.rebind(`SELECT session_id, org_id, user_id, active_turn_id FROM sessions WHERE turn_status = 'running' AND turn_lease_until_ms > 0 AND turn_lease_until_ms <= ? LIMIT 100`),
+			nowMs,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	type orphanCand struct {
+		sessionID string
+		orgID     string
+		userID    string
+		turnID    string
+	}
+	var cands []orphanCand
+	for rows.Next() {
+		var c orphanCand
+		if err := rows.Scan(&c.sessionID, &c.orgID, &c.userID, &c.turnID); err == nil {
+			cands = append(cands, c)
+		}
+	}
+	rows.Close()
+	if len(cands) == 0 {
+		return nil, nil
+	}
+
+	var reaped []ReapedTurn
+	for _, c := range cands {
+		tx, terr := s.db.BeginTx(ctx, nil)
+		if terr != nil {
+			continue
+		}
+		active, status, lerr := s.lockTurn(ctx, tx, c.sessionID)
+		if lerr != nil || status != TurnRunning || active != c.turnID {
+			_ = tx.Rollback()
+			continue
+		}
+		if !(startup && !s.postgres) {
+			var leaseUntil int64
+			if err := tx.QueryRowContext(ctx, s.rebind(`SELECT turn_lease_until_ms FROM sessions WHERE session_id = ?`), c.sessionID).Scan(&leaseUntil); err != nil || leaseUntil <= 0 || leaseUntil > nowMs {
+				_ = tx.Rollback()
+				continue
+			}
+		}
+		var wasCancelled bool
+		_ = tx.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM turn_cancellations WHERE session_id = ? AND turn_id = ?)`), c.sessionID, c.turnID).Scan(&wasCancelled)
+		finalStatus := TurnFailed
+		reason := "control plane restarted or worker lease expired before turn completed"
+		if wasCancelled {
+			finalStatus = TurnCancelled
+			reason = "turn cancelled before worker exited"
+		}
+		_, _ = tx.ExecContext(ctx, s.rebind(`DELETE FROM turn_checkpoints WHERE session_id = ? AND turn_id = ?`), c.sessionID, c.turnID)
+		s.repairDanglingToolUsesTx(ctx, tx, c.sessionID, c.turnID, "[Tool execution interrupted: "+reason+"]")
+		if _, uerr := tx.ExecContext(
+			ctx,
+			s.rebind(`UPDATE sessions SET turn_status = ?, turn_lease_until_ms = 0, turn_owner = '' WHERE session_id = ? AND active_turn_id = ?`),
+			string(finalStatus), c.sessionID, c.turnID,
+		); uerr != nil {
+			_ = tx.Rollback()
+			continue
+		}
+		if tx.Commit() == nil {
+			reaped = append(reaped, ReapedTurn{
+				SessionID:   c.sessionID,
+				OrgID:       c.orgID,
+				UserID:      c.userID,
+				TurnID:      c.turnID,
+				FinalStatus: finalStatus,
+				Reason:      reason,
+			})
+		}
+	}
+	return reaped, nil
 }
 
 // RequestCancel keeps a running turn owned until its worker acknowledges cancellation.
@@ -119,11 +276,15 @@ func (s *SQLStore) RequestCancel(ctx context.Context, sessionID string) (string,
 	if err != nil {
 		return "", false, nil, err
 	}
-	if status != TurnRunning {
+	var leaseUntil int64
+	_ = tx.QueryRowContext(ctx, s.rebind(`SELECT turn_lease_until_ms FROM sessions WHERE session_id = ?`), sessionID).Scan(&leaseUntil)
+	deadRunningLease := status == TurnRunning && leaseUntil > 0 && leaseUntil <= time.Now().UnixMilli()
+	if status != TurnRunning || deadRunningLease {
 		if _, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM turn_checkpoints WHERE session_id = ? AND turn_id = ?`), sessionID, turnID); err != nil {
 			return "", false, nil, err
 		}
-		if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = 'cancelled' WHERE session_id = ? AND active_turn_id = ?`), sessionID, turnID); err != nil {
+		s.repairDanglingToolUsesTx(ctx, tx, sessionID, turnID, "[Tool execution cancelled by user]")
+		if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = 'cancelled', turn_lease_until_ms = 0, turn_owner = '' WHERE session_id = ? AND active_turn_id = ?`), sessionID, turnID); err != nil {
 			return "", false, nil, err
 		}
 	}
@@ -184,7 +345,10 @@ func (s *SQLStore) FinishTurn(ctx context.Context, sessionID, turnID string, sta
 	if cancelled {
 		status = TurnCancelled
 	}
-	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = ? WHERE session_id = ? AND active_turn_id = ?`), string(status), sessionID, turnID); err != nil {
+	if status == TurnCancelled || status == TurnFailed {
+		s.repairDanglingToolUsesTx(ctx, tx, sessionID, turnID, "[Tool execution interrupted before completion]")
+	}
+	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = ?, turn_lease_until_ms = 0, turn_owner = '' WHERE session_id = ? AND active_turn_id = ?`), string(status), sessionID, turnID); err != nil {
 		return status, false, err
 	}
 	return status, true, tx.Commit()
@@ -272,7 +436,8 @@ func (s *SQLStore) StartQueuedTurn(ctx context.Context, sessionID, turnID string
 	if len(items) == 0 {
 		return queue.QueuedItem{}, false, nil
 	}
-	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_turn_id = ?, turn_status = 'running' WHERE session_id = ?`), turnID, sessionID); err != nil {
+	leaseUntil := time.Now().UnixMilli() + DefaultTurnLeaseMs
+	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET active_turn_id = ?, turn_status = 'running', turn_lease_until_ms = ?, turn_owner = ? WHERE session_id = ?`), turnID, leaseUntil, s.instanceID, sessionID); err != nil {
 		return queue.QueuedItem{}, false, err
 	}
 	return items[0], true, tx.Commit()

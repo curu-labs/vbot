@@ -136,6 +136,26 @@ func (d *LocalProcessDriver) StopProcess(sandboxID string) {
 	d.mu.Unlock()
 }
 
+// Close terminates all child `vcoder-runner` processes spawned by this driver while preserving `/workspace` directories.
+func (d *LocalProcessDriver) Close() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	var cmds []*exec.Cmd
+	for _, entry := range d.procs {
+		if entry != nil && entry.cmd != nil && entry.cmd.Process != nil {
+			cmds = append(cmds, entry.cmd)
+			entry.cmd = nil
+		}
+	}
+	d.mu.Unlock()
+	for _, proc := range cmds {
+		_ = proc.Process.Kill()
+		_, _ = proc.Process.Wait()
+	}
+}
+
 func (d *LocalProcessDriver) DestroySandbox(_ context.Context, sandboxID string) error {
 	d.mu.Lock()
 	entry, ok := d.procs[sandboxID]

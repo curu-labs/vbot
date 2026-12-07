@@ -70,7 +70,7 @@ func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	return st
 }
 
-// StartScheduler runs periodic multi-pod safe scanning of Bot cron/interval schedules and self-wakeups.
+// StartScheduler runs startup crash recovery, an immediate due-task catch-up tick, and periodic multi-pod safe scanning.
 func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Duration) {
 	if cp == nil || interval <= 0 {
 		return
@@ -79,7 +79,9 @@ func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Durati
 	if st == nil {
 		return
 	}
+	cp.RecoverOrphanedState(ctx, time.Now(), true)
 	go func() {
+		cp.TickScheduler(ctx, time.Now())
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -93,19 +95,85 @@ func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Durati
 	}()
 }
 
-func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
-	if expirer, ok := cp.Store.(interface {
+// RecoverOrphanedState reaps expired checkpoints and orphaned `running` turns (from crashed pods or process restarts),
+// emits terminal events, wakes waiting parent Bot delegations, and drains queued messages.
+func (cp *ControlPlane) RecoverOrphanedState(ctx context.Context, now time.Time, startup bool) int {
+	if cp == nil || cp.Store == nil {
+		return 0
+	}
+	var allReaped []session.ReapedTurn
+	if detailed, ok := cp.Store.(interface {
+		ExpireStaleCheckpointsDetailed(context.Context, int64) ([]session.ReapedTurn, error)
+		ReapOrphanedTurns(context.Context, int64, bool) ([]session.ReapedTurn, error)
+	}); ok {
+		if exp, err := detailed.ExpireStaleCheckpointsDetailed(ctx, now.Add(-24*time.Hour).UnixMilli()); err == nil {
+			allReaped = append(allReaped, exp...)
+		}
+		if orph, err := detailed.ReapOrphanedTurns(ctx, now.UnixMilli(), startup); err == nil {
+			allReaped = append(allReaped, orph...)
+		}
+	} else if expirer, ok := cp.Store.(interface {
 		ExpireStaleCheckpoints(context.Context, int64) (int, error)
 	}); ok {
-		_, _ = expirer.ExpireStaleCheckpoints(ctx, now.Add(-24*time.Hour).UnixMilli())
+		n, _ := expirer.ExpireStaleCheckpoints(ctx, now.Add(-24*time.Hour).UnixMilli())
+		return n
 	}
+
+	for _, rt := range allReaped {
+		if rt.FinalStatus == session.TurnCancelled {
+			_, _ = cp.Store.AppendEvent(ctx, rt.SessionID, rt.TurnID, "turn_cancelled", map[string]any{"reason": rt.Reason})
+		} else {
+			_, _ = cp.Store.AppendEvent(ctx, rt.SessionID, rt.TurnID, "turn_failed", map[string]any{"error": rt.Reason})
+		}
+		if rt.GateID != "" && rt.GateKind != "delegation" {
+			cp.syncFeishuApprovalResolved(ctx, rt.GateID, "desktop", "expired")
+		}
+		cp.OnBotTurnTerminated(ctx, rt.SessionID, rt.TurnID, rt.FinalStatus)
+		if rt.FinalStatus != session.TurnCancelled && cp.Engine != nil {
+			cp.Engine.DrainQueuedTurn(rt.SessionID)
+		}
+	}
+	return len(allReaped)
+}
+
+func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
+	cp.RecoverOrphanedState(ctx, now, false)
 	st := cp.ensureBotStore()
 	if st == nil || cp.Engine == nil {
 		return 0
 	}
-	return st.DispatchDue(ctx, now, func(tctx context.Context, sessionID, runnerID, prompt string) error {
+	var probe bot.ProcessExitProbeFunc
+	if cp.Runners != nil {
+		probe = func(pctx context.Context, runnerID, processID string) (bool, int, bool) {
+			rawArgs, _ := json.Marshal(map[string]any{
+				"task_id": processID,
+				"block":   false,
+				"offset":  1_000_000_000,
+			})
+			probeCtx, cancel := context.WithTimeout(pctx, 3*time.Second)
+			defer cancel()
+			res, err := cp.Runners.ExecuteTool(probeCtx, runnerID, protocol.ToolExecuteParams{
+				ToolName:  "TaskOutput",
+				Arguments: rawArgs,
+				TimeoutMs: 3_000,
+			}, nil)
+			if err != nil {
+				return false, 0, false
+			}
+			if res.Status == protocol.ToolStatusError && strings.Contains(res.Output, "background task not found") {
+				return false, 0, true
+			}
+			if res.Status == protocol.ToolStatusOk && res.ExitCode != nil {
+				return true, *res.ExitCode, false
+			}
+			return false, 0, false
+		}
+	}
+	return st.DispatchDueWithProbe(ctx, now, probe, func(tctx context.Context, sessionID, runnerID, prompt string) error {
 		if cp.Sandboxes != nil && strings.HasPrefix(runnerID, "vm-") {
-			_, _, _ = cp.Sandboxes.WakeIfStopped(tctx, runnerID)
+			if _, _, werr := cp.Sandboxes.WakeIfStopped(tctx, runnerID); werr != nil {
+				return werr
+			}
 		}
 		_, err := cp.Engine.Submit(tctx, protocol.TurnSubmitParams{
 			SessionID: sessionID,
@@ -185,7 +253,10 @@ func (cp *ControlPlane) MarkBotTurnFinished(ctx context.Context, sessionID strin
 	cp.resumeCompletedDelegations(ctx, sessionID, false)
 }
 
-func (cp *ControlPlane) OnBotTurnTerminated(ctx context.Context, sessionID, _ string, _ session.TurnStatus) {
+func (cp *ControlPlane) OnBotTurnTerminated(ctx context.Context, sessionID, turnID string, _ session.TurnStatus) {
+	if delegs := cp.ensureDelegateStore(); delegs != nil && turnID != "" {
+		delegs.FailWaitingByParentTurn(ctx, turnID)
+	}
 	cp.resumeCompletedDelegations(ctx, sessionID, true)
 }
 
@@ -358,6 +429,9 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		}
 		if in.Model != nil && *in.Model != "" {
 			_ = cp.Store.UpdateModel(ctx, updated.SessionID, *in.Model)
+		}
+		if in.RunnerID != nil && updated.RunnerID != "" {
+			_ = cp.Store.UpdateRunnerID(ctx, updated.SessionID, updated.RunnerID)
 		}
 		return updated, nil, true
 

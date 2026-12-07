@@ -107,17 +107,83 @@ func NewAnthropicProvider(baseURL, apiKey string) *AnthropicProvider {
 	}
 }
 
+// SanitizeEntriesForModel repairs any dangling `tool_use` blocks left behind by a mid-turn crash,
+// user cancellation during pending approval, or expired checkpoint so neither Anthropic Messages API
+// nor OpenAI Chat Completions API ever rejects subsequent turns with HTTP 400.
+func SanitizeEntriesForModel(entries []session.Entry) []session.Entry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]session.Entry, 0, len(entries)+2)
+	for i := 0; i < len(entries); i++ {
+		cur := entries[i]
+		if cur.IsDisplayOnlyThinking() {
+			continue
+		}
+		out = append(out, cur)
+		if cur.Role != session.RoleAssistant {
+			continue
+		}
+		var callIDs []string
+		for _, b := range cur.Blocks {
+			if b.Type == "tool_use" && b.ToolCallID != "" {
+				callIDs = append(callIDs, b.ToolCallID)
+			}
+		}
+		if len(callIDs) == 0 {
+			continue
+		}
+		answered := make(map[string]bool, len(callIDs))
+		nextIdx := i + 1
+		for nextIdx < len(entries) && entries[nextIdx].IsDisplayOnlyThinking() {
+			nextIdx++
+		}
+		if nextIdx < len(entries) && entries[nextIdx].Role != session.RoleAssistant {
+			for _, b := range entries[nextIdx].Blocks {
+				if b.Type == "tool_result" && b.ToolCallID != "" {
+					answered[b.ToolCallID] = true
+				}
+			}
+		}
+		var missing []session.ContentBlock
+		for _, id := range callIDs {
+			if !answered[id] {
+				missing = append(missing, session.ContentBlock{
+					Type:       "tool_result",
+					ToolCallID: id,
+					Content:    "[Tool execution interrupted before completion]",
+					IsError:    true,
+				})
+			}
+		}
+		if len(missing) > 0 {
+			if nextIdx < len(entries) && entries[nextIdx].Role != session.RoleAssistant {
+				merged := entries[nextIdx]
+				merged.Blocks = append(missing, merged.Blocks...)
+				out = append(out, merged)
+				i = nextIdx
+			} else {
+				out = append(out, session.Entry{
+					SessionID: cur.SessionID,
+					TurnID:    cur.TurnID,
+					Role:      session.RoleUser,
+					Blocks:    missing,
+				})
+			}
+		}
+	}
+	return out
+}
+
 func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error) {
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
 		maxTok = 8192
 	}
 
+	sanitized := SanitizeEntriesForModel(req.Messages)
 	var wireMsgs []map[string]any
-	for _, entry := range req.Messages {
-		if entry.IsDisplayOnlyThinking() {
-			continue
-		}
+	for _, entry := range sanitized {
 		role := "user"
 		if entry.Role == session.RoleAssistant {
 			role = "assistant"
@@ -147,9 +213,36 @@ func (p *AnthropicProvider) StreamTurn(ctx context.Context, req StreamRequest, c
 				})
 			}
 		}
-		if len(content) > 0 {
-			wireMsgs = append(wireMsgs, map[string]any{"role": role, "content": content})
+		if len(content) == 0 {
+			continue
 		}
+		// Coalesce adjacent messages of the same role (e.g. after an interrupted user prompt)
+		// while keeping `tool_result` blocks at the front of any merged `user` turn per Anthropic spec.
+		if n := len(wireMsgs); n > 0 && wireMsgs[n-1]["role"] == role {
+			prev := wireMsgs[n-1]["content"].([]map[string]any)
+			if role == "user" {
+				var toolResults, others []map[string]any
+				for _, item := range prev {
+					if item["type"] == "tool_result" {
+						toolResults = append(toolResults, item)
+					} else {
+						others = append(others, item)
+					}
+				}
+				for _, item := range content {
+					if item["type"] == "tool_result" {
+						toolResults = append(toolResults, item)
+					} else {
+						others = append(others, item)
+					}
+				}
+				wireMsgs[n-1]["content"] = append(toolResults, others...)
+			} else {
+				wireMsgs[n-1]["content"] = append(prev, content...)
+			}
+			continue
+		}
+		wireMsgs = append(wireMsgs, map[string]any{"role": role, "content": content})
 	}
 
 	var tools []map[string]any
@@ -348,10 +441,7 @@ func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamReq
 	if req.SystemPrompt != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": req.SystemPrompt})
 	}
-	for _, entry := range req.Messages {
-		if entry.IsDisplayOnlyThinking() {
-			continue
-		}
+	for _, entry := range SanitizeEntriesForModel(req.Messages) {
 		switch entry.Role {
 		case session.RoleUser, session.RoleSystem:
 			var texts []string

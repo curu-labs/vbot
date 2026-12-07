@@ -134,7 +134,7 @@ type PendingToolCall struct {
 
 type TurnCheckpoint struct {
 	GateID           string            `json:"gate_id"`   // approval_id or question_id
-	GateKind         string            `json:"gate_kind"` // "approval" | "question" | "plan_exit"
+	GateKind         string            `json:"gate_kind"` // "approval" | "question" | "plan_exit" | "delegation" | "takeover"
 	SessionID        string            `json:"session_id"`
 	OrgID            string            `json:"org_id"`
 	UserID           string            `json:"user_id"`
@@ -142,11 +142,25 @@ type TurnCheckpoint struct {
 	Iteration        int               `json:"iteration"`
 	RuleKey          string            `json:"rule_key,omitempty"`
 	Reason           string            `json:"reason,omitempty"`
+	Tainted          bool              `json:"tainted,omitempty"`
+	Quiet            bool              `json:"quiet,omitempty"`
 	OutboundRequest  json.RawMessage   `json:"outbound_request,omitempty"`
 	CompletedResults []ContentBlock    `json:"completed_results"`
 	GatedCall        PendingToolCall   `json:"gated_call"`
 	RemainingCalls   []PendingToolCall `json:"remaining_calls"`
 	CreatedAtMs      int64             `json:"created_at_ms"`
+}
+
+// ReapedTurn summarizes an orphaned running turn or expired checkpoint recovered by SQL coordination.
+type ReapedTurn struct {
+	SessionID   string
+	OrgID       string
+	UserID      string
+	TurnID      string
+	GateID      string
+	GateKind    string
+	FinalStatus TurnStatus
+	Reason      string
 }
 
 type SessionSummary struct {
@@ -180,6 +194,7 @@ type Store interface {
 	DeleteSession(ctx context.Context, p tenant.Principal, sessionID string) error
 	UpdatePermissionMode(ctx context.Context, sessionID string, mode protocol.PermissionMode) error
 	UpdateModel(ctx context.Context, sessionID, model string) error
+	UpdateRunnerID(ctx context.Context, sessionID, runnerID string) error
 	UpdateTurnState(ctx context.Context, sessionID, turnID string, status TurnStatus) error
 	AppendEntry(ctx context.Context, entry Entry) (Entry, error)
 	ProjectActiveChain(ctx context.Context, sessionID string) ([]Entry, error)
@@ -210,6 +225,7 @@ type Store interface {
 	TryStartTurn(context.Context, string, string) (bool, error)
 	RequestCancel(context.Context, string) (string, bool, []string, error)
 	TurnCancelled(context.Context, string, string) (bool, error)
+	RenewTurnLease(ctx context.Context, sessionID, turnID string, leaseUntilMs int64) error
 	FinishTurn(context.Context, string, string, TurnStatus) (TurnStatus, bool, error)
 	TakeSteering(context.Context, string, string) ([]queue.QueuedItem, error)
 	StartQueuedTurn(context.Context, string, string) (queue.QueuedItem, bool, error)
@@ -224,9 +240,10 @@ type Store interface {
 // SQLStore supports BOTH PostgreSQL (`pgx` for 1,000+ user multi-pod clusters) and SQLite
 // (`sqlite` for local single-binary dev/testing), paired with an optional hot `cluster.EventBus`.
 type SQLStore struct {
-	db       *sql.DB
-	postgres bool
-	hotBus   cluster.EventBus
+	db         *sql.DB
+	postgres   bool
+	hotBus     cluster.EventBus
+	instanceID string
 
 	subsMu sync.RWMutex
 	subs   map[string]map[uint64]chan protocol.SessionEventParams
@@ -241,10 +258,11 @@ func NewPostgresStore(pgDSN string, hotBus cluster.EventBus) (*SQLStore, error) 
 	db.SetMaxOpenConns(32)
 	db.SetMaxIdleConns(8)
 	s := &SQLStore{
-		db:       db,
-		postgres: true,
-		hotBus:   hotBus,
-		subs:     make(map[string]map[uint64]chan protocol.SessionEventParams),
+		db:         db,
+		postgres:   true,
+		hotBus:     hotBus,
+		instanceID: "pod_" + strings.ReplaceAll(uuid.NewString()[:12], "-", ""),
+		subs:       make(map[string]map[uint64]chan protocol.SessionEventParams),
 	}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
@@ -264,10 +282,11 @@ func NewSQLiteStoreWithBus(dsn string, hotBus cluster.EventBus) (*SQLStore, erro
 	}
 	db.SetMaxOpenConns(1)
 	s := &SQLStore{
-		db:       db,
-		postgres: false,
-		hotBus:   hotBus,
-		subs:     make(map[string]map[uint64]chan protocol.SessionEventParams),
+		db:         db,
+		postgres:   false,
+		hotBus:     hotBus,
+		instanceID: "local_" + strings.ReplaceAll(uuid.NewString()[:12], "-", ""),
+		subs:       make(map[string]map[uint64]chan protocol.SessionEventParams),
 	}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
@@ -334,6 +353,8 @@ func (s *SQLStore) initSchema() error {
 			active_leaf_id TEXT NOT NULL DEFAULT '',
 			active_turn_id TEXT NOT NULL DEFAULT '',
 			turn_status TEXT NOT NULL DEFAULT 'idle',
+			turn_lease_until_ms BIGINT NOT NULL DEFAULT 0,
+			turn_owner TEXT NOT NULL DEFAULT '',
 			next_seq BIGINT NOT NULL DEFAULT 1,
 			created_at_ms BIGINT NOT NULL
 		);`,
@@ -394,6 +415,8 @@ func (s *SQLStore) initSchema() error {
 	_, _ = s.db.Exec(`ALTER TABLE entries ADD COLUMN streamed_thinking_json TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE entries ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE entries ADD COLUMN event_seq BIGINT NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN turn_lease_until_ms BIGINT NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN turn_owner TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -470,6 +493,17 @@ func (s *SQLStore) UpdatePermissionMode(ctx context.Context, sessionID string, m
 
 func (s *SQLStore) UpdateModel(ctx context.Context, sessionID, model string) error {
 	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET model = ? WHERE session_id = ?`), model, sessionID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+func (s *SQLStore) UpdateRunnerID(ctx context.Context, sessionID, runnerID string) error {
+	res, err := s.db.ExecContext(ctx, s.rebind(`UPDATE sessions SET runner_id = ? WHERE session_id = ?`), runnerID, sessionID)
 	if err != nil {
 		return err
 	}
@@ -665,7 +699,7 @@ func (s *SQLStore) SaveCheckpoint(ctx context.Context, cp TurnCheckpoint) error 
 	if cp.GateKind == "question" {
 		next = TurnAwaitingQuestion
 	}
-	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = ? WHERE session_id = ? AND active_turn_id = ?`), string(next), cp.SessionID, cp.TurnID); err != nil {
+	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = ?, turn_lease_until_ms = 0, turn_owner = '' WHERE session_id = ? AND active_turn_id = ?`), string(next), cp.SessionID, cp.TurnID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -697,7 +731,8 @@ func (s *SQLStore) ClaimCheckpoint(ctx context.Context, gateID string) (TurnChec
 	if n, _ := res.RowsAffected(); n != 1 {
 		return TurnCheckpoint{}, ErrCheckpointNotFound
 	}
-	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = 'running' WHERE session_id = ? AND active_turn_id = ?`), cp.SessionID, cp.TurnID); err != nil {
+	leaseUntil := time.Now().UnixMilli() + DefaultTurnLeaseMs
+	if _, err = tx.ExecContext(ctx, s.rebind(`UPDATE sessions SET turn_status = 'running', turn_lease_until_ms = ?, turn_owner = ? WHERE session_id = ? AND active_turn_id = ?`), leaseUntil, s.instanceID, cp.SessionID, cp.TurnID); err != nil {
 		return TurnCheckpoint{}, err
 	}
 	return cp, tx.Commit()
@@ -706,35 +741,48 @@ func (s *SQLStore) ClaimCheckpoint(ctx context.Context, gateID string) (TurnChec
 // ExpireStaleCheckpoints reaps pending `turn_checkpoints` older than `cutoffMs` (e.g., 24h TTL)
 // and transitions their parked sessions out of `awaiting_*` so stale gates never accumulate forever.
 func (s *SQLStore) ExpireStaleCheckpoints(ctx context.Context, cutoffMs int64) (int, error) {
+	reaped, err := s.ExpireStaleCheckpointsDetailed(ctx, cutoffMs)
+	return len(reaped), err
+}
+
+func (s *SQLStore) ExpireStaleCheckpointsDetailed(ctx context.Context, cutoffMs int64) ([]ReapedTurn, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT gate_id, session_id, turn_id FROM turn_checkpoints WHERE created_at_ms <= ? LIMIT 100`),
+		s.rebind(`SELECT gate_id, gate_kind, session_id, org_id, user_id, turn_id FROM turn_checkpoints WHERE created_at_ms <= ? ORDER BY created_at_ms ASC LIMIT 100`),
 		cutoffMs,
 	)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	type staleItem struct {
 		gateID    string
+		gateKind  string
 		sessionID string
+		orgID     string
+		userID    string
 		turnID    string
 	}
 	var list []staleItem
 	for rows.Next() {
 		var it staleItem
-		if err := rows.Scan(&it.gateID, &it.sessionID, &it.turnID); err == nil {
+		if err := rows.Scan(&it.gateID, &it.gateKind, &it.sessionID, &it.orgID, &it.userID, &it.turnID); err == nil {
 			list = append(list, it)
 		}
 	}
 	rows.Close()
 	if len(list) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
-	reaped := 0
+	var reaped []ReapedTurn
 	for _, it := range list {
 		tx, terr := s.db.BeginTx(ctx, nil)
 		if terr != nil {
+			continue
+		}
+		_, _, lerr := s.lockTurn(ctx, tx, it.sessionID)
+		if lerr != nil {
+			_ = tx.Rollback()
 			continue
 		}
 		res, derr := tx.ExecContext(ctx, s.rebind(`DELETE FROM turn_checkpoints WHERE gate_id = ?`), it.gateID)
@@ -743,13 +791,24 @@ func (s *SQLStore) ExpireStaleCheckpoints(ctx context.Context, cutoffMs int64) (
 			continue
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
+			reason := "pending checkpoint expired after 24h timeout"
+			s.repairDanglingToolUsesTx(ctx, tx, it.sessionID, it.turnID, "[Tool execution interrupted: "+reason+"]")
 			_, _ = tx.ExecContext(
 				ctx,
-				s.rebind(`UPDATE sessions SET turn_status = 'failed' WHERE session_id = ? AND active_turn_id = ? AND turn_status IN ('awaiting_approval', 'awaiting_question')`),
+				s.rebind(`UPDATE sessions SET turn_status = 'failed', turn_lease_until_ms = 0, turn_owner = '' WHERE session_id = ? AND active_turn_id = ? AND turn_status IN ('awaiting_approval', 'awaiting_question')`),
 				it.sessionID, it.turnID,
 			)
 			if tx.Commit() == nil {
-				reaped++
+				reaped = append(reaped, ReapedTurn{
+					SessionID:   it.sessionID,
+					OrgID:       it.orgID,
+					UserID:      it.userID,
+					TurnID:      it.turnID,
+					GateID:      it.gateID,
+					GateKind:    it.gateKind,
+					FinalStatus: TurnFailed,
+					Reason:      reason,
+				})
 			}
 		} else {
 			_ = tx.Rollback()

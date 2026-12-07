@@ -32,6 +32,7 @@ type sessionRuntime struct {
 	mu            sync.Mutex
 	running       bool
 	activeTurnID  string
+	originPrompt  string
 	quietTurn     bool
 	concludeTurn  bool
 	taintedTurn   bool
@@ -183,6 +184,9 @@ func (e *Engine) Cancel(ctx context.Context, sessionID string) bool {
 	rt.mu.Unlock()
 	if meta, err := e.store.GetSession(ctx, sessionID); err == nil && meta.ActiveTurnID == turnID && meta.TurnStatus == session.TurnCancelled {
 		_, _ = e.store.AppendEvent(ctx, sessionID, turnID, "turn_cancelled", map[string]any{})
+		if hooks := e.getBotHooks(); hooks != nil {
+			hooks.OnBotTurnTerminated(ctx, sessionID, turnID, session.TurnCancelled)
+		}
 	}
 	return true
 }
@@ -215,7 +219,7 @@ func (e *Engine) RespondApproval(ctx context.Context, p protocol.ApprovalRespond
 	if p.Decision == protocol.ApprovalAllowSession && cp.RuleKey != "" {
 		rt := e.getRuntime(cp.SessionID)
 		rt.mu.Lock()
-		isTainted := rt.taintedTurn
+		isTainted := cp.Tainted || rt.taintedTurn
 		rt.mu.Unlock()
 		if !isTainted {
 			_ = e.store.SaveSessionRule(ctx, cp.SessionID, cp.RuleKey)
@@ -400,6 +404,7 @@ func (e *Engine) preemptForUrgentSteering(sessionID string) {
 func (e *Engine) startFreshTurn(ctx context.Context, sessionID, turnID, requestedEntryID, initialPrompt string) {
 	rt := e.getRuntime(sessionID)
 	rt.mu.Lock()
+	rt.originPrompt = initialPrompt
 	rt.quietTurn = false
 	rt.concludeTurn = false
 	rt.taintedTurn = false
@@ -433,6 +438,15 @@ func (e *Engine) startFreshTurn(ctx context.Context, sessionID, turnID, requeste
 
 func (e *Engine) resumeCheckpoint(ctx context.Context, cp session.TurnCheckpoint, resolveGated func(session.SessionMeta) session.ContentBlock) {
 	bg := context.Background()
+	rt := e.getRuntime(cp.SessionID)
+	rt.mu.Lock()
+	if cp.Tainted {
+		rt.taintedTurn = true
+	}
+	if cp.Quiet {
+		rt.quietTurn = true
+	}
+	rt.mu.Unlock()
 
 	meta, err := e.store.GetSession(bg, cp.SessionID)
 	if err != nil {
@@ -617,16 +631,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 
 		var streamMaxSeq uint64
 		var streamedTextBuf strings.Builder
-		activeProvider := e.provider
-		activeModel := meta.Model
-		if upResolver, ok := hooks.(UserProviderResolver); ok {
-			if userProv, userDefaultModel := upResolver.ResolveUserProvider(bg, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}); userProv != nil {
-				activeProvider = userProv
-				if strings.TrimSpace(activeModel) == "" && strings.TrimSpace(userDefaultModel) != "" {
-					activeModel = userDefaultModel
-				}
-			}
-		}
+		activeProvider, activeModel := e.resolveProviderAndModel(bg, meta)
 		streamRes, err := activeProvider.StreamTurn(streamCtx, llm.StreamRequest{
 			Model:        activeModel,
 			SystemPrompt: sysPrompt,
@@ -853,8 +858,9 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta
 		Blocks:    []session.ContentBlock{{Type: "text", Text: prompt.GetCompactPrompt("")}},
 	})
 
-	sumRes, err := e.provider.StreamTurn(ctx, llm.StreamRequest{
-		Model:        meta.Model,
+	activeProvider, activeModel := e.resolveProviderAndModel(bg, meta)
+	sumRes, err := activeProvider.StreamTurn(ctx, llm.StreamRequest{
+		Model:        activeModel,
 		SystemPrompt: sysPrompt,
 		Messages:     compactMessages,
 		Tools:        nil, // strictly no tools during compaction turn
@@ -1043,7 +1049,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 					if outboundPreview != nil {
 						rawOutbound, _ = json.Marshal(outboundPreview)
 					}
-					cp := buildCheckpoint(gateID, "delegation", meta, turnID, iter, "", eval.Reason, rawOutbound, completedSoFar, tc, remaining)
+					cp := e.buildCheckpoint(gateID, "delegation", meta, turnID, iter, "", eval.Reason, rawOutbound, completedSoFar, tc, remaining)
 					if err := e.store.SaveCheckpoint(bg, cp); err != nil {
 						return errBlock(callID, "failed to persist delegation checkpoint: "+err.Error()), false
 					}
@@ -1071,7 +1077,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 				if effectivePreview != nil {
 					rawOutbound, _ = json.Marshal(effectivePreview)
 				}
-				cp := buildCheckpoint(approvalID, gateKind, meta, turnID, iter, eval.RuleKey, eval.Reason, rawOutbound, completedSoFar, tc, remaining)
+				cp := e.buildCheckpoint(approvalID, gateKind, meta, turnID, iter, eval.RuleKey, eval.Reason, rawOutbound, completedSoFar, tc, remaining)
 				if err := e.store.SaveCheckpoint(bg, cp); err != nil {
 					return errBlock(callID, "failed to persist approval checkpoint: "+err.Error()), false
 				}
@@ -1164,7 +1170,11 @@ func (e *Engine) runOrCheckpointSingleTool(
 			if err := json.Unmarshal(tc.Arguments, &p); err != nil {
 				return errBlock(callID, "invalid wait_for arguments: "+err.Error()), false
 			}
-			wakeID, err := hooks.RegisterWakeup(ctx, meta.SessionID, p.Event, p.ProcessID, p.Minutes, p.Note, "")
+			rt := e.getRuntime(meta.SessionID)
+			rt.mu.Lock()
+			originPrompt := rt.originPrompt
+			rt.mu.Unlock()
+			wakeID, err := hooks.RegisterWakeup(ctx, meta.SessionID, p.Event, p.ProcessID, p.Minutes, p.Note, originPrompt)
 			if err != nil {
 				return errBlock(callID, err.Error()), false
 			}
@@ -1216,7 +1226,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 	case "AskUserQuestion":
 		questionID := "q_" + uuid.NewString()
 		tc.ID = callID
-		cp := buildCheckpoint(questionID, "question", meta, turnID, iter, "", "", nil, completedSoFar, tc, remaining)
+		cp := e.buildCheckpoint(questionID, "question", meta, turnID, iter, "", "", nil, completedSoFar, tc, remaining)
 		if err := e.store.SaveCheckpoint(bg, cp); err != nil {
 			return errBlock(callID, "failed to save question checkpoint: "+err.Error()), false
 		}
@@ -1291,7 +1301,7 @@ func (e *Engine) runOrCheckpointSingleTool(
 		if previewAny != nil {
 			rawOutbound, _ = json.Marshal(previewAny)
 		}
-		cp := buildCheckpoint(approvalID, "approval", meta, turnID, iter, eval.RuleKey, eval.Reason, rawOutbound, completedSoFar, tc, remaining)
+		cp := e.buildCheckpoint(approvalID, "approval", meta, turnID, iter, eval.RuleKey, eval.Reason, rawOutbound, completedSoFar, tc, remaining)
 		if err := e.store.SaveCheckpoint(bg, cp); err != nil {
 			return errBlock(callID, "failed to persist approval checkpoint: "+err.Error()), false
 		}
@@ -1511,8 +1521,12 @@ func (e *Engine) runSubagentSync(ctx context.Context, parentMeta session.Session
 		if err != nil {
 			return errBlock(parentCallID, err.Error())
 		}
-		res, err := e.provider.StreamTurn(ctx, llm.StreamRequest{
-			Model:        subSess.Model,
+		subProvider, subModel := e.resolveProviderAndModel(bg, parentMeta)
+		if strings.TrimSpace(subSess.Model) != "" {
+			subModel = subSess.Model
+		}
+		res, err := subProvider.StreamTurn(ctx, llm.StreamRequest{
+			Model:        subModel,
 			SystemPrompt: def.SystemPrompt,
 			Messages:     subChain,
 			Tools:        allowedTools,
@@ -1785,11 +1799,15 @@ func (e *Engine) launchTurn(sessionID, turnID string, releaseSlot func(), run fu
 		go func() {
 			defer close(watcherDone)
 			ticker := time.NewTicker(100 * time.Millisecond)
+			leaseTicker := time.NewTicker(12 * time.Second)
 			defer ticker.Stop()
+			defer leaseTicker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
+				case <-leaseTicker.C:
+					_ = e.store.RenewTurnLease(ctx, sessionID, turnID, time.Now().UnixMilli()+session.DefaultTurnLeaseMs)
 				case <-ticker.C:
 					stopped, err := e.store.TurnCancelled(ctx, sessionID, turnID)
 					if err != nil || stopped {
@@ -1807,6 +1825,25 @@ func (e *Engine) launchTurn(sessionID, turnID string, releaseSlot func(), run fu
 		}
 		run(ctx)
 	}()
+}
+
+// DrainQueuedTurn resumes any pending queued message on an idle/recovered session.
+func (e *Engine) DrainQueuedTurn(sessionID string) {
+	e.startQueuedTurn(sessionID)
+}
+
+func (e *Engine) resolveProviderAndModel(ctx context.Context, meta session.SessionMeta) (llm.Provider, string) {
+	activeProvider := e.provider
+	activeModel := meta.Model
+	if upResolver, ok := e.getBotHooks().(UserProviderResolver); ok {
+		if userProv, userDefaultModel := upResolver.ResolveUserProvider(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}); userProv != nil {
+			activeProvider = userProv
+			if strings.TrimSpace(activeModel) == "" && strings.TrimSpace(userDefaultModel) != "" {
+				activeModel = userDefaultModel
+			}
+		}
+	}
+	return activeProvider, activeModel
 }
 
 func (e *Engine) startQueuedTurn(sessionID string) {
@@ -1828,7 +1865,7 @@ func (e *Engine) startQueuedTurn(sessionID string) {
 	e.launchTurn(sessionID, turnID, releaseSlot, func(turnCtx context.Context) { e.startFreshTurn(turnCtx, sessionID, turnID, item.UUID, item.Prompt) })
 }
 
-func buildCheckpoint(
+func (e *Engine) buildCheckpoint(
 	gateID, gateKind string,
 	meta session.SessionMeta,
 	turnID string,
@@ -1840,6 +1877,11 @@ func buildCheckpoint(
 	gated llm.ToolCall,
 	remaining []llm.ToolCall,
 ) session.TurnCheckpoint {
+	rt := e.getRuntime(meta.SessionID)
+	rt.mu.Lock()
+	isTainted := rt.taintedTurn
+	isQuiet := rt.quietTurn
+	rt.mu.Unlock()
 	rem := make([]session.PendingToolCall, len(remaining))
 	for i, r := range remaining {
 		rem[i] = session.PendingToolCall{ID: r.ID, Name: r.Name, Arguments: r.Arguments}
@@ -1854,6 +1896,8 @@ func buildCheckpoint(
 		Iteration:        iter,
 		RuleKey:          ruleKey,
 		Reason:           reason,
+		Tainted:          isTainted,
+		Quiet:            isQuiet,
 		OutboundRequest:  outboundRequest,
 		CompletedResults: completed,
 		GatedCall:        session.PendingToolCall{ID: gated.ID, Name: gated.Name, Arguments: gated.Arguments},

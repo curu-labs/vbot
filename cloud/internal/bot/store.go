@@ -221,6 +221,8 @@ func (s *SQLStore) initSchema() error {
 			prompt TEXT NOT NULL,
 			enabled INTEGER NOT NULL DEFAULT 1,
 			next_run_ms BIGINT NOT NULL,
+			claim_until_ms BIGINT NOT NULL DEFAULT 0,
+			retry_count INTEGER NOT NULL DEFAULT 0,
 			last_run_ms BIGINT NOT NULL DEFAULT 0,
 			last_status TEXT NOT NULL DEFAULT '',
 			created_at_ms BIGINT NOT NULL
@@ -237,6 +239,8 @@ func (s *SQLStore) initSchema() error {
 			note TEXT NOT NULL,
 			origin_prompt TEXT NOT NULL DEFAULT '',
 			deadline_ms BIGINT NOT NULL,
+			claim_until_ms BIGINT NOT NULL DEFAULT 0,
+			retry_count INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'waiting',
 			created_at_ms BIGINT NOT NULL
 		);`,
@@ -247,6 +251,11 @@ func (s *SQLStore) initSchema() error {
 			return err
 		}
 	}
+	// Idempotent migrations for databases created before two-phase schedule/wakeup claim leases.
+	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
 	return s.initM5Schema()
 }
 

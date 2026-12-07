@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -117,4 +118,101 @@ func TestBotLifecycleMemoriesSchedulesAndWakeups(t *testing.T) {
 		t.Fatalf("expected fired wakeup to clear runner sleep exemption")
 	}
 	_ = sched
+}
+
+func TestReliableScheduleRetryMissedCatchupOnceAndEarlyProcessExit(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st, err := NewSQLStore(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := tenant.Principal{OrgID: "org_acme", UserID: "alice"}
+	b, err := st.CreateBot(context.Background(), alice, "sess_rel", CreateBotInput{
+		TemplateID: "oncall-sentinel",
+		RunnerID:   "vm-user-alice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Intra-hour <3m burst (`0,1 9 * * *`) MUST be rejected even when saved after 09:01!
+	baseNow := time.Date(2026, 12, 6, 9, 0, 30, 0, time.UTC)
+	if _, err := st.SaveSchedule(context.Background(), alice, SaveScheduleInput{
+		BotID:    b.BotID,
+		CronExpr: "0,1 9 * * *",
+		Prompt:   "burst",
+	}, baseNow); err == nil {
+		t.Fatalf("expected 0,1 9 * * * to be rejected by ValidateCronMinGap")
+	}
+
+	// One-shot schedule (`once_at_ms`) must NOT be lost when `submit` fails transiently (e.g. turn quota full)
+	onceTarget := baseNow.Add(5 * time.Minute)
+	if _, err := st.SaveSchedule(context.Background(), alice, SaveScheduleInput{
+		BotID:    b.BotID,
+		Name:     "一次性发布提醒",
+		OnceAtMs: onceTarget.UnixMilli(),
+		Prompt:   "核对发布状态",
+	}, baseNow); err != nil {
+		t.Fatal(err)
+	}
+
+	failErr := errors.New("quota exceeded")
+	if n := st.DispatchDue(context.Background(), onceTarget.Add(time.Second), func(_ context.Context, _, _, _ string) error {
+		return failErr
+	}); n != 0 {
+		t.Fatalf("expected 0 successful triggers on transient failure, got %d", n)
+	}
+	scheds, _ := st.ListSchedules(context.Background(), alice, b.BotID)
+	if len(scheds) != 1 || !scheds[0].Enabled || !strings.HasPrefix(scheds[0].LastStatus, "retrying") {
+		t.Fatalf("expected one-shot schedule to stay enabled with retry backoff, got %+v", scheds)
+	}
+
+	// After 31s backoff elapses, retry succeeds and disables the one-shot schedule cleanly
+	var delivered int
+	if n := st.DispatchDue(context.Background(), onceTarget.Add(35*time.Second), func(_ context.Context, _, _, _ string) error {
+		delivered++
+		return nil
+	}); n != 1 || delivered != 1 {
+		t.Fatalf("expected retry to deliver once after backoff, got n=%d delivered=%d", n, delivered)
+	}
+	schedsAfter, _ := st.ListSchedules(context.Background(), alice, b.BotID)
+	if len(schedsAfter) != 1 || schedsAfter[0].Enabled || schedsAfter[0].LastStatus != "triggered" {
+		t.Fatalf("expected delivered one-shot schedule to disable itself, got %+v", schedsAfter)
+	}
+
+	// Early `process_exit` wakeup via probe fires BEFORE the 60-minute deadline!
+	_, err = st.RegisterWakeup(context.Background(), RegisterWakeupInput{
+		SessionID:    "sess_rel",
+		EventKind:    "process_exit",
+		TargetID:     "bg_99",
+		Minutes:      60,
+		Note:         "检查测试结果",
+		OriginPrompt: "运行全量集成测试",
+	}, baseNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wakeMsg string
+	fired := st.DispatchDueWithProbe(
+		context.Background(),
+		baseNow.Add(10*time.Second),
+		func(_ context.Context, runnerID, procID string) (bool, int, bool) {
+			if runnerID == "vm-user-alice" && procID == "bg_99" {
+				return true, 0, false
+			}
+			return false, 0, false
+		},
+		func(_ context.Context, _, _, prompt string) error {
+			wakeMsg = prompt
+			return nil
+		},
+	)
+	if fired != 1 || !strings.Contains(wakeMsg, "退出码：0") || !strings.Contains(wakeMsg, "运行全量集成测试") {
+		t.Fatalf("expected early process_exit wakeup with exit code & origin prompt, got fired=%d msg=%q", fired, wakeMsg)
+	}
 }

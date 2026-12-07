@@ -49,6 +49,12 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 	if cp.DevSSO {
 		return true
 	}
+	for _, entry := range cp.AdminUsers {
+		t := strings.TrimSpace(entry)
+		if t != "" && (strings.EqualFold(t, caller.UserID) || strings.EqualFold(t, caller.Email)) {
+			return true
+		}
+	}
 	if admins := strings.TrimSpace(os.Getenv("VBOT_ADMIN_USERS")); admins != "" {
 		for _, entry := range strings.Split(admins, ",") {
 			t := strings.TrimSpace(entry)
@@ -57,7 +63,7 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 			}
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(caller.UserID), "admin") || strings.HasPrefix(strings.ToLower(caller.Email), "admin@") {
+	if caller.UserID == "admin_root" {
 		return true
 	}
 	if apps := cp.ensureAppStore(); apps != nil && apps.IsUserAdmin(ctx, caller) {
@@ -949,8 +955,10 @@ func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(w http.ResponseWriter, r *http
 		return
 	}
 	if strings.TrimSpace(returnOrigin) != "" {
-		http.Redirect(w, r, returnOrigin, http.StatusFound)
-		return
+		if safeOrigin, oerr := tenant.SanitizeAllowedReturnOrigin(returnOrigin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0); oerr == nil && safeOrigin != "" {
+			http.Redirect(w, r, safeOrigin, http.StatusFound)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "<!doctype html><html><body><h3>✅ 已成功连接外部应用：%s</h3><p>可以关闭此窗口返回 VBot 工作台。</p></body></html>", conn.Name)

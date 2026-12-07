@@ -323,6 +323,19 @@ func (s *Store) CompleteDelegation(ctx context.Context, delegationID, status str
 	)
 }
 
+// FailWaitingByParentTurn clears any active `waiting` edge initiated by `parentTurnID`
+// when that parent turn is cancelled or its checkpoint expires, preventing stale deadlock edges.
+func (s *Store) FailWaitingByParentTurn(ctx context.Context, parentTurnID string) {
+	if s == nil || parentTurnID == "" {
+		return
+	}
+	_, _ = s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bot_delegations SET status = ?, updated_at_ms = ? WHERE parent_turn_id = ? AND status = ?`),
+		StatusFailed, time.Now().UnixMilli(), parentTurnID, StatusWaiting,
+	)
+}
+
 func (s *Store) LookupHandedToTurn(ctx context.Context, turnID string) string {
 	if s == nil || turnID == "" {
 		return ""

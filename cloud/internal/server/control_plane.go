@@ -59,9 +59,10 @@ type ControlPlane struct {
 	appsMu                sync.Mutex
 	m4Mu                  sync.Mutex
 	DevSSO                bool
-	AllowedOrigins []string
-	WebDistDir     string
-	upgrader       websocket.Upgrader
+	AdminUsers            []string
+	AllowedOrigins        []string
+	WebDistDir            string
+	upgrader              websocket.Upgrader
 }
 
 func NewControlPlane(store session.Store, runners *runner.Hub, engine *loop.Engine) *ControlPlane {
@@ -72,7 +73,7 @@ func NewAuthenticatedControlPlane(store session.Store, runners *runner.Hub, engi
 	if authn == nil {
 		authn = tenant.NewAuthenticator("")
 	}
-	return &ControlPlane{
+	cp := &ControlPlane{
 		Store:   store,
 		Runners: runners,
 		Engine:  engine,
@@ -81,6 +82,8 @@ func NewAuthenticatedControlPlane(store session.Store, runners *runner.Hub, engi
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
+	_ = cp.ensureBotStore()
+	return cp
 }
 
 func (cp *ControlPlane) Handler() http.Handler {
@@ -123,16 +126,21 @@ func (cp *ControlPlane) serveWebBotSPA(distDir string) http.Handler {
 	fs := http.FileServer(http.Dir(distDir))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
-		if clean == "." || clean == "" {
+		if clean == "." || clean == "" || clean == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
 			http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
 			return
 		}
 		fullPath := filepath.Join(distDir, clean)
 		if info, err := os.Stat(fullPath); err == nil && !info.IsDir() {
+			if clean == "assets/index.js" || clean == "assets/index.css" {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
 			fs.ServeHTTP(w, r)
 			return
 		}
 		// SPA fallback to index.html for client-side routes
+		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, filepath.Join(distDir, "index.html"))
 	})
 }

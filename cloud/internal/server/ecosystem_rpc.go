@@ -185,13 +185,8 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		if cronExpr == "" || promptText == "" {
 			return true, "", "", nil, errors.New("cron_expr and prompt are required for schedule_create")
 		}
-		t1, cerr := bot.NextCronTick(cronExpr, time.Now())
-		if cerr != nil {
+		if _, cerr := bot.ValidateCronMinGap(cronExpr, time.Now()); cerr != nil {
 			return true, "", "", nil, fmt.Errorf("invalid cron_expr: %w", cerr)
-		}
-		t2, cerr := bot.NextCronTick(cronExpr, t1)
-		if cerr != nil || t2.Sub(t1).Milliseconds() < bot.MinScheduleGapMs {
-			return true, "", "", nil, errors.New("cron interval must be at least 3 minutes")
 		}
 		existing, _ := bots.ListSchedules(ctx, caller, prof.BotID)
 		if len(existing) >= bot.MaxSchedulesPerBot {

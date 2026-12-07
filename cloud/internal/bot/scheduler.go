@@ -34,6 +34,35 @@ type RegisterWakeupInput struct {
 
 type TurnTriggerFunc func(ctx context.Context, sessionID, runnerID, prompt string) error
 
+// ProcessExitProbeFunc checks whether a background task on `runnerID` has finished (`exited=true`).
+type ProcessExitProbeFunc func(ctx context.Context, runnerID, processID string) (exited bool, exitCode int, notFound bool)
+
+const (
+	scheduleClaimLeaseMs       = 60_000
+	maxScheduleDeliveryRetries = 5
+)
+
+// ValidateCronMinGap ensures a 5-field cron expression never fires twice within `MinScheduleGapMs` (3 minutes),
+// catching intra-hour bursts like `0,1 9 * * *` even when evaluated after 09:01.
+func ValidateCronMinGap(cronExpr string, from time.Time) (time.Time, error) {
+	first, err := NextCronTick(cronExpr, from)
+	if err != nil {
+		return time.Time{}, err
+	}
+	prev := first
+	for i := 0; i < 8; i++ {
+		nxt, err := NextCronTick(cronExpr, prev)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if nxt.Sub(prev).Milliseconds() < MinScheduleGapMs {
+			return time.Time{}, fmt.Errorf("%w: cron interval must be at least 3 minutes", ErrInvalidSchedule)
+		}
+		prev = nxt
+	}
+	return first, nil
+}
+
 // SaveSchedule creates or updates a Bot schedule (`cron`, `interval_minutes`, or `once_at_ms`),
 // enforcing the >= 3-minute gap rule from `bot-lite`.
 func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in SaveScheduleInput, now time.Time) (Schedule, error) {
@@ -54,16 +83,9 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 	var nextMs int64
 	switch {
 	case cronExpr != "":
-		t1, err := NextCronTick(cronExpr, now)
+		t1, err := ValidateCronMinGap(cronExpr, now)
 		if err != nil {
 			return Schedule{}, err
-		}
-		t2, err := NextCronTick(cronExpr, t1)
-		if err != nil {
-			return Schedule{}, err
-		}
-		if t2.Sub(t1).Milliseconds() < MinScheduleGapMs {
-			return Schedule{}, fmt.Errorf("%w: cron interval must be at least 3 minutes", ErrInvalidSchedule)
 		}
 		nextMs = t1.UnixMilli()
 	case in.IntervalMinutes > 0:
@@ -105,7 +127,9 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 				once_at_ms = EXCLUDED.once_at_ms,
 				prompt = EXCLUDED.prompt,
 				enabled = EXCLUDED.enabled,
-				next_run_ms = EXCLUDED.next_run_ms`),
+				next_run_ms = EXCLUDED.next_run_ms,
+				claim_until_ms = 0,
+				retry_count = 0`),
 		schedID, b.BotID, caller.OrgID, caller.UserID, name, cronExpr, in.IntervalMinutes, in.OnceAtMs,
 		promptText, enInt, nextMs, nowMs,
 	)
@@ -296,36 +320,61 @@ func (s *SQLStore) HasActiveProcessWakeupForRunner(ctx context.Context, runnerID
 // DispatchDue scans due schedules and wakeups atomically (`missed multiple ticks -> fire once`)
 // and triggers turns via `submit`.
 func (s *SQLStore) DispatchDue(ctx context.Context, now time.Time, submit TurnTriggerFunc) int {
+	return s.DispatchDueWithProbe(ctx, now, nil, submit)
+}
+
+// DispatchDueWithProbe implements multi-pod two-phase SQL claim-and-commit delivery for schedules and wakeups:
+// - Missed multiple cron/interval ticks while offline catch up at most once (`NextCronTick(expr, now)`).
+// - Transient `submit` failures (quota contention, waking VM) preserve one-shot and recurring schedules
+//   with bounded exponential backoff instead of silently dropping the run.
+// - Optional `probe` wakes `process_exit` waiters as soon as the background task finishes.
+func (s *SQLStore) DispatchDueWithProbe(ctx context.Context, now time.Time, probe ProcessExitProbeFunc, submit TurnTriggerFunc) int {
 	if s == nil || submit == nil {
 		return 0
 	}
 	nowMs := now.UnixMilli()
+	claimUntil := nowMs + scheduleClaimLeaseMs
 	fired := 0
 
-	// 1. Due schedules
+	// 1. Due schedules (ordered oldest-first)
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT s.schedule_id, s.bot_id, s.cron_expr, s.interval_minutes, s.once_at_ms, s.prompt, b.session_id, b.runner_id
+		s.rebind(`SELECT s.schedule_id, s.bot_id, s.cron_expr, s.interval_minutes, s.once_at_ms, s.prompt, s.next_run_ms, s.retry_count, b.session_id, b.runner_id
 			FROM bot_schedules s JOIN bots b ON s.bot_id = b.bot_id
-			WHERE s.enabled = 1 AND s.next_run_ms <= ? LIMIT 20`),
-		nowMs,
+			WHERE s.enabled = 1 AND s.next_run_ms <= ? AND s.claim_until_ms <= ?
+			ORDER BY s.next_run_ms ASC LIMIT 20`),
+		nowMs, nowMs,
 	)
 	if err == nil {
 		type dueSched struct {
 			id, botID, cronExpr, prompt, sessionID, runnerID string
-			intervalMin                                      int
-			onceMs                                           int64
+			intervalMin, retryCount                          int
+			onceMs, nextRunMs                                int64
 		}
 		var list []dueSched
 		for rows.Next() {
 			var d dueSched
-			if err := rows.Scan(&d.id, &d.botID, &d.cronExpr, &d.intervalMin, &d.onceMs, &d.prompt, &d.sessionID, &d.runnerID); err == nil {
+			if err := rows.Scan(&d.id, &d.botID, &d.cronExpr, &d.intervalMin, &d.onceMs, &d.prompt, &d.nextRunMs, &d.retryCount, &d.sessionID, &d.runnerID); err == nil {
 				list = append(list, d)
 			}
 		}
 		rows.Close()
 
 		for _, d := range list {
+			// Phase 1: Atomic SQL claim lease so only ONE pod dispatches this due tick.
+			res, uerr := s.db.ExecContext(
+				ctx,
+				s.rebind(`UPDATE bot_schedules SET claim_until_ms = ?
+					WHERE schedule_id = ? AND enabled = 1 AND next_run_ms = ? AND claim_until_ms <= ?`),
+				claimUntil, d.id, d.nextRunMs, nowMs,
+			)
+			if uerr != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+
 			var nextMs int64
 			nextEnabled := 1
 			if d.cronExpr != "" {
@@ -342,55 +391,86 @@ func (s *SQLStore) DispatchDue(ctx context.Context, now time.Time, submit TurnTr
 				nextMs = d.onceMs
 			}
 
-			// Atomic compare-and-advance so only ONE pod claims this due schedule tick!
-			res, uerr := s.db.ExecContext(
-				ctx,
-				s.rebind(`UPDATE bot_schedules SET next_run_ms = ?, enabled = ?, last_run_ms = ?, last_status = 'triggered'
-					WHERE schedule_id = ? AND enabled = 1 AND next_run_ms <= ?`),
-				nextMs, nextEnabled, nowMs, d.id, nowMs,
-			)
-			if uerr != nil {
-				continue
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				continue
-			}
-
 			fullPrompt := fmt.Sprintf("[定时任务]\n%s\n\n（提示：若本次检查无任何新变化或异常需要汇报，请调用 no_update 工具静默结束本轮。）", d.prompt)
 			if err := submit(ctx, d.sessionID, d.runnerID, fullPrompt); err != nil {
-				_, _ = s.db.ExecContext(ctx, s.rebind(`UPDATE bot_schedules SET last_status = ? WHERE schedule_id = ?`), "error: "+err.Error(), d.id)
+				attempts := d.retryCount + 1
+				backoffMs := int64(30_000) << (attempts - 1)
+				retryAtMs := nowMs + backoffMs
+				if attempts < maxScheduleDeliveryRetries && (nextEnabled == 0 || nextMs <= nowMs || retryAtMs < nextMs) {
+					_, _ = s.db.ExecContext(
+						ctx,
+						s.rebind(`UPDATE bot_schedules SET claim_until_ms = ?, retry_count = ?, last_status = ? WHERE schedule_id = ?`),
+						retryAtMs, attempts, fmt.Sprintf("retrying (%d/%d): %s", attempts, maxScheduleDeliveryRetries, err.Error()), d.id,
+					)
+				} else {
+					_, _ = s.db.ExecContext(
+						ctx,
+						s.rebind(`UPDATE bot_schedules SET next_run_ms = ?, enabled = ?, claim_until_ms = 0, retry_count = 0, last_run_ms = ?, last_status = ? WHERE schedule_id = ?`),
+						nextMs, nextEnabled, nowMs, "error: "+err.Error(), d.id,
+					)
+				}
 			} else {
+				_, _ = s.db.ExecContext(
+					ctx,
+					s.rebind(`UPDATE bot_schedules SET next_run_ms = ?, enabled = ?, claim_until_ms = 0, retry_count = 0, last_run_ms = ?, last_status = 'triggered' WHERE schedule_id = ?`),
+					nextMs, nextEnabled, nowMs, d.id,
+				)
 				fired++
 			}
 		}
 	}
 
-	// 2. Due wakeups (`timer` deadline or `process_exit` timeout)
-	wrows, werr := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT w.wakeup_id, w.session_id, w.event_kind, w.target_id, w.note, w.origin_prompt, b.runner_id
-			FROM bot_wakeups w JOIN bots b ON w.bot_id = b.bot_id
-			WHERE w.status = 'waiting' AND w.deadline_ms <= ? LIMIT 20`),
-		nowMs,
-	)
+	// 2. Wakeups (`timer` deadline, `process_exit` early exit via `probe`, or `process_exit` timeout)
+	wakeQuery := `SELECT w.wakeup_id, w.session_id, w.event_kind, w.target_id, w.note, w.origin_prompt, w.deadline_ms, w.retry_count, b.runner_id
+		FROM bot_wakeups w JOIN bots b ON w.bot_id = b.bot_id
+		WHERE w.status = 'waiting' AND w.claim_until_ms <= ? AND (w.deadline_ms <= ?`
+	wakeArgs := []any{nowMs, nowMs}
+	if probe != nil {
+		wakeQuery += ` OR w.event_kind = 'process_exit'`
+	}
+	wakeQuery += `) ORDER BY w.deadline_ms ASC LIMIT 20`
+
+	wrows, werr := s.db.QueryContext(ctx, s.rebind(wakeQuery), wakeArgs...)
 	if werr == nil {
 		type dueWake struct {
 			id, sessionID, kind, target, note, origin, runnerID string
+			deadlineMs                                          int64
+			retryCount                                          int
 		}
 		var wlist []dueWake
 		for wrows.Next() {
 			var dw dueWake
-			if err := wrows.Scan(&dw.id, &dw.sessionID, &dw.kind, &dw.target, &dw.note, &dw.origin, &dw.runnerID); err == nil {
+			if err := wrows.Scan(&dw.id, &dw.sessionID, &dw.kind, &dw.target, &dw.note, &dw.origin, &dw.deadlineMs, &dw.retryCount, &dw.runnerID); err == nil {
 				wlist = append(wlist, dw)
 			}
 		}
 		wrows.Close()
 
 		for _, dw := range wlist {
+			header := "[唤醒] 约定的等待时间已到。"
+			if dw.kind == "process_exit" {
+				if dw.deadlineMs > nowMs {
+					if probe == nil || dw.runnerID == "" || dw.target == "" {
+						continue
+					}
+					exited, exitCode, notFound := probe(ctx, dw.runnerID, dw.target)
+					if !exited && !notFound {
+						continue
+					}
+					if notFound {
+						header = fmt.Sprintf("[唤醒] 后台进程 %s 已不存在（可能已结束或执行器重启），请检查工作区状态。", dw.target)
+					} else {
+						header = fmt.Sprintf("[唤醒] 后台进程 %s 已结束（退出码：%d），请使用 TaskOutput 查看完整输出。", dw.target, exitCode)
+					}
+				} else {
+					header = fmt.Sprintf("[唤醒] 等待后台进程 %s 已到达最长等待时限（请检查其最新状态）。", dw.target)
+				}
+			}
+
 			res, uerr := s.db.ExecContext(
 				ctx,
-				s.rebind(`UPDATE bot_wakeups SET status = 'fired' WHERE wakeup_id = ? AND status = 'waiting'`),
-				dw.id,
+				s.rebind(`UPDATE bot_wakeups SET claim_until_ms = ? WHERE wakeup_id = ? AND status = 'waiting' AND claim_until_ms <= ?`),
+				claimUntil, dw.id, nowMs,
 			)
 			if uerr != nil {
 				continue
@@ -399,16 +479,33 @@ func (s *SQLStore) DispatchDue(ctx context.Context, now time.Time, submit TurnTr
 				continue
 			}
 
-			header := "[唤醒] 约定的等待时间已到。"
-			if dw.kind == "process_exit" {
-				header = fmt.Sprintf("[唤醒] 等待后台进程 %s 已到达最长等待时限（请检查其最新状态）。", dw.target)
-			}
 			msg := fmt.Sprintf("%s\n你之前留下的待办备注：%s", header, dw.note)
 			if dw.origin != "" {
 				msg += fmt.Sprintf("\n当初的原始请求摘要：%s", dw.origin)
 			}
 			if err := submit(ctx, dw.sessionID, dw.runnerID, msg); err == nil {
+				_, _ = s.db.ExecContext(
+					ctx,
+					s.rebind(`UPDATE bot_wakeups SET status = 'fired', claim_until_ms = 0 WHERE wakeup_id = ?`),
+					dw.id,
+				)
 				fired++
+			} else {
+				attempts := dw.retryCount + 1
+				if attempts < maxScheduleDeliveryRetries {
+					backoffMs := int64(30_000) << (attempts - 1)
+					_, _ = s.db.ExecContext(
+						ctx,
+						s.rebind(`UPDATE bot_wakeups SET claim_until_ms = ?, retry_count = ? WHERE wakeup_id = ?`),
+						nowMs+backoffMs, attempts, dw.id,
+					)
+				} else {
+					_, _ = s.db.ExecContext(
+						ctx,
+						s.rebind(`UPDATE bot_wakeups SET status = 'failed', claim_until_ms = 0, retry_count = ? WHERE wakeup_id = ?`),
+						attempts, dw.id,
+					)
+				}
 			}
 		}
 	}
