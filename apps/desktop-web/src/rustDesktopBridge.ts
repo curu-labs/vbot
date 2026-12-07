@@ -231,6 +231,8 @@ export class RustDesktopHostController {
   private cachedSnapshot: RustDesktopSnapshot | null = null;
   private listeners = new Set<() => void>();
   private statusTimer: ReturnType<typeof setInterval> | null = null;
+  private ssoPollTimer: ReturnType<typeof setInterval> | null = null;
+  private ssoWatchUntil = 0;
   private workspaceGeneration = 0;
   private updatingCloudConnection = false;
 
@@ -276,6 +278,14 @@ export class RustDesktopHostController {
     this.cloud.subscribe(() => this.notify());
 
     if (cloudOptions.autoConnect !== false) {
+      const initialAuth = cloudOptions.initialConfig?.authToken ?? '';
+      const resolvedAuth = this.cloud.getSnapshot().config.authToken;
+      if (!initialAuth && resolvedAuth) {
+        void this.updateCloudConnection({
+          serverUrl: this.cloud.getSnapshot().config.serverUrl,
+          authToken: resolvedAuth,
+        }).catch(() => {});
+      }
       void this.pollLocalBotStatus();
       this.statusTimer = setInterval(() => void this.pollLocalBotStatus(), 3_000);
     }
@@ -305,6 +315,7 @@ export class RustDesktopHostController {
 
   dispose(): void {
     if (this.statusTimer) clearInterval(this.statusTimer);
+    if (this.ssoPollTimer) clearInterval(this.ssoPollTimer);
     this.cloud.dispose();
   }
 
@@ -336,9 +347,71 @@ export class RustDesktopHostController {
       const st = await this.callLocalJson<LocalRustBotDaemonStatus>('/api/desktop/status');
       if (generation !== this.workspaceGeneration) return;
       this.localBot = st;
+      if (
+        !this.updatingCloudConnection &&
+        (!this.cloud.getSnapshot().config.authToken || Date.now() < this.ssoWatchUntil)
+      ) {
+        await this.syncAuthFromDesktopHost();
+      }
       this.notify();
     } catch {
       // ignore
+    }
+  }
+
+  private async syncAuthFromDesktopHost(): Promise<boolean> {
+    try {
+      const cfg = await this.callLocalJson<{
+        serverUrl?: string;
+        authToken?: string;
+        selectedRunnerId?: string;
+      }>('/api/desktop/config');
+      const cur = this.cloud.getSnapshot().config;
+      if (
+        typeof cfg.authToken === 'string' &&
+        cfg.authToken.trim() !== '' &&
+        (cfg.authToken !== cur.authToken || (cfg.serverUrl && cfg.serverUrl !== cur.serverUrl))
+      ) {
+        this.ssoWatchUntil = 0;
+        if (this.ssoPollTimer) {
+          clearInterval(this.ssoPollTimer);
+          this.ssoPollTimer = null;
+        }
+        this.cloud.replaceConnectionConfig({
+          serverUrl: cfg.serverUrl || cur.serverUrl,
+          authToken: cfg.authToken,
+          selectedRunnerId: cfg.selectedRunnerId || cur.selectedRunnerId,
+        });
+        this.notify();
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  async startDesktopSso(serverUrl?: string): Promise<void> {
+    const targetServer = (serverUrl ?? this.cloud.getSnapshot().config.serverUrl).trim();
+    const res = await this.callLocalJson<{ loginUrl: string; nonce: string }>(
+      '/api/desktop/sso/start',
+      { serverUrl: targetServer },
+    );
+    this.ssoWatchUntil = Date.now() + 180_000;
+    if (this.ssoPollTimer) clearInterval(this.ssoPollTimer);
+    this.ssoPollTimer = setInterval(() => {
+      if (Date.now() >= this.ssoWatchUntil) {
+        if (this.ssoPollTimer) {
+          clearInterval(this.ssoPollTimer);
+          this.ssoPollTimer = null;
+        }
+        return;
+      }
+      void this.syncAuthFromDesktopHost();
+      void this.pollLocalBotStatus();
+    }, 900);
+    if (typeof window !== 'undefined' && res.loginUrl) {
+      window.location.assign(res.loginUrl);
     }
   }
 

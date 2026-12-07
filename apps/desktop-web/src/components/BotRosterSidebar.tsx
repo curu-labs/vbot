@@ -2,10 +2,13 @@ import { useMemo, useState } from 'react';
 import {
   Bell,
   Blocks,
+  Check,
   Cloud,
+  Copy,
   Crown,
   FolderOpen,
   Inbox,
+  LogIn,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -16,7 +19,7 @@ import {
 } from 'lucide-react';
 import { Button } from '@vcoder/ui/components/button';
 import { cn } from '@vcoder/ui/lib/utils';
-import type { ConnectionStatus } from '../cloudBotBridge.ts';
+import type { CloudBotSnapshot, ConnectionStatus } from '../cloudBotBridge.ts';
 import type { BotSummary, MachineStatusInfo } from '../botClient.ts';
 
 export interface BotRosterSidebarProps {
@@ -29,6 +32,8 @@ export interface BotRosterSidebarProps {
   connectionStatus: ConnectionStatus;
   serverUrl: string;
   authToken: string;
+  authState?: CloudBotSnapshot['auth'];
+  desktopMode?: boolean;
   lastError: string | null;
   isBotUnread: (bot: BotSummary) => boolean;
   onSelectBot: (botId: string) => void;
@@ -37,6 +42,7 @@ export interface BotRosterSidebarProps {
   onOpenPendingInbox: () => void;
   onWakeMachine: () => Promise<void>;
   onSaveConnection: (serverUrl: string, authToken: string) => Promise<void>;
+  onLoginWithSso?: (serverUrl?: string) => Promise<void>;
   onOpenCommandPalette: () => void;
   onOpenLocalFolder: () => void;
   onShowEcosystem: () => void;
@@ -69,6 +75,8 @@ export function BotRosterSidebar({
   connectionStatus,
   serverUrl,
   authToken,
+  authState,
+  desktopMode = false,
   lastError,
   isBotUnread,
   onSelectBot,
@@ -77,6 +85,7 @@ export function BotRosterSidebar({
   onOpenPendingInbox,
   onWakeMachine,
   onSaveConnection,
+  onLoginWithSso,
   onOpenCommandPalette,
   onOpenLocalFolder,
   onShowEcosystem,
@@ -85,11 +94,20 @@ export function BotRosterSidebar({
   const [filterOpen, setFilterOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [connOpen, setConnOpen] = useState(false);
+  const defaultDraftToken = authToken || (authState?.authRequired === false ? 'local:local-user' : '');
   const [draftUrl, setDraftUrl] = useState(serverUrl || 'http://127.0.0.1:8787');
-  const [draftToken, setDraftToken] = useState(authToken || 'local:local-user');
+  const [draftToken, setDraftToken] = useState(defaultDraftToken);
   const [connBusy, setConnBusy] = useState(false);
+  const [ssoBusy, setSsoBusy] = useState(false);
+  const [copiedToken, setCopiedToken] = useState(false);
   const [wakeBusy, setWakeBusy] = useState(false);
   const [connErr, setConnErr] = useState<string | null>(null);
+  const canLoginWithSso = Boolean(
+    onLoginWithSso && (authState?.ssoEnabled || authState?.devLoginEnabled),
+  );
+  const ssoButtonLabel = authState?.devLoginEnabled
+    ? '一键开发登录'
+    : `${authState?.providerName || 'SSO'} 登录`;
 
   const filteredBots = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -118,9 +136,33 @@ export function BotRosterSidebar({
 
   const openConnPanel = () => {
     setDraftUrl(serverUrl || 'http://127.0.0.1:8787');
-    setDraftToken(authToken || 'local:local-user');
+    setDraftToken(authToken || (authState?.authRequired === false ? 'local:local-user' : ''));
     setConnErr(null);
     setConnOpen((prev) => !prev);
+  };
+
+  const handleSsoLogin = async () => {
+    if (!onLoginWithSso) return;
+    setSsoBusy(true);
+    setConnErr(null);
+    try {
+      await onLoginWithSso(draftUrl.trim() || serverUrl);
+    } catch (err) {
+      setConnErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSsoBusy(false);
+    }
+  };
+
+  const handleCopyToken = async () => {
+    if (!authToken || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(authToken);
+      setCopiedToken(true);
+      setTimeout(() => setCopiedToken(false), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
   };
 
   const handleSaveConn = async (e: React.FormEvent) => {
@@ -443,9 +485,28 @@ export function BotRosterSidebar({
                 {lastError}
               </p>
             )}
-            <Button size="sm" variant="default" className="w-full" onClick={openConnPanel}>
-              配置云端连接
-            </Button>
+            <div className="flex flex-col gap-1.5">
+              {canLoginWithSso && (
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="w-full gap-1.5"
+                  disabled={ssoBusy}
+                  onClick={() => void handleSsoLogin()}
+                >
+                  <LogIn className="size-3.5" />
+                  <span>{ssoBusy ? '正在发起登录…' : ssoButtonLabel}</span>
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant={canLoginWithSso ? 'outline' : 'default'}
+                className="w-full"
+                onClick={openConnPanel}
+              >
+                配置云端连接
+              </Button>
+            </div>
           </div>
         ) : (
           <>
@@ -497,7 +558,20 @@ export function BotRosterSidebar({
             onSubmit={handleSaveConn}
             className="space-y-2 rounded-xl border border-border bg-popover p-2.5 text-xs shadow-sm"
           >
-            <div className="font-medium text-popover-foreground">云端控制面连接</div>
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-popover-foreground">云端控制面连接</span>
+              {authToken && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyToken()}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  title="复制当前访问令牌供桌面或 CLI 使用"
+                >
+                  {copiedToken ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+                  <span>{copiedToken ? '已复制' : '复制令牌'}</span>
+                </button>
+              )}
+            </div>
             <input
               type="text"
               value={draftUrl}
@@ -506,20 +580,40 @@ export function BotRosterSidebar({
               className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
             />
             <input
-              type="text"
+              type="password"
               value={draftToken}
               onChange={(e) => setDraftToken(e.target.value)}
-              placeholder="org:user 或 Bearer Token"
+              placeholder={
+                authState?.authRequired
+                  ? '粘贴 JWT 访问令牌，或使用下方一键登录'
+                  : '访问令牌（无鉴权模式可填 local:local-user）'
+              }
+              autoComplete="off"
               className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
             />
             {connErr && <div className="text-2xs text-destructive">{connErr}</div>}
-            <div className="flex justify-end gap-1.5">
-              <Button type="button" size="sm" variant="ghost" onClick={() => setConnOpen(false)}>
-                取消
-              </Button>
-              <Button type="submit" size="sm" variant="default" disabled={connBusy}>
-                {connBusy ? '连接中…' : '保存并连接'}
-              </Button>
+            <div className="flex items-center justify-between gap-1.5">
+              {canLoginWithSso ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={ssoBusy || connBusy}
+                  onClick={() => void handleSsoLogin()}
+                >
+                  {ssoBusy ? '登录中…' : ssoButtonLabel}
+                </Button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-1.5">
+                <Button type="button" size="sm" variant="ghost" onClick={() => setConnOpen(false)}>
+                  取消
+                </Button>
+                <Button type="submit" size="sm" variant="default" disabled={connBusy}>
+                  {connBusy ? '连接中…' : '保存并连接'}
+                </Button>
+              </div>
             </div>
           </form>
         )}
@@ -581,23 +675,26 @@ export function BotRosterSidebar({
         {/* Compact Local Workbench Utilities */}
         <div className="flex items-center justify-between px-0.5 text-muted-foreground">
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={onOpenLocalFolder}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-2xs hover:bg-sidebar-accent hover:text-foreground"
-              title="切换本机绑定的工作目录"
-            >
-              <FolderOpen className="size-3" />
-              <span>本机目录</span>
-            </button>
+            {desktopMode && (
+              <button
+                type="button"
+                onClick={onOpenLocalFolder}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-2xs hover:bg-sidebar-accent hover:text-foreground"
+                title="切换本机绑定的工作目录"
+              >
+                <FolderOpen className="size-3" />
+                <span>本机目录</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onShowEcosystem}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-2xs hover:bg-sidebar-accent hover:text-foreground"
-              title="管理 MCP、插件与技能"
+              disabled={!connected}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-2xs hover:bg-sidebar-accent hover:text-foreground disabled:opacity-40"
+              title="管理当前同事的外部应用连接与技能库"
             >
               <Blocks className="size-3" />
-              <span>MCP/技能</span>
+              <span>应用/技能</span>
             </button>
             {onOpenPlatformSettings && (
               <button

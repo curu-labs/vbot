@@ -375,32 +375,39 @@ export function resolveInitialCloudBotConfig(overrides?: Partial<CloudBotConfig>
       ? window.location.origin
       : 'http://127.0.0.1:8787';
 
+  const firstNonEmpty = (...vals: Array<string | undefined>): string | undefined =>
+    vals.find((v) => typeof v === 'string' && v.trim() !== '');
+
   const resolved: CloudBotConfig = {
     serverUrl:
-      overrides?.serverUrl ??
-      queryCfg.serverUrl ??
-      injected.serverUrl ??
-      persisted.serverUrl ??
-      defaultOrigin,
+      firstNonEmpty(
+        overrides?.serverUrl,
+        queryCfg.serverUrl,
+        injected.serverUrl,
+        persisted.serverUrl,
+      ) ?? defaultOrigin,
     authToken:
-      overrides?.authToken ??
-      hashToken ??
-      queryCfg.authToken ??
-      injected.authToken ??
-      persisted.authToken ??
-      '',
+      firstNonEmpty(
+        hashToken,
+        overrides?.authToken,
+        queryCfg.authToken,
+        injected.authToken,
+        persisted.authToken,
+      ) ?? '',
     selectedRunnerId:
-      overrides?.selectedRunnerId ??
-      queryCfg.selectedRunnerId ??
-      injected.selectedRunnerId ??
-      persisted.selectedRunnerId ??
-      '',
+      firstNonEmpty(
+        overrides?.selectedRunnerId,
+        queryCfg.selectedRunnerId,
+        injected.selectedRunnerId,
+        persisted.selectedRunnerId,
+      ) ?? '',
     defaultModel:
-      overrides?.defaultModel ??
-      queryCfg.defaultModel ??
-      injected.defaultModel ??
-      persisted.defaultModel ??
-      'claude-sonnet-4-6',
+      firstNonEmpty(
+        overrides?.defaultModel,
+        queryCfg.defaultModel,
+        injected.defaultModel,
+        persisted.defaultModel,
+      ) ?? 'claude-sonnet-4-6',
     desktopMode: overrides?.desktopMode ?? injected.desktopMode ?? false,
     localDesktopApiUrl: overrides?.localDesktopApiUrl ?? injected.localDesktopApiUrl,
     localDesktopApiToken: overrides?.localDesktopApiToken ?? injected.localDesktopApiToken,
@@ -911,6 +918,29 @@ export class CloudBotBridgeController {
         authRequired: Boolean(data.auth_required),
         sandboxPoolReady: Boolean(data.sandbox_pool_ready),
       };
+      if (this.auth.authRequired && !this.config.authToken.trim()) {
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        if (this.socket) {
+          const prev = this.socket;
+          this.socket = null;
+          prev.onclose = null;
+          prev.onerror = null;
+          prev.onmessage = null;
+          try {
+            prev.close();
+          } catch {
+            // ignore
+          }
+        }
+        this.connectionStatus = 'disconnected';
+        this.lastError =
+          this.auth.ssoEnabled || this.auth.devLoginEnabled
+            ? '控制面已启用鉴权，请点击下方一键登录连接。'
+            : '控制面已启用鉴权，请填写有效访问令牌后连接。';
+      }
       this.notifyListeners();
     } catch {
       // ignore offline discovery errors
@@ -1031,6 +1061,15 @@ export class CloudBotBridgeController {
     if (this.disposed) return;
     if (!this.config.serverUrl.trim()) {
       this.connectionStatus = 'disconnected';
+      this.notifyListeners();
+      return;
+    }
+    if (this.auth.authRequired && !this.config.authToken.trim()) {
+      this.connectionStatus = 'disconnected';
+      this.lastError =
+        this.auth.ssoEnabled || this.auth.devLoginEnabled
+          ? '控制面已启用鉴权，请点击下方一键登录连接。'
+          : '控制面已启用鉴权，请填写有效访问令牌后连接。';
       this.notifyListeners();
       return;
     }

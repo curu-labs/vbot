@@ -31,6 +31,8 @@ export interface DesktopStageHeaderProps {
   onHandoffToBot?: (toBotId: string) => void;
   pendingCount?: number;
   onOpenPendingInbox?: () => void;
+  desktopMode?: boolean;
+  onOpenPlatformSettings?: () => void;
 }
 
 export function DesktopStageHeader({
@@ -48,6 +50,8 @@ export function DesktopStageHeader({
   onHandoffToBot,
   pendingCount = 0,
   onOpenPendingInbox,
+  desktopMode = false,
+  onOpenPlatformSettings,
 }: DesktopStageHeaderProps) {
   const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
   const { t, language } = useI18n();
@@ -79,7 +83,7 @@ export function DesktopStageHeader({
     shallow,
   );
 
-  const workspaceName = desktopWorkspaceState?.workspaceName || 'VCoder';
+  const workspaceName = desktopWorkspaceState?.workspaceName || 'VBot';
   const activeBranch = currentWorktree?.branch || desktopWorkspaceState?.gitBranch || null;
   const activeSessionTitle = useMemo(() => {
     if (!currentSessionId) return t('Common.NewChat');
@@ -374,34 +378,40 @@ export function DesktopStageHeader({
               </strong>
             )}
           </button>
-          <button
-            type="button"
-            data-slot="desktop-stage-pane-btn"
-            data-pane="terminal"
-            data-active={terminalVisible ? 'true' : 'false'}
-            data-testid="stage-toggle-terminal"
-            className={paneBtnCls(terminalVisible)}
-            onClick={() => onToggleInspectorTab('terminal')}
-            title={labels.terminal}
-            aria-label={labels.terminal}
-            aria-pressed={terminalVisible}
-          >
-            <Terminal />
-            <span data-slot="desktop-stage-action-label" className="@max-[720px]/desktop-stage:hidden">
-              {labels.terminal}
-            </span>
-          </button>
+          {desktopMode && (
+            <button
+              type="button"
+              data-slot="desktop-stage-pane-btn"
+              data-pane="terminal"
+              data-active={terminalVisible ? 'true' : 'false'}
+              data-testid="stage-toggle-terminal"
+              className={paneBtnCls(terminalVisible)}
+              onClick={() => onToggleInspectorTab('terminal')}
+              title={labels.terminal}
+              aria-label={labels.terminal}
+              aria-pressed={terminalVisible}
+            >
+              <Terminal />
+              <span data-slot="desktop-stage-action-label" className="@max-[720px]/desktop-stage:hidden">
+                {labels.terminal}
+              </span>
+            </button>
+          )}
         </div>
         <button
           type="button"
           data-slot="desktop-stage-icon-btn"
           className={iconBtnCls}
           onClick={() => {
-            setMgmtTab('providers');
-            setMgmtOpen(true);
+            if (onOpenPlatformSettings) {
+              onOpenPlatformSettings();
+            } else {
+              setMgmtTab('providers');
+              setMgmtOpen(true);
+            }
           }}
-          title={t('Common.Settings')}
-          aria-label={t('Common.Settings')}
+          title={zh ? '模型 (BYOK) 与平台管理' : t('Common.Settings')}
+          aria-label={zh ? '模型 (BYOK) 与平台管理' : t('Common.Settings')}
         >
           <Settings />
         </button>

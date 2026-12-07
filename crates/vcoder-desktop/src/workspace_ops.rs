@@ -949,7 +949,7 @@ pub fn select_folder_via_native_dialog() -> Option<PathBuf> {
         let out = Command::new("osascript")
             .args([
                 "-e",
-                "POSIX path of (choose folder with prompt \"选择 VCoder 工作区文件夹\")",
+                "POSIX path of (choose folder with prompt \"选择 VBot 工作区文件夹\")",
             ])
             .output()
             .ok()?;

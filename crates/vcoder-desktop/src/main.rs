@@ -17,7 +17,7 @@ use vcoder_desktop::connection_config::resolve_desktop_connection;
 #[derive(Debug, Parser)]
 #[command(
     name = "vcoder-desktop",
-    about = "VCoder Tauri Desktop and local Agent Cloud Runner"
+    about = "VBot Tauri Desktop Workbench and local Runner"
 )]
 struct Cli {
     /// Remote Go control plane base URL (otherwise restore the saved connection)

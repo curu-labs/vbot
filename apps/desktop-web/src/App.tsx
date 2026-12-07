@@ -7,7 +7,6 @@ import { useI18n } from '@vcoder/ui/i18n/I18nProvider';
 import { useStore } from '@vcoder/ui/store/useStore';
 import { postMessage } from '@vcoder/ui/bridge';
 import { subscribeHostMessages } from '@vcoder/ui/hostMessageBus';
-import { fetchEcosystemData } from '@vcoder/ui/hostQueries';
 import { useHostMessages } from '@vcoder/ui/hooks/useHostMessages';
 import { UIHostProvider } from '@vcoder/ui/context/UIHostContext';
 import { cn } from '@vcoder/ui/lib/utils';
@@ -72,7 +71,9 @@ function App() {
     wakeMachine,
     handoffFork,
     saveConnection,
+    loginWithSso,
   } = useBotWorkspace();
+  const isDesktopHost = Boolean(cloudSnap.config.desktopMode);
 
   // Host messages → store: shared message bus for transcript, streaming, approvals, and diffs.
   useHostMessages();
@@ -270,7 +271,7 @@ function App() {
   return (
     <UIHostProvider
       hostType="desktop"
-      canRunShellInTerminal
+      canRunShellInTerminal={isDesktopHost}
       onQuickAction={executeDesktopAction}
       onRunInTerminal={handleRunInTerminal}
     >
@@ -288,6 +289,8 @@ function App() {
           connectionStatus={cloudSnap.connectionStatus}
           serverUrl={cloudSnap.config.serverUrl}
           authToken={cloudSnap.config.authToken}
+          authState={cloudSnap.auth}
+          desktopMode={isDesktopHost}
           lastError={cloudSnap.lastError}
           isBotUnread={isBotUnread}
           onSelectBot={(botId) => {
@@ -298,14 +301,13 @@ function App() {
           onOpenPendingInbox={() => setPendingInboxOpen(true)}
           onWakeMachine={wakeMachine}
           onSaveConnection={saveConnection}
+          onLoginWithSso={loginWithSso}
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onOpenLocalFolder={() =>
             postMessage({ type: 'executeCommand', command: 'desktop.selectWorkspace' })
           }
           onShowEcosystem={() => {
-            useStore.getState().setMgmtOpen(true);
-            useStore.getState().setMgmtTab('mcp');
-            fetchEcosystemData(() => useStore.getState());
+            handleOpenBotDetail(activeBot?.bot_id, 'integrations');
           }}
           onOpenPlatformSettings={() => setPlatformSettingsOpen(true)}
         />
@@ -347,6 +349,8 @@ function App() {
                 }}
                 pendingCount={pendingItems.length}
                 onOpenPendingInbox={() => setPendingInboxOpen(true)}
+                desktopMode={isDesktopHost}
+                onOpenPlatformSettings={() => setPlatformSettingsOpen(true)}
               />
             </div>
 

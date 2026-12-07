@@ -236,7 +236,7 @@ function DesktopBotStatusPillInner({ controller }: { controller: RustDesktopHost
               {snap.cloud.auth.displayName || snap.cloud.auth.userId}
             </span>
             {(snap.cloud.auth.ssoEnabled || snap.cloud.auth.devLoginEnabled) && !snap.cloud.config.authToken ? (
-              <Button variant="ghost" size="xs" disabled={pendingAction !== null} onClick={() => controller.cloud.loginWithSso()}>{zh ? 'SSO 登录' : 'SSO sign in'}</Button>
+              <Button variant="ghost" size="xs" disabled={pendingAction !== null} onClick={() => void controller.startDesktopSso(draftUrl)}>{zh ? 'SSO 登录' : 'SSO sign in'}</Button>
             ) : snap.cloud.config.authToken ? (
               <Button variant="ghost" size="xs" disabled={pendingAction !== null} onClick={() => void applyConnection(snap.cloud.config.serverUrl, '')}>{zh ? '退出账号' : 'Sign out'}</Button>
             ) : null}

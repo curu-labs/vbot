@@ -50,6 +50,8 @@ export interface DesktopChatStageProps {
   onHandoffToBot?: (toBotId: string) => void;
   pendingCount?: number;
   onOpenPendingInbox?: () => void;
+  desktopMode?: boolean;
+  onOpenPlatformSettings?: () => void;
 }
 
 export function DesktopChatStage({
@@ -68,6 +70,8 @@ export function DesktopChatStage({
   onHandoffToBot,
   pendingCount,
   onOpenPendingInbox,
+  desktopMode = false,
+  onOpenPlatformSettings,
 }: DesktopChatStageProps) {
   const [secretPasteWarn, setSecretPasteWarn] = useState(false);
   const {
@@ -110,6 +114,8 @@ export function DesktopChatStage({
         onHandoffToBot={onHandoffToBot}
         pendingCount={pendingCount}
         onOpenPendingInbox={onOpenPendingInbox}
+        desktopMode={desktopMode}
+        onOpenPlatformSettings={onOpenPlatformSettings}
       />
 
       {subagentViewOpen && (

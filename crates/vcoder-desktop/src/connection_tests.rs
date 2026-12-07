@@ -161,3 +161,95 @@ fn refuses_control_plane_switch_while_remote_pty_is_live() {
     assert_eq!(post_connection(&supervisor, "https://new.example", "secret").status_code, 200);
     supervisor.stop();
 }
+
+#[test]
+fn loopback_sso_handoff_saves_credentials_reconnects_runner_and_rejects_replay() {
+    let workspace = TempDir::new().unwrap();
+    let state = workspace.path().join("desktop.json");
+    let cloud = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+
+    // Start unauthenticated (`auth_token` empty) just like `pnpm start:app -- --cloud-url ...`
+    let supervisor = persistent_supervisor(workspace.path(), &state, &cloud_url);
+    assert!(supervisor.connection_config().auth_token.is_empty());
+    let daemon = supervisor.spawn_background_daemon();
+    let (_unauth_conn, unauth_reg) = accept_runner(&cloud);
+    assert!(unauth_reg["params"]["auth_token"].is_null());
+
+    // 1. `/api/desktop/sso/start` requires `X-VCoder-Desktop-Token`; valid call returns single-use `nonce`
+    let desktop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let desktop_addr = desktop_listener.local_addr().unwrap();
+    let desktop_origin = format!("http://{desktop_addr}");
+    let unauth_start = {
+        let srv = supervisor.clone();
+        let orig = desktop_origin.clone();
+        let l1 = desktop_listener.try_clone().unwrap();
+        let t = thread::spawn(move || handle_tcp_connection(l1.accept().unwrap().0, &srv, &orig).unwrap());
+        let mut c = TcpStream::connect(desktop_addr).unwrap();
+        write!(c, "POST /api/desktop/sso/start HTTP/1.1\r\nHost: {desktop_addr}\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        t.join().unwrap();
+        out
+    };
+    assert!(unauth_start.starts_with("HTTP/1.1 401"));
+
+    let start_resp = handle_desktop_http_request(
+        "POST",
+        "/api/desktop/sso/start",
+        &serde_json::to_vec(&json!({ "serverUrl": cloud_url })).unwrap(),
+        &supervisor,
+        &desktop_origin,
+    );
+    assert_eq!(start_resp.status_code, 200);
+    let start_json: Value = serde_json::from_slice(&start_resp.body).unwrap();
+    let nonce = start_json["nonce"].as_str().unwrap().to_string();
+    let login_url = start_json["loginUrl"].as_str().unwrap();
+    assert!(login_url.starts_with(&format!("{cloud_url}/auth/login?origin=")));
+
+    // 2. Top-level cross-site `GET /auth/desktop-callback/<nonce>` redirect succeeds even with `Sec-Fetch-Site: cross-site`
+    let cb_resp = {
+        let srv = supervisor.clone();
+        let orig = desktop_origin.clone();
+        let cb_path = format!("/auth/desktop-callback/{nonce}");
+        let t = thread::spawn(move || handle_tcp_connection(desktop_listener.accept().unwrap().0, &srv, &orig).unwrap());
+        let mut c = TcpStream::connect(desktop_addr).unwrap();
+        write!(
+            c,
+            "GET {cb_path} HTTP/1.1\r\nHost: {desktop_addr}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        t.join().unwrap();
+        out
+    };
+    assert!(cb_resp.starts_with("HTTP/1.1 200"));
+    assert!(cb_resp.contains("/auth/desktop-complete"));
+
+    // 3. Completing the handoff saves `0600` credentials, updates `/api/desktop/config`, reconnects the runner, and rejects nonce replay!
+    let complete = handle_desktop_http_request(
+        "POST",
+        "/auth/desktop-complete",
+        &serde_json::to_vec(&json!({ "nonce": nonce, "authToken": "sso-jwt-token-xyz" })).unwrap(),
+        &supervisor,
+        &desktop_origin,
+    );
+    assert_eq!(complete.status_code, 200);
+    let replay = handle_desktop_http_request(
+        "POST",
+        "/auth/desktop-complete",
+        &serde_json::to_vec(&json!({ "nonce": nonce, "authToken": "attacker-token" })).unwrap(),
+        &supervisor,
+        &desktop_origin,
+    );
+    assert_eq!(replay.status_code, 403);
+
+    let (_authed_conn, authed_reg) = accept_runner(&cloud);
+    assert_eq!(authed_reg["params"]["auth_token"], "sso-jwt-token-xyz");
+    let saved = resolve_desktop_connection(None, None, Some(&state)).unwrap();
+    assert_eq!(saved.auth_token, "sso-jwt-token-xyz");
+
+    supervisor.stop();
+    daemon.join().unwrap();
+}

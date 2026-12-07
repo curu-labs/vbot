@@ -403,11 +403,17 @@ export function useBotWorkspace() {
           if (matchedBySid) {
             setSelectedBotId(matchedBySid.bot_id);
             markBotSeen(matchedBySid);
-          } else {
+          } else if (allowBootstrap) {
             const primary = nextBots.find((b) => b.is_primary) ?? nextBots[0];
             setSelectedBotId(primary.bot_id);
             markBotSeen(primary);
             void controller.openSession(primary.session_id);
+          } else {
+            setSelectedBotId((prev) =>
+              prev && nextBots.some((b) => b.bot_id === prev)
+                ? prev
+                : (nextBots.find((b) => b.is_primary) ?? nextBots[0]).bot_id,
+            );
           }
         }
       } catch {
@@ -493,6 +499,9 @@ export function useBotWorkspace() {
     async (input: UpdateBotParams): Promise<BotSummary> => {
       const updated = await controller.callCloudRpc<BotSummary>('bot.update', input as unknown as Record<string, unknown>);
       await refreshAll(false);
+      if (input.runner_id !== undefined && controller.getSnapshot().activeSessionId === updated.session_id) {
+        await controller.openSession(updated.session_id);
+      }
       return updated;
     },
     [controller, refreshAll],
@@ -500,10 +509,11 @@ export function useBotWorkspace() {
 
   const deleteBot = useCallback(
     async (botId: string, force = false): Promise<void> => {
+      const wasActive = botId === selectedBotId;
       await controller.callCloudRpc('bot.delete', { bot_id: botId, force });
-      await refreshAll(false);
+      await refreshAll(wasActive);
     },
-    [controller, refreshAll],
+    [controller, refreshAll, selectedBotId],
   );
 
   const respondApproval = useCallback(
@@ -560,6 +570,22 @@ export function useBotWorkspace() {
     [controller],
   );
 
+  const loginWithSso = useCallback(
+    async (serverUrl?: string) => {
+      const targetUrl = (serverUrl ?? controller.getSnapshot().config.serverUrl).trim();
+      const rustHost = getRustDesktopController();
+      if (rustHost) {
+        await rustHost.startDesktopSso(targetUrl);
+        return;
+      }
+      if (targetUrl && targetUrl !== controller.getSnapshot().config.serverUrl) {
+        controller.updateConfig({ serverUrl: targetUrl });
+      }
+      controller.loginWithSso();
+    },
+    [controller],
+  );
+
   const isBotUnread = useCallback(
     (bot: BotSummary): boolean => {
       if (!bot.has_unread || bot.bot_id === selectedBotId) return false;
@@ -593,5 +619,6 @@ export function useBotWorkspace() {
     wakeMachine,
     handoffFork,
     saveConnection,
+    loginWithSso,
   };
 }

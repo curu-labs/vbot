@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vcoder_fs::WorkspaceGuard;
 use vcoder_protocol::RunnerMode;
 use vcoder_runner::{RunnerConfig, RunnerEngine};
@@ -104,9 +104,17 @@ pub struct ConnectionUpdateError {
 }
 
 #[derive(Clone)]
+struct PendingDesktopSso {
+    nonce: String,
+    server_url: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct DesktopBotSupervisor {
     cfg: DesktopShellConfig,
     connection: Arc<RwLock<RemoteConnection>>,
+    pending_sso: Arc<Mutex<Option<PendingDesktopSso>>>,
     local_api_token: Arc<String>,
     slot: Arc<RwLock<ActiveRunnerSlot>>,
     transition: Arc<Mutex<()>>,
@@ -143,6 +151,7 @@ impl DesktopBotSupervisor {
         Ok(Self {
             cfg,
             connection: Arc::new(RwLock::new(connection)),
+            pending_sso: Arc::new(Mutex::new(None)),
             local_api_token,
             slot: Arc::new(RwLock::new(ActiveRunnerSlot {
                 runner_id: effective_runner_id,
@@ -222,6 +231,66 @@ impl DesktopBotSupervisor {
         *self.connection.write().unwrap() = RemoteConnection { runner_ws_url: config.runner_ws_url(), config };
         self.slot.write().unwrap().engine = next_engine;
         Ok(self.status())
+    }
+
+    /// Starts an RFC 8252 loopback SSO handoff protected by a short-lived single-use cryptographic nonce.
+    pub fn begin_sso_handoff(&self, server_url: &str, local_origin: &str) -> Result<(String, String), ConnectionUpdateError> {
+        let candidate = if server_url.trim().is_empty() {
+            self.connection_config().server_url
+        } else {
+            server_url.trim().to_string()
+        };
+        let normalized = DesktopConnectionConfig::validated(&candidate, "")
+            .map_err(|e| ConnectionUpdateError { status_code: 400, message: e.to_string() })?;
+        let mut nonce_bytes = [0u8; 32];
+        getrandom::fill(&mut nonce_bytes).map_err(|e| ConnectionUpdateError {
+            status_code: 500,
+            message: format!("cannot generate desktop SSO nonce: {e}"),
+        })?;
+        let nonce: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        *self.pending_sso.lock().unwrap() = Some(PendingDesktopSso {
+            nonce: nonce.clone(),
+            server_url: normalized.server_url.clone(),
+            expires_at: Instant::now() + Duration::from_secs(300),
+        });
+        let callback_url = format!("{}/auth/desktop-callback/{nonce}", local_origin.trim_end_matches('/'));
+        let encoded_origin: String = url::form_urlencoded::byte_serialize(callback_url.as_bytes()).collect();
+        let login_url = format!("{}/auth/login?origin={encoded_origin}", normalized.server_url.trim_end_matches('/'));
+        Ok((login_url, nonce))
+    }
+
+    /// Consumes a single-use desktop SSO nonce, saves `0600` credentials, and reconnects the embedded runner.
+    pub fn complete_sso_handoff(&self, nonce: &str, auth_token: &str) -> Result<DesktopBotStatus, ConnectionUpdateError> {
+        let trimmed_nonce = nonce.trim();
+        let trimmed_token = auth_token.trim();
+        if trimmed_token.is_empty() {
+            return Err(ConnectionUpdateError { status_code: 400, message: "missing SSO auth token".into() });
+        }
+        let target_server_url = {
+            let mut guard = self.pending_sso.lock().unwrap();
+            let Some(pending) = guard.as_ref() else {
+                return Err(ConnectionUpdateError { status_code: 403, message: "invalid or expired desktop SSO session".into() });
+            };
+            if Instant::now() > pending.expires_at {
+                *guard = None;
+                return Err(ConnectionUpdateError { status_code: 403, message: "desktop SSO session expired".into() });
+            }
+            let valid = pending.nonce.len() == trimmed_nonce.len()
+                && pending
+                    .nonce
+                    .as_bytes()
+                    .iter()
+                    .zip(trimmed_nonce.as_bytes().iter())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0;
+            if !valid {
+                return Err(ConnectionUpdateError { status_code: 403, message: "invalid desktop SSO nonce".into() });
+            }
+            let url = pending.server_url.clone();
+            *guard = None;
+            url
+        };
+        self.update_connection(&target_server_url, trimmed_token)
     }
 
     pub fn set_bot_enabled(&self, enabled: bool) -> anyhow::Result<DesktopBotStatus> {
@@ -396,6 +465,45 @@ pub fn handle_desktop_http_request(
                     json_ok(&json!({ "serverUrl": connection.server_url, "authToken": connection.auth_token, "status": status }))
                 }
                 Err(error) => json_error(error.status_code, &error.message),
+            }
+        }
+        ("POST", "/api/desktop/sso/start") => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                #[serde(default)]
+                server_url: String,
+            }
+            let req = serde_json::from_slice::<Req>(body).unwrap_or_default();
+            match supervisor.begin_sso_handoff(&req.server_url, local_api_origin) {
+                Ok((login_url, nonce)) => json_ok(&json!({ "loginUrl": login_url, "nonce": nonce })),
+                Err(error) => json_error(error.status_code, &error.message),
+            }
+        }
+        ("POST", "/auth/desktop-complete") => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                nonce: String,
+                auth_token: String,
+            }
+            let Ok(req) = serde_json::from_slice::<Req>(body) else {
+                return json_error(400, "invalid desktop SSO completion payload");
+            };
+            match supervisor.complete_sso_handoff(&req.nonce, &req.auth_token) {
+                Ok(status) => json_ok(&json!({ "ok": true, "status": status })),
+                Err(error) => json_error(error.status_code, &error.message),
+            }
+        }
+        ("GET", p) if p.starts_with("/auth/desktop-callback/") => {
+            let nonce = p.trim_start_matches("/auth/desktop-callback/").trim_matches('/');
+            if nonce.len() < 32 || nonce.len() > 128 || !nonce.chars().all(|c| c.is_ascii_hexdigit()) {
+                return json_error(400, "invalid desktop SSO callback nonce");
+            }
+            HttpResponseData {
+                status_code: 200,
+                content_type: "text/html; charset=utf-8",
+                body: render_desktop_sso_callback_html(nonce).into_bytes(),
             }
         }
         // ── Bot Daemon & Workspace Switching ─────────────────────────────────
@@ -859,12 +967,74 @@ fn serve_ui_asset(path: &str, supervisor: &DesktopBotSupervisor) -> HttpResponse
         }
     }
 
-    let fallback_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>VCoder Desktop</title></head><body><h2>VCoder Native Rust Desktop</h2><p>Build the desktop webview to load the workbench.</p></body></html>";
+    let fallback_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>VBot Desktop</title></head><body><h2>VBot Native Rust Desktop</h2><p>Build the desktop webview to load the workbench.</p></body></html>";
     HttpResponseData {
         status_code: 200,
         content_type: "text/html; charset=utf-8",
         body: inject_desktop_bootstrap(fallback_html).into_bytes(),
     }
+}
+
+fn render_desktop_sso_callback_html(nonce: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>VBot 桌面端登录同步</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1115; color: #e5e7eb; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
+    .card {{ max-width: 420px; background: #181b22; border: 1px solid #2b303c; border-radius: 14px; padding: 24px 28px; box-shadow: 0 12px 32px rgba(0,0,0,0.35); }}
+    h2 {{ margin: 0 0 8px; font-size: 18px; }}
+    p {{ margin: 0; font-size: 13px; line-height: 1.6; color: #9ca3af; }}
+    .err {{ color: #f87171; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 id="title">正在同步 VBot 桌面端登录态…</h2>
+    <p id="desc">正在将访问凭据安全写入本机并唤醒本地执行器，请稍候。</p>
+  </div>
+  <script>
+  (async () => {{
+    const hp = new URLSearchParams(location.hash.slice(1));
+    const authToken = hp.get('vcoder_jwt') || '';
+    try {{ history.replaceState(null, '', location.pathname); }} catch {{}}
+    const title = document.getElementById('title');
+    const desc = document.getElementById('desc');
+    if (!authToken) {{
+      title.textContent = '未检测到登录令牌';
+      desc.textContent = '请返回 VBot 桌面工作台重新发起登录。';
+      desc.className = 'err';
+      return;
+    }}
+    try {{
+      const res = await fetch('/auth/desktop-complete', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ nonce: '{nonce}', authToken }})
+      }});
+      const data = await res.json().catch(() => ({{}}));
+      if (!res.ok) {{
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }}
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('vcoder.desktopToken')) {{
+        location.replace('/');
+        return;
+      }}
+      title.textContent = '✅ 登录成功，已连接本机执行器';
+      desc.textContent = 'VBot 桌面窗口与内嵌 vcoder-runner 已自动同步凭据，现在可以关闭此浏览器标签页返回桌面应用。';
+      setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 600);
+    }} catch (err) {{
+      title.textContent = '同步桌面凭据失败';
+      desc.textContent = err && err.message ? err.message : String(err);
+      desc.className = 'err';
+    }}
+  }})();
+  </script>
+</body>
+</html>"#
+    )
 }
 
 fn sanitize_relative_asset_path(url_path: &str) -> Option<PathBuf> {
@@ -973,15 +1143,17 @@ fn handle_tcp_connection(
         reader.read_exact(&mut body)?;
     }
 
+    let path_only = path.split('?').next().unwrap_or(path);
+    let is_sso_callback_nav = method == "GET" && path_only.starts_with("/auth/desktop-callback/");
     let expected_host = origin.strip_prefix("http://").unwrap_or("");
     let allowed_origin = headers.get("origin").map(|value| value == origin).unwrap_or(true);
     let resp = if duplicate_header {
         json_error(400, "duplicate HTTP header")
     } else if headers.get("host").map(String::as_str) != Some(expected_host)
         || !allowed_origin
-        || headers.get("sec-fetch-site").map(String::as_str) == Some("cross-site") {
+        || (!is_sso_callback_nav && headers.get("sec-fetch-site").map(String::as_str) == Some("cross-site")) {
         json_error(403, "untrusted desktop request origin")
-    } else if path.split('?').next().unwrap_or(path).starts_with("/api/")
+    } else if path_only.starts_with("/api/")
         && headers.get("x-vcoder-desktop-token").map(String::as_str) != Some(supervisor.local_api_token.as_str()) {
         json_error(401, "desktop capability required")
     } else {

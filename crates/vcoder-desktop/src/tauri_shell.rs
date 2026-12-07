@@ -53,7 +53,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             let navigation_app = app.handle().clone();
             let popup_app = app.handle().clone();
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("VCoder")
+                .title("VBot")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(900.0, 600.0)
                 .on_navigation(move |target| {
@@ -75,8 +75,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                 })
                 .build()?;
 
-            let show = MenuItem::with_id(app, "show", "Show VCoder", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit VCoder", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Show VBot", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit VBot", true, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
             let tray_menu = Menu::with_items(app, &[&show, &separator, &quit])?;
             #[cfg(target_os = "macos")]
@@ -84,7 +84,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             #[cfg(not(target_os = "macos"))]
             let tray_icon = include_bytes!("../icons/tray.png").as_slice();
             let tray = TrayIconBuilder::new()
-                .tooltip("VCoder — Agent Cloud")
+                .tooltip("VBot — AI 同事工作台")
                 .icon(tauri::image::Image::from_bytes(tray_icon)?)
                 .icon_as_template(cfg!(target_os = "macos"))
                 .menu(&tray_menu)
