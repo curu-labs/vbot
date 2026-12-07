@@ -123,6 +123,14 @@ const (
 	ToolBrowserTabs       = "browser_tabs"
 	ToolBrowserScreenshot = "browser_screenshot"
 	ToolBrowserUpload     = "browser_upload"
+
+	// K8s Coder Workspace & VCoder Cloud SWE Task Dispatch Tools
+	ToolCoderWorkspacesList = "coder_workspaces_list"
+	ToolCoderWorkspaceWake  = "coder_workspace_wake"
+	ToolVCoderTaskDispatch  = "vcoder_task_dispatch"
+	ToolVCoderTaskStatus    = "vcoder_task_status"
+	ToolVCoderTaskSteer     = "vcoder_task_steer"
+	ToolVCoderTaskCancel    = "vcoder_task_cancel"
 )
 
 var alwaysAllowedBotTools = map[string]bool{
@@ -143,10 +151,16 @@ var alwaysAllowedBotTools = map[string]bool{
 	ToolBotExport:        true,
 	ToolBotUpdateProfile: true,
 	ToolCreateBot:        true,
-	ToolAppConnect:       true,
-	ToolAppGrant:         true,
-	ToolAppRevoke:        true,
-	ToolSetAway:          true,
+	ToolAppConnect:          true,
+	ToolAppGrant:            true,
+	ToolAppRevoke:           true,
+	ToolSetAway:             true,
+	ToolCoderWorkspacesList: true,
+	ToolCoderWorkspaceWake:  true,
+	ToolVCoderTaskDispatch:  true,
+	ToolVCoderTaskStatus:    true,
+	ToolVCoderTaskSteer:     true,
+	ToolVCoderTaskCancel:    true,
 }
 
 func BotIntrinsicToolSpecs() []llm.ToolSpec {
@@ -163,8 +177,8 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 		},
 		{
 			Name:        ToolWaitFor,
-			Description: "登记一个自唤醒等待条件（等待指定分钟数或后台进程结束），登记成功后请直接结束本轮对话；条件触发时系统会自动唤醒你并带回 note。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["event","minutes","note"],"properties":{"event":{"type":"string","enum":["timer","process_exit"],"description":"唤醒事件类型"},"process_id":{"type":"string","description":"当 event='process_exit' 时要监听的后台任务 ID"},"minutes":{"type":"integer","description":"等待时长或最长超时分钟数（1..1440）"},"note":{"type":"string","description":"留给醒来后的自己的待办说明"}}}`),
+			Description: "登记一个自唤醒等待条件（等待指定分钟数、轻办公 VM 后台进程结束、或远端 VCoder Cloud 编程任务完成/待审），登记成功后请直接结束本轮对话；条件触发时系统会自动零协程唤醒你并带回 note。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["event","minutes","note"],"properties":{"event":{"type":"string","enum":["timer","process_exit","vcoder_task"],"description":"唤醒事件类型：timer | process_exit | vcoder_task"},"process_id":{"type":"string","description":"当 event='process_exit' 时填后台进程 ID；当 event='vcoder_task' 时填 vct_xxx 编程任务 ID"},"minutes":{"type":"integer","description":"等待时长或最长超时分钟数（1..1440）"},"note":{"type":"string","description":"留给醒来后的自己的待办说明"}}}`),
 		},
 		{
 			Name:        ToolNoUpdate,
@@ -354,6 +368,50 @@ func BotBrowserToolSpecs() []llm.ToolSpec {
 	}
 }
 
+func BotVCoderCloudToolSpecs() []llm.ToolSpec {
+	return []llm.ToolSpec{
+		{
+			Name:        ToolCoderWorkspacesList,
+			Description: "列出用户在现有 K8s Coder 集群中的常驻主力研发工作区（Workspace 名称、运行/休眠状态、Runner 在线状态与 Coder Web IDE 地址）。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		{
+			Name:        ToolCoderWorkspaceWake,
+			Description: "按需唤醒用户处于 stopped 休眠态的常驻 K8s Coder 研发工作区（触发 Coder transition=start，绝不新建或销毁工作区）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name"],"properties":{"workspace_name":{"type":"string","description":"Coder 工作区名称，如 dev-main"},"workspace_owner":{"type":"string","description":"可选所有者用户名"}}}`),
+		},
+		{
+			Name:        ToolVCoderTaskDispatch,
+			Description: "将仓库级代码开发、Bug 修复、编译测试或 PR 提审任务派发给 VCoder Cloud（自动唤醒用户的常驻 K8s Coder 工作区，并在物理锁定的独立 Git Worktree ~/.vcoder/worktrees/<repo>-<task_id> 内执行，不触碰开发者主工作树）。派发成功后可配合 wait_for(event='vcoder_task', process_id=task_id) 异步等待完成。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name","repo_path","prompt"],"properties":{"workspace_name":{"type":"string","description":"目标常驻 Coder 工作区名称"},"workspace_owner":{"type":"string","description":"可选 Coder 用户名"},"repo_path":{"type":"string","description":"Coder $HOME 下的仓库相对路径，如 workspace/order-svc"},"base_branch":{"type":"string","description":"基准分支，默认 main"},"title":{"type":"string","description":"任务简短标题"},"prompt":{"type":"string","description":"完整的工程需求背景、修改边界与测试验收标准"},"forge_repo":{"type":"string","description":"可选远端 GitHub/Gitea owner/repo，用于单测通过后提交 swe/* PR 审批卡"}}}`),
+		},
+		{
+			Name:        ToolVCoderTaskStatus,
+			Description: "查询已派发给 VCoder Cloud 的编程任务进度、变更摘要、待审批门控（Plan / PR Diff）、PR 链接及一键打开 Coder Web IDE / VS Code 直连该 Worktree 的深链。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string","description":"编程任务 ID，如 vct_xxx"}}}`),
+		},
+		{
+			Name:        ToolVCoderTaskSteer,
+			Description: "向正在 Coder 工作区中运行的 VCoder Cloud 编程任务追加补充指导意见或紧急调整方向（priority='now' 实时抢占，'next' 下一步生效）。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["task_id","prompt"],"properties":{"task_id":{"type":"string","description":"编程任务 ID"},"prompt":{"type":"string","description":"补充指导指令"},"priority":{"type":"string","enum":["now","next"]}}}`),
+		},
+		{
+			Name:        ToolVCoderTaskCancel,
+			Description: "取消正在运行的 VCoder Cloud 编程任务。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string","description":"编程任务 ID"}}}`),
+		},
+	}
+}
+
+func IsVCoderCloudTool(toolName string) bool {
+	switch toolName {
+	case ToolCoderWorkspacesList, ToolCoderWorkspaceWake, ToolVCoderTaskDispatch, ToolVCoderTaskStatus, ToolVCoderTaskSteer, ToolVCoderTaskCancel:
+		return true
+	default:
+		return false
+	}
+}
+
 func IsBrowserTool(toolName string) bool {
 	switch toolName {
 	case ToolBrowserOpen, ToolBrowserSnapshot, ToolBrowserClick, ToolBrowserType, ToolBrowserPress, ToolBrowserTabs, ToolBrowserScreenshot, ToolBrowserUpload:
@@ -374,6 +432,7 @@ func IsBotCloudDispatchedTool(toolName string) bool {
 	}
 	return IsForgeCloudTool(toolName) ||
 		IsBrowserTool(toolName) ||
+		IsVCoderCloudTool(toolName) ||
 		strings.HasPrefix(toolName, "mcp__")
 }
 
@@ -387,7 +446,7 @@ func FilterSpecsByBotProfile(specs []llm.ToolSpec, prof BotRuntimeProfile) []llm
 	}
 	out := make([]llm.ToolSpec, 0, len(specs))
 	for _, sp := range specs {
-		if alwaysAllowedBotTools[sp.Name] || strings.HasPrefix(sp.Name, "mcp__") || allow[sp.Name] {
+		if alwaysAllowedBotTools[sp.Name] || strings.HasPrefix(sp.Name, "mcp__") || IsVCoderCloudTool(sp.Name) || allow[sp.Name] {
 			out = append(out, sp)
 		}
 	}
@@ -395,7 +454,7 @@ func FilterSpecsByBotProfile(specs []llm.ToolSpec, prof BotRuntimeProfile) []llm
 }
 
 func IsToolPermittedForBot(toolName string, prof BotRuntimeProfile) bool {
-	if alwaysAllowedBotTools[toolName] || strings.HasPrefix(toolName, "mcp__") || len(prof.ToolsAllowlist) == 0 {
+	if alwaysAllowedBotTools[toolName] || strings.HasPrefix(toolName, "mcp__") || IsVCoderCloudTool(toolName) || len(prof.ToolsAllowlist) == 0 {
 		return true
 	}
 	for _, name := range prof.ToolsAllowlist {

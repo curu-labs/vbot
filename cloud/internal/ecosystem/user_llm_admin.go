@@ -172,12 +172,8 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 }
 
 func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, string) {
-	cfg, err := s.GetUserLLMConfig(ctx, caller)
-	if err != nil || !cfg.Enabled || cfg.apiKeyCipher == "" {
-		return nil, ""
-	}
-	apiKey, err := s.vault.Decrypt(cfg.apiKeyCipher)
-	if err != nil || strings.TrimSpace(apiKey) == "" {
+	cfg, apiKey, ok, err := s.ResolveUserLLMSecret(ctx, caller)
+	if err != nil || !ok {
 		return nil, ""
 	}
 	if cfg.ProviderKind == "openai" {
@@ -196,6 +192,25 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 	p := llm.NewAnthropicProvider(base, apiKey)
 	p.Client = s.httpClient
 	return p, cfg.DefaultModel
+}
+
+func (s *AppStore) ResolveUserLLMSecret(ctx context.Context, caller tenant.Principal) (UserLLMConfig, string, bool, error) {
+	cfg, err := s.GetUserLLMConfig(ctx, caller)
+	if err != nil {
+		return UserLLMConfig{}, "", false, err
+	}
+	if !cfg.Enabled || cfg.apiKeyCipher == "" {
+		return cfg, "", false, nil
+	}
+	apiKey, err := s.vault.Decrypt(cfg.apiKeyCipher)
+	if err != nil {
+		return cfg, "", false, err
+	}
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return cfg, "", false, nil
+	}
+	return cfg, apiKey, true, nil
 }
 
 func (s *AppStore) ProbeLLMModels(ctx context.Context, caller tenant.Principal, providerKind, baseURL, rawAPIKey string) ([]string, error) {

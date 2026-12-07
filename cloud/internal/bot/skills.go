@@ -131,13 +131,13 @@ func defaultSeededPublicSkills() []SaveSkillInput {
 	return []SaveSkillInput{
 		{
 			Name:        "assistant-getting-started",
-			Description: "首席助理首次接待引导：梳理用户常用仓库、通知偏好与长期记忆约定",
-			Body:        "1. 用简短两三句话了解用户当前负责的核心项目仓库、日常协作工具（GitHub/Gitea/Plane/飞书）与汇报偏好。\n2. 将稳定的全局背景通过抽屉或 `memory_save` 沉淀为长期记忆，不要一次性连珠炮发问。\n3. 若任务涉及代码修改或 PR 审查，主动建议委派给专职「SWE 工程师」或「代码评审员」。",
+			Description: "首席助理首次接待引导：梳理日常办公偏好、常驻 K8s Coder 工作区与长期记忆约定",
+			Body:        "1. 用简短两三句话了解用户当前负责的核心项目、日常协作工具（飞书/Plane/GitHub/Gitea/K8s Coder）与汇报偏好。\n2. 将稳定的全局背景通过抽屉或 `memory_save` 沉淀为长期记忆，不要一次性连珠炮发问。\n3. 日常办公处理在用户专属轻办公云电脑中闭环；若涉及跨模块代码修改或仓库构建，建议委派「SWE 工程师」或直接派发至用户常驻 K8s Coder 工作区（`vcoder_task_dispatch`）。",
 		},
 		{
 			Name:        "swe-onboarding",
-			Description: "SWE 工程师作业规范：独立 Worktree 隔离改动、跑通验证后用 swe_propose_pr 发单卡审批",
-			Body:        "1. 开始编码前先用 `repo_list` 确认目标仓库，阅读相关模块与现有单测。\n2. 使用 `EnterWorktree` 创建隔离工作树进行修改与测试，严禁在终端直接 `git push`。\n3. 本地测试通过后调用 `swe_propose_pr` 提交变更摘要与测试结果，由用户在线审阅 Diff 后发布 `swe/*` 分支。",
+			Description: "SWE 工程师与 VCoder Cloud 作业规范：唤醒个人常驻 K8s Coder 工作区、隔离 Git Worktree 编码并提审 PR",
+			Body:        "1. 若尚未授权 K8s Coder 应用，先调用 `app_connect(app=\"coder\")` 或 `app_grant(app=\"coder\")` 请用户授权个人 Coder 令牌。\n2. 调用 `coder_workspaces_list` 确认用户常驻 Coder 主工作区与仓库路径（如 `workspace/my-repo`），严禁新建或销毁 Coder Workspace。\n3. 调用 `vcoder_task_dispatch` 将编码与测试任务派发给 `vcoder-cloud`（自动按需唤醒休眠工作区并在 `~/.vcoder/worktrees/<repo>-<task_id>` 隔离执行，绝不污染主开发目录），随后调用 `wait_for(event=\"vcoder_task\", process_id=task_id)` 零占用挂起等待完成。\n4. 任务完成后汇总测试结果、PR 提案与 Coder Web IDE / VS Code 深链交付用户审阅。",
 		},
 		{
 			Name:        "codereview-onboarding",

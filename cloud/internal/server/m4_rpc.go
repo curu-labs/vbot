@@ -769,12 +769,6 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 2. Idempotent event deduplication (`0006` §8)
-	if !fb.MarkEventSeen(r.Context(), envelope.Header.EventID) {
-		writeJSON(w, map[string]any{"ok": true, "deduped": true})
-		return
-	}
-
 	if envelope.Header.EventType != "im.message.receive_v1" {
 		writeJSON(w, map[string]any{"ok": true})
 		return
@@ -790,8 +784,12 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 3. One-time bind code redemption (`绑定 ABC123`)
+	// 2. One-time bind code redemption (`绑定 ABC123`)
 	if after, ok := strings.CutPrefix(text, "绑定"); ok {
+		if !fb.MarkEventSeen(r.Context(), envelope.Header.EventID) {
+			writeJSON(w, map[string]any{"ok": true, "deduped": true})
+			return
+		}
 		code := strings.TrimSpace(after)
 		if prin, bound := fb.RedeemBindCode(r.Context(), code, openID); bound {
 			cp.autoResolvePendingToolGate(r.Context(), prin, loop.ToolRequestFeishuPair, "")
@@ -801,10 +799,19 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// 4. Route bound user's Feishu DM to Chief Assistant (`0006` §3)
+	// 3. Route bound user's Feishu DM to Chief Assistant (`0006` §3), enforcing tenant verification token
+	// even if `header.app_id` was omitted by an attacker!
 	caller, ok := fb.LookupPrincipalByOpenID(r.Context(), envelope.Header.AppID, openID)
 	if !ok {
 		writeJSON(w, map[string]any{"ok": true, "ignored": "unbound_sender"})
+		return
+	}
+	if !fb.VerifyWebhookToken(r.Context(), &caller, envelope.Header.AppID, incomingTok) {
+		http.Error(w, "invalid feishu verification token", http.StatusForbidden)
+		return
+	}
+	if !fb.MarkEventSeen(r.Context(), envelope.Header.EventID) {
+		writeJSON(w, map[string]any{"ok": true, "deduped": true})
 		return
 	}
 	bots := cp.ensureBotStore()

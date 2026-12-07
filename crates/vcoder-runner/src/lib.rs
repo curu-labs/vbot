@@ -7,7 +7,7 @@
 pub mod ws;
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -159,6 +159,7 @@ pub struct RunnerEngine {
     lifecycle: Arc<(Mutex<RunnerLifecycle>, Condvar)>,
     connection: Arc<Mutex<Option<WsConnectionControl>>>,
     session_worktrees: Arc<Mutex<HashMap<String, WorkspaceGuard>>>,
+    locked_worktrees: Arc<Mutex<HashSet<String>>>,
     file_states: SessionFileStateTracker,
     file_history: SessionFileHistory,
     bg_tasks: BackgroundTaskPool,
@@ -175,6 +176,7 @@ impl RunnerEngine {
             lifecycle: Arc::new((Mutex::new(RunnerLifecycle::default()), Condvar::new())),
             connection: Arc::new(Mutex::new(None)),
             session_worktrees: Arc::new(Mutex::new(HashMap::new())),
+            locked_worktrees: Arc::new(Mutex::new(HashSet::new())),
             file_states: SessionFileStateTracker::new(),
             file_history: SessionFileHistory::new(),
             bg_tasks: BackgroundTaskPool::new(),
@@ -844,6 +846,23 @@ impl RunnerEngine {
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
                     .collect();
+                let repo_dir = if let Some(rel) = str_arg(args, &["repo_path"]) {
+                    if rel.trim().is_empty() {
+                        self.guard.root().to_path_buf()
+                    } else {
+                        match self.guard.resolve_confined(rel.trim(), false) {
+                            Ok(p) => p,
+                            Err(e) => return err_result(exec_id, format!("invalid repo_path: {e}")),
+                        }
+                    }
+                } else {
+                    self.guard.root().to_path_buf()
+                };
+                let base_ref = str_arg(args, &["base_ref"])
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                    .unwrap_or("HEAD");
+                let lock_wt = args.get("lock").and_then(Value::as_bool).unwrap_or(false);
+
                 let wt_dir = self.guard.root().join(".vcoder/worktrees").join(&slug);
                 if let Some(parent) = wt_dir.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -851,8 +870,8 @@ impl RunnerEngine {
                 let branch = format!("vcoder/{slug}");
                 if !wt_dir.exists() {
                     let out = Command::new("git")
-                        .args(["worktree", "add", "-b", &branch, &wt_dir.display().to_string(), "HEAD"])
-                        .current_dir(self.guard.root())
+                        .args(["worktree", "add", "-B", &branch, &wt_dir.display().to_string(), base_ref])
+                        .current_dir(&repo_dir)
                         .output();
                     if let Err(e) = out {
                         return err_result(exec_id, format!("git worktree add failed: {e}"));
@@ -871,6 +890,12 @@ impl RunnerEngine {
                             .lock()
                             .unwrap()
                             .insert(params.session_id.clone(), wt_guard);
+                        if lock_wt && !params.session_id.is_empty() {
+                            self.locked_worktrees
+                                .lock()
+                                .unwrap()
+                                .insert(params.session_id.clone());
+                        }
                         ToolExecuteResult {
                             execution_id: exec_id,
                             status: ToolStatus::Ok,
@@ -884,6 +909,12 @@ impl RunnerEngine {
                 }
             }
             "ExitWorktree" => {
+                if self.locked_worktrees.lock().unwrap().contains(&params.session_id) {
+                    return err_result(
+                        exec_id,
+                        "worktree is locked by cloud task policy to protect primary workspace; ExitWorktree is denied",
+                    );
+                }
                 self.session_worktrees.lock().unwrap().remove(&params.session_id);
                 ToolExecuteResult {
                     execution_id: exec_id,
@@ -1174,6 +1205,74 @@ mod tests {
         }).unwrap();
         assert!(engine.handle_request_in_generation(request, |_| {}, generation).error.is_some());
         assert!(!ws.path().join("unexpected").exists());
+    }
+
+    #[test]
+    fn enter_worktree_supports_subrepo_inside_home_and_locked_confinement() {
+        let home = TempDir::new().unwrap();
+        let subrepo = home.path().join("workspace/order-svc");
+        std::fs::create_dir_all(&subrepo).unwrap();
+        Command::new("git").args(["init", "-b", "main"]).current_dir(&subrepo).output().unwrap();
+        Command::new("git").args(["config", "user.email", "bot@curu.dev"]).current_dir(&subrepo).output().unwrap();
+        Command::new("git").args(["config", "user.name", "Bot"]).current_dir(&subrepo).output().unwrap();
+        std::fs::write(subrepo.join("main.go"), "package main\n").unwrap();
+        Command::new("git").args(["add", "."]).current_dir(&subrepo).output().unwrap();
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&subrepo).output().unwrap();
+
+        let engine = RunnerEngine::new(home.path()).unwrap();
+        let enter = engine.execute_tool(
+            ToolExecuteParams {
+                execution_id: "wt_enter".into(),
+                idempotency_key: String::new(),
+                session_id: "sess_coder_1".into(),
+                turn_id: "t1".into(),
+                tool_name: "EnterWorktree".into(),
+                arguments: json!({
+                    "name": "order-svc-t1",
+                    "repo_path": "workspace/order-svc",
+                    "base_ref": "HEAD",
+                    "lock": true
+                }),
+                timeout_ms: 5000,
+                sandbox_policy: SandboxPolicy::default(),
+            },
+            |_| {},
+        );
+        assert_eq!(enter.status, ToolStatus::Ok, "enter output: {}", enter.output);
+
+        // Writes in session must land inside `~/.vcoder/worktrees/order-svc-t1`, NOT primary `workspace/order-svc`
+        let wr = engine.execute_tool(
+            ToolExecuteParams {
+                execution_id: "wt_write".into(),
+                idempotency_key: String::new(),
+                session_id: "sess_coder_1".into(),
+                turn_id: "t1".into(),
+                tool_name: "fs.write".into(),
+                arguments: json!({"file_path": "feature.go", "content": "package main\n// isolated\n"}),
+                timeout_ms: 5000,
+                sandbox_policy: SandboxPolicy::default(),
+            },
+            |_| {},
+        );
+        assert_eq!(wr.status, ToolStatus::Ok);
+        assert!(!subrepo.join("feature.go").exists(), "primary checkout must remain untouched");
+        assert!(home.path().join(".vcoder/worktrees/order-svc-t1/feature.go").exists());
+
+        // Attempting to escape via `../workspace/order-svc/main.go` or `ExitWorktree` is hard-blocked
+        let escape = engine.execute_tool(
+            ToolExecuteParams {
+                execution_id: "wt_escape".into(),
+                idempotency_key: String::new(),
+                session_id: "sess_coder_1".into(),
+                turn_id: "t1".into(),
+                tool_name: "ExitWorktree".into(),
+                arguments: json!({}),
+                timeout_ms: 5000,
+                sandbox_policy: SandboxPolicy::default(),
+            },
+            |_| {},
+        );
+        assert_eq!(escape.status, ToolStatus::Error);
     }
 
 }

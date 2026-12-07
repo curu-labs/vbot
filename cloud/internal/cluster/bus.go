@@ -218,15 +218,22 @@ func (b *MemoryEventBus) Subscribe(sessionID string) (<-chan protocol.SessionEve
 
 // ── Production Redis Streams & Route Directory (Zero External Dependency RESP2) ─
 
+type pooledRedisConn struct {
+	conn net.Conn
+	rd   *bufio.Reader
+}
+
 type RedisClusterBackend struct {
 	addr     string
 	password string
+	pool     chan *pooledRedisConn
 }
 
 func NewRedisClusterBackend(addr, password string) *RedisClusterBackend {
 	return &RedisClusterBackend{
 		addr:     addr,
 		password: password,
+		pool:     make(chan *pooledRedisConn, 64),
 	}
 }
 
@@ -421,34 +428,85 @@ func (r *RedisClusterBackend) Subscribe(sessionID string) (<-chan protocol.Sessi
 	return out, func() { cancel(); <-done }
 }
 
-func (r *RedisClusterBackend) execRESP(ctx context.Context, args ...string) (any, error) {
+func (r *RedisClusterBackend) dialRESP(ctx context.Context) (*pooledRedisConn, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", r.addr)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stopClose()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	}
-
 	rd := bufio.NewReader(conn)
 	if r.password != "" {
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 		if err := writeRESPArray(conn, []string{"AUTH", r.password}); err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
 		if _, err := readRESPValue(rd); err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
 	}
-	if err := writeRESPArray(conn, args); err != nil {
-		return nil, err
+	return &pooledRedisConn{conn: conn, rd: rd}, nil
+}
+
+func (r *RedisClusterBackend) execRESP(ctx context.Context, args ...string) (any, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		var pc *pooledRedisConn
+		reused := false
+		if r.pool != nil && attempt == 0 {
+			select {
+			case pc = <-r.pool:
+				reused = true
+			default:
+			}
+		}
+		if pc == nil {
+			var err error
+			pc, err = r.dialRESP(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		var canceled atomic.Bool
+		stopClose := context.AfterFunc(ctx, func() {
+			canceled.Store(true)
+			_ = pc.conn.Close()
+		})
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = pc.conn.SetDeadline(deadline)
+		} else {
+			_ = pc.conn.SetDeadline(time.Now().Add(5 * time.Second))
+		}
+
+		err := writeRESPArray(pc.conn, args)
+		var val any
+		if err == nil {
+			val, err = readRESPValue(pc.rd)
+		}
+		stopClose()
+
+		if err != nil {
+			_ = pc.conn.Close()
+			if reused && !canceled.Load() && ctx.Err() == nil {
+				continue
+			}
+			return nil, err
+		}
+
+		_ = pc.conn.SetDeadline(time.Time{})
+		if r.pool != nil && !canceled.Load() {
+			select {
+			case r.pool <- pc:
+			default:
+				_ = pc.conn.Close()
+			}
+		} else {
+			_ = pc.conn.Close()
+		}
+		return val, nil
 	}
-	return readRESPValue(rd)
+	return nil, errors.New("redis command retry exhausted")
 }
 
 func writeRESPArray(w io.Writer, args []string) error {

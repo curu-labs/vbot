@@ -116,11 +116,12 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 	}
 	nowMs := now.UnixMilli()
 
-	_, err = s.db.ExecContext(
+	res, err := s.db.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO bot_schedules (schedule_id, bot_id, org_id, user_id, name, cron_expr, interval_minutes, once_at_ms, prompt, enabled, next_run_ms, last_run_ms, last_status, created_at_ms)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
 			ON CONFLICT (schedule_id) DO UPDATE SET
+				bot_id = EXCLUDED.bot_id,
 				name = EXCLUDED.name,
 				cron_expr = EXCLUDED.cron_expr,
 				interval_minutes = EXCLUDED.interval_minutes,
@@ -129,12 +130,16 @@ func (s *SQLStore) SaveSchedule(ctx context.Context, caller tenant.Principal, in
 				enabled = EXCLUDED.enabled,
 				next_run_ms = EXCLUDED.next_run_ms,
 				claim_until_ms = 0,
-				retry_count = 0`),
+				retry_count = 0
+			WHERE bot_schedules.org_id = EXCLUDED.org_id AND bot_schedules.user_id = EXCLUDED.user_id`),
 		schedID, b.BotID, caller.OrgID, caller.UserID, name, cronExpr, in.IntervalMinutes, in.OnceAtMs,
 		promptText, enInt, nextMs, nowMs,
 	)
 	if err != nil {
 		return Schedule{}, err
+	}
+	if rows, rerr := res.RowsAffected(); rerr == nil && rows == 0 {
+		return Schedule{}, tenant.ErrForbidden
 	}
 	return Schedule{
 		ScheduleID:      schedID,
@@ -206,11 +211,11 @@ func (s *SQLStore) RegisterWakeup(ctx context.Context, in RegisterWakeupInput, n
 	if !ok {
 		return Wakeup{}, errors.New("wait_for is only supported on persistent Bot sessions")
 	}
-	if in.EventKind != "timer" && in.EventKind != "process_exit" {
-		return Wakeup{}, errors.New("event must be 'timer' or 'process_exit'")
+	if in.EventKind != "timer" && in.EventKind != "process_exit" && in.EventKind != "vcoder_task" {
+		return Wakeup{}, errors.New("event must be 'timer', 'process_exit', or 'vcoder_task'")
 	}
-	if in.EventKind == "process_exit" && strings.TrimSpace(in.TargetID) == "" {
-		return Wakeup{}, errors.New("process_id is required when event='process_exit'")
+	if (in.EventKind == "process_exit" || in.EventKind == "vcoder_task") && strings.TrimSpace(in.TargetID) == "" {
+		return Wakeup{}, errors.New("process_id (target task id) is required when event='process_exit' or 'vcoder_task'")
 	}
 	if in.Minutes < 1 || in.Minutes > 1440 {
 		return Wakeup{}, errors.New("minutes must be between 1 and 1440 (24 hours)")
@@ -420,13 +425,13 @@ func (s *SQLStore) DispatchDueWithProbe(ctx context.Context, now time.Time, prob
 		}
 	}
 
-	// 2. Wakeups (`timer` deadline, `process_exit` early exit via `probe`, or `process_exit` timeout)
+	// 2. Wakeups (`timer` deadline, `process_exit` / `vcoder_task` early resolution via `probe`, or timeout)
 	wakeQuery := `SELECT w.wakeup_id, w.session_id, w.event_kind, w.target_id, w.note, w.origin_prompt, w.deadline_ms, w.retry_count, b.runner_id
 		FROM bot_wakeups w JOIN bots b ON w.bot_id = b.bot_id
 		WHERE w.status = 'waiting' AND w.claim_until_ms <= ? AND (w.deadline_ms <= ?`
 	wakeArgs := []any{nowMs, nowMs}
 	if probe != nil {
-		wakeQuery += ` OR w.event_kind = 'process_exit'`
+		wakeQuery += ` OR w.event_kind IN ('process_exit', 'vcoder_task')`
 	}
 	wakeQuery += `) ORDER BY w.deadline_ms ASC LIMIT 20`
 
@@ -464,6 +469,28 @@ func (s *SQLStore) DispatchDueWithProbe(ctx context.Context, now time.Time, prob
 					}
 				} else {
 					header = fmt.Sprintf("[唤醒] 等待后台进程 %s 已到达最长等待时限（请检查其最新状态）。", dw.target)
+				}
+			} else if dw.kind == "vcoder_task" {
+				if dw.deadlineMs > nowMs {
+					if probe == nil || dw.target == "" {
+						continue
+					}
+					ready, code, notFound := probe(ctx, "vcoder_task:"+dw.sessionID, dw.target)
+					if !ready && !notFound {
+						continue
+					}
+					switch {
+					case notFound:
+						header = fmt.Sprintf("[唤醒] VCoder Cloud 编程任务 %s 未找到，请调用 vcoder_task_status 核实。", dw.target)
+					case code == 2:
+						header = fmt.Sprintf("[唤醒] VCoder Cloud 编程任务 %s 正处于待审批或待确认状态，请调用 vcoder_task_status 查看详情并同步给用户。", dw.target)
+					case code != 0:
+						header = fmt.Sprintf("[唤醒] VCoder Cloud 编程任务 %s 执行失败或已取消，请调用 vcoder_task_status 查看原因及 Coder Web IDE 现场接手链接。", dw.target)
+					default:
+						header = fmt.Sprintf("[唤醒] VCoder Cloud 编程任务 %s 已完成，请调用 vcoder_task_status 获取结果摘要与 PR 链接汇报给用户。", dw.target)
+					}
+				} else {
+					header = fmt.Sprintf("[唤醒] 等待 VCoder Cloud 编程任务 %s 已到达最长等待时限，请调用 vcoder_task_status 检查最新状态。", dw.target)
 				}
 			}
 

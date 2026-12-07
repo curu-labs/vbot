@@ -73,6 +73,9 @@ func main() {
 	webSearchMaxResults := flag.Int("websearch-max-results", 0, "Maximum results per WebSearch call")
 	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials")
 	allowPrivateMCP := flag.Bool("allow-private-mcp", false, "Allow private/internal IPs for self-hosted Gitea/MCP in trusted networks")
+	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788)")
+	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between bot-controld and vcoder-cloudd")
+	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
 	flag.Parse()
 
 	explicit := make(map[string]bool)
@@ -135,6 +138,9 @@ func main() {
 	applyEnvString("websearch-base-url", webSearchBaseURL, "VCODER_WEBSEARCH_BASE_URL")
 	applyEnvString("websearch-model", webSearchModel, "VCODER_WEBSEARCH_MODEL")
 	applyEnvString("vault-key", vaultMasterKey, "VCODER_MASTER_KEY")
+	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
+	applyEnvString("vcoder-service-token", vcoderServiceToken, "VCODER_SERVICE_TOKEN")
+	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL", "VCODER_CODER_URL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VCODER_ALLOW_PRIVATE_MCP")
 
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -307,6 +313,9 @@ func main() {
 	}
 	cp.VaultMasterKey = vKey
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
+	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
+	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
+	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
 	cp.StartScheduler(appCtx, 15*time.Second)
 
 	if *pgDSN == "" && *dbPath == ":memory:" {

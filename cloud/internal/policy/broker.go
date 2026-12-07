@@ -52,7 +52,9 @@ var hardBlockedBashSubstrings = []string{
 
 func IsReadOnlyTool(toolName string) bool {
 	switch toolName {
-	case "fs.read", "fs.read_raw", "Read", "search.glob", "Glob", "search.grep", "Grep", "workspace.snapshot", "TodoWrite", "TaskOutput", "pr_fetch":
+	case "fs.read", "fs.read_raw", "Read", "search.glob", "Glob", "search.grep", "Grep", "workspace.snapshot",
+		"TodoWrite", "TaskOutput", "repo_list", "pr_list", "pr_fetch", "skill_list", "skill_load",
+		"coder_workspaces_list", "vcoder_task_status":
 		return true
 	default:
 		return false

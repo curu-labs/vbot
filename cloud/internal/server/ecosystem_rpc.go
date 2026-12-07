@@ -42,6 +42,7 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 	if err != nil {
 		return nil
 	}
+	s.SetTrustedCoderURL(cp.TrustedCoderURL)
 
 	cp.appsMu.Lock()
 	if cp.Apps == nil {
@@ -90,6 +91,9 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.
 		if _, _, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, loop.BotForgeToolSpecs()...)
 		}
+		if _, _, err := apps.FindGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
+			out = append(out, loop.BotVCoderCloudToolSpecs()...)
+		}
 	}
 	if strings.HasPrefix(runnerID, "vm-") || cp.BrowserExecutor != nil {
 		out = append(out, loop.BotBrowserToolSpecs()...)
@@ -127,6 +131,9 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
 	if handled, verdict, reason, outboundPreview, err = cp.prepareM6CloudTool(ctx, caller, turnID, prof, toolName, rawArgs); handled {
+		return handled, verdict, reason, outboundPreview, err
+	}
+	if handled, verdict, reason, outboundPreview, err = cp.prepareVCoderCloudTool(ctx, caller, prof, toolName, rawArgs); handled {
 		return handled, verdict, reason, outboundPreview, err
 	}
 	switch toolName {
@@ -400,6 +407,9 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 ) (output string, isError bool, taintTurn bool, concludeTurn bool, err error) {
 	if m6Handled, m6Out, m6IsErr, m6Taint, m6Conclude, m6Err := cp.executeM6CloudTool(ctx, caller, sessionID, turnID, prof, toolName, rawArgs); m6Handled {
 		return m6Out, m6IsErr, m6Taint, m6Conclude, m6Err
+	}
+	if vcHandled, vcOut, vcIsErr, vcTaint, vcConclude, vcErr := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); vcHandled {
+		return vcOut, vcIsErr, vcTaint, vcConclude, vcErr
 	}
 	switch toolName {
 	case loop.ToolHandoff, loop.ToolSendMessage:

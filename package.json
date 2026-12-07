@@ -16,7 +16,9 @@
   "scripts": {
     "sync:ui": "node scripts/sync-ui.mjs",
     "check:ui-sync": "node scripts/sync-ui.mjs --check",
-    "build": "pnpm check:ui-sync && pnpm -C apps/desktop-web build",
+    "sync:runner": "node scripts/sync-runner.mjs",
+    "check:runner-sync": "node scripts/sync-runner.mjs --check",
+    "build": "pnpm check:ui-sync && pnpm check:runner-sync && pnpm -C apps/desktop-web build",
     "typecheck": "pnpm check:ui-sync && pnpm -C apps/desktop-web typecheck",
     "dev:web": "pnpm -C apps/desktop-web dev",
     "build:app": "node scripts/tauri-desktop.mjs build",

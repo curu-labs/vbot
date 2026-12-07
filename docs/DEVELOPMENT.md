@@ -1,8 +1,8 @@
 # VBot 架构与开发指南
 
-维护日期：2026-12-02。本文汇总自 [《VCoder × bot-lite 融合与 vbot 架构设计方案》](reports/vcoder-bot-lite-unification-design.md) 与 [《OpenHands 与 Grok Bot 架构演进及社区实战启示》](reports/openhands-and-grok-bot-analysis.md)，统一维护 `vbot` 的北极星目标、产品边界、技术栈决策、双源仓迁移台账、差距对账单与分阶段验收标准。
+维护日期：2026-12-07。本文汇总自 [《VBot 办公化重构与 K8s Coder × VCoder 协同架构方案》](reports/vbot-office-and-coder-vcoder-architecture.md)、[《VCoder × bot-lite 融合与 vbot 架构设计方案》](reports/vcoder-bot-lite-unification-design.md) 与 [《OpenHands 与 Grok Bot 架构演进及社区实战启示》](reports/openhands-and-grok-bot-analysis.md)，统一维护 `vbot` 的北极星目标、产品边界、技术栈决策、双源仓迁移台账与分阶段演进标准。
 
-> **北极星目标**：在 **1～2 人长期维护整条产品线** 且支撑 **1000+ 并发云端用户** 的约束下，用分布式无状态 Go 控制面 + 同构 Rust 执行引擎 + 纯 Tauri 2 桌面工作台，承载 7×24 常驻云端的「持久 AI 同事（Bot）」产品闭环，彻底告别双桌面壳维护负担与外部 OpenHands 黑盒依赖。
+> **北极星目标**：在 **1～2 人长期维护整条产品线** 且支撑 **1000+ 并发云端用户** 的约束下，将产品线清晰解耦为 **`vbot`（7×24 日常办公与团队协同工作台 + 独立轻量办公/浏览器容器池）** 与 **`vcoder-cloud`（复用成熟 Go SWE Agent Core + Rust `vcoder-runner`、运行于用户既有 K8s `Coder` 常驻主力工作区的云端自主编程平台）**，配合本地 `vcoder`（CLI + VSCode），实现办公轻量常驻与重度研发满血算力的各司其职与底层组件单源复用。
 
 ---
 
@@ -30,9 +30,9 @@
 3. **1000+ 并发无状态控制面 + 每用户持久云电脑**：
    - 控制面（`bot-controld`）基于 Go + PostgreSQL + Redis Streams 水平扩展；等待人工审批、提问或桌面接管时，将 `TurnCheckpoint` 与统一 `pending_actions` 落盘并**立即释放 Goroutine**。
    - 云端执行环境采用 **一人一机持久 Machine**（空闲 30 分钟 `Stop` 休眠保留 `/workspace` 磁盘卷，有任务或连接时自动 `Start` 唤醒，辅以少量预热池消除首次冷启动）。
-4. **原生 SWE 内核直替外部 OpenHands**：
-   - 彻底废弃 `bot-lite` 原 `0008 / 0010` 提案中外挂的 OpenHands 服务。
-   - 代码开发与 PR 评审直接运行在本仓原生 Loop + `vcoder-runner` 上：通过独立 **Git Worktree**（`.vcoder/worktrees/swe-<task_id>`）隔离代码改动、Runner 层硬拦截 `git push`、控制面生成单张 LCS Diff 审批卡，用户批准后由控制面盲注入凭据推送 `swe/*` 新分支并经 MCP 创建 PR。
+4. **办公（`vbot`）与云端重度研发（`vcoder-cloud` × K8s `Coder`）双仓协同**：
+   - **日常办公去 SWE 化（`vbot`）**：常驻 Bot 会话默认采用办公系统提示词（`BuildOfficeBotSystemPrompt`）与精简办公工具集（`OfficeBotToolSpecs`），运行在 `VBot` 独立的轻量办公/浏览器容器池（`1~2C / 2Gi` + `5Gi` 持久办公 PVC，空闲 30 分钟删计算 Pod 保卷）。
+   - **重度研发独立成 `vcoder-cloud` 并复用 K8s Coder**：新建独立仓库 `curu-labs/vcoder-cloud`，直接复用成熟的 Go SWE Agent Core 与权威 Rust `vcoder-runner`（由 Coder 模板 `coder_script` `run_on_start = true` 在用户常驻主力 Coder Workspace Pod 内自启动反向连接）；`VBot` 遇到编程需求时派单给 `vcoder-cloud`，按需唤醒用户的 Coder Workspace 并在 `WorkspaceGuard` 硬锁定的 `~/.vcoder/worktrees/<repo>-<task_id>` 独立 Git Worktree 内完成编译测试、受控提 PR 及一键跳转 Coder Web IDE / VS Code Remote 现场接手（详见 [双核分仓架构方案](reports/vbot-office-and-coder-vcoder-architecture.md)）。
 5. **协作模型克制务实**：
    - 坚持 **单 Bot 唯一主会话**（不做同角色多并行会话）与 **双层记忆**（用户维护的 `user_facts` + Bot 维护的 `bot_memories`）。
    - 跨岗位协同采用 **前台 1-on-1（首席/专职 Bot）+ 后台 `send_message / handoff` 持久化防环委派 + 一键 Handoff Fork**；一期不做端内原生多 Bot 群聊界面（原因见 [OpenHands 与 Grok Bot 调研报告](reports/openhands-and-grok-bot-analysis.md)）。
@@ -47,7 +47,7 @@
 | [`packages/*`](../packages/README.md) | 从 `VCoder` 单向同步的 `@vcoder/shared` 与 `@vcoder/ui` 通用对话组件镜像 | **禁止在本仓直接手改**；禁止塞入 Bot 专属面板或云端桥接代码 |
 | [`apps/desktop-web`](../apps/desktop-web/README.md) | 桌面工作台界面：`cloudBotBridge`、项目导航、Bot 花名册、全局 Pending 收件箱、岗位抽屉、Deliverables 视图、noVNC 桌面接管 | 禁止引入 Node/Electron API 或手写绕过契约的私有消息格式 |
 | [`crates/*`](../crates/README.md) | Tauri 桌面原生壳、`vcoder-runner`、文件冲突保护/Diff/Rewind、有状态 PTY、搜索与后台命令池 | Runner 内禁止硬编码特定岗位业务逻辑或持有模型密钥 |
-| [`cloud/cmd/bot-controld`](../cloud/README.md) | 多租户控制面：Loop、Bot、记忆、Pending、定时/自唤醒、委派、应用级 MCP、飞书渠道、机器池调度 | 禁止用单进程内存锁维护跨请求协调态；禁止将明文凭据拼入工具输出 |
+| [`cloud/cmd/bot-controld`](../cloud/README.md) | 多租户办公协同控制面：办公/工程双模 Loop、Bot、记忆、Pending、定时/自唤醒、委派、应用级 MCP、Coder 工作区连接与唤醒（`cloud/internal/coder`）、飞书渠道、轻量办公容器池调度 | 禁止用单进程内存锁维护跨请求协调态；禁止将明文凭据拼入工具输出 |
 | [`cloud/cmd/provisionerd`](../cloud/README.md) | 持久 Machine 容器/微虚拟机供给守护（`Create / Start / Stop / Destroy / Status`） | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
 | [`cloud/cmd/vm-browserd`](../cloud/README.md) | 云端 Machine 内伴生守护：CDP 可访问性树浏览器工具与 Xvnc 反向隧道接管 | 本地桌面端不打包该守护，仅随云端 Machine 镜像按岗位白名单按需启动 |
 | [`deploy/`](../deploy/README.md) | `machine.Dockerfile`、`docker-compose.yml`、Kubernetes 部署与沙箱网络隔离策略 | 禁止提交真实密钥或环境私有配置 |
@@ -152,5 +152,6 @@ pnpm start:app -- --workspace /path/to/project
 
 ## 7. 专项参考文档
 
+- [VBot 办公化重构与 K8s Coder × VCoder 协同架构方案](reports/vbot-office-and-coder-vcoder-architecture.md)
 - [VCoder × bot-lite 融合与 vbot 架构设计方案](reports/vcoder-bot-lite-unification-design.md)
 - [OpenHands 与 Grok Bot 架构演进及社区实战启示](reports/openhands-and-grok-bot-analysis.md)

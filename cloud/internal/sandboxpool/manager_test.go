@@ -166,3 +166,101 @@ func TestKubernetesSandboxPoolProvisionQuotaOwnershipAndIdleReap(t *testing.T) {
 		t.Fatalf("expected 0 K8s pods remaining after release + reap, got %d", remainingPods)
 	}
 }
+
+func TestKubernetesDriverPersistentOfficePVCHibernationAndEnvAlignment(t *testing.T) {
+	var mu sync.Mutex
+	pods := make(map[string]map[string]any)
+	pvcs := make(map[string]map[string]any)
+
+	k8sMux := http.NewServeMux()
+	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/persistentvolumeclaims", func(w http.ResponseWriter, r *http.Request) {
+		var obj map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&obj)
+		name := obj["metadata"].(map[string]any)["name"].(string)
+		mu.Lock()
+		_, exists := pvcs[name]
+		if !exists {
+			pvcs[name] = obj
+		}
+		mu.Unlock()
+		if exists {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(obj)
+	})
+	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/pods", func(w http.ResponseWriter, r *http.Request) {
+		var obj map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&obj)
+		name := obj["metadata"].(map[string]any)["name"].(string)
+		mu.Lock()
+		pods[name] = obj
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(obj)
+	})
+	k8sMux.HandleFunc("/api/v1/namespaces/vcoder-sandboxes/pods/", func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(r.URL.Path, "/")
+		name := parts[len(parts)-1]
+		mu.Lock()
+		delete(pods, name)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	driver := NewKubernetesDriver(KubernetesDriverConfig{
+		APIServerURL: "https://k8s.internal",
+		Namespace:    "vcoder-sandboxes",
+		BearerToken:  "sa-token",
+		HTTPClient:   &http.Client{Transport: memRoundTripper{handler: k8sMux}},
+	})
+	mgr := NewManager(driver, tenant.NewAuthenticator("jwt-sec"), nil, ManagerConfig{
+		ControlPlaneWSURL: "ws://agent-cored.vcoder-system.svc:8787/ws/runner",
+		IdleTTL:           10 * time.Minute,
+	})
+
+	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
+	inst, err := mgr.EnsureUserMachine(context.Background(), alice)
+	if err != nil || !inst.Persistent || inst.Status != StatusReady {
+		t.Fatalf("EnsureUserMachine failed: %+v err=%v", inst, err)
+	}
+
+	pvcName := "vcoder-ws-" + inst.SandboxID
+	podName := "vcoder-" + inst.SandboxID
+	mu.Lock()
+	_, hasPVC := pvcs[pvcName]
+	podObj := pods[podName]
+	mu.Unlock()
+	if !hasPVC || podObj == nil {
+		t.Fatalf("expected office PVC %s and pod %s to exist", pvcName, podName)
+	}
+
+	// Verify `machine.Dockerfile`-compatible env vars (`VCODER_CONTROL_WS`, `VCODER_RUNNER_ID`, `VCODER_DEVICE_TOKEN`)
+	containers := podObj["spec"].(map[string]any)["containers"].([]any)
+	envRaw, _ := json.Marshal(containers[0].(map[string]any)["env"])
+	for _, wantEnv := range []string{"VCODER_CONTROL_WS", "VCODER_RUNNER_ID", "VCODER_DEVICE_TOKEN"} {
+		if !strings.Contains(string(envRaw), wantEnv) {
+			t.Fatalf("expected pod env to include %s, got %s", wantEnv, string(envRaw))
+		}
+	}
+
+	// Idle hibernation must STOP compute Pod (`StatusStopped`) while keeping the 5Gi Office PVC intact!
+	reaped := mgr.ReapExpired(context.Background(), time.Now().Add(15*time.Minute))
+	if reaped != 1 {
+		t.Fatalf("expected 1 persistent office VM hibernated, got %d", reaped)
+	}
+	mu.Lock()
+	_, podStillThere := pods[podName]
+	_, pvcStillThere := pvcs[pvcName]
+	mu.Unlock()
+	if podStillThere || !pvcStillThere {
+		t.Fatalf("expected compute pod deleted (%v) and office PVC preserved (%v)", podStillThere, pvcStillThere)
+	}
+
+	// Waking re-attaches the same Office PVC cleanly
+	woken, err := mgr.EnsureUserMachine(context.Background(), alice)
+	if err != nil || woken.Status != StatusReady {
+		t.Fatalf("wake persistent office VM failed: %+v err=%v", woken, err)
+	}
+}

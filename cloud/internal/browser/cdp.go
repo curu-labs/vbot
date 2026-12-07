@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
 	"github.com/gorilla/websocket"
 )
 
@@ -94,8 +95,19 @@ func (c *Controller) Execute(ctx context.Context, op string, args ActionArgs) (A
 		if u == "" {
 			return ActionResult{}, errors.New("url is required")
 		}
-		if !strings.Contains(u, "://") && !strings.HasPrefix(u, "about:") {
+		lowerU := strings.ToLower(u)
+		if strings.HasPrefix(lowerU, "file:") || strings.HasPrefix(lowerU, "javascript:") || strings.HasPrefix(lowerU, "chrome:") || strings.HasPrefix(lowerU, "data:") {
+			return ActionResult{}, fmt.Errorf("blocked unsafe browser scheme in %q", u)
+		}
+		if !strings.Contains(u, "://") && !strings.HasPrefix(lowerU, "about:") {
 			u = "https://" + u
+			lowerU = strings.ToLower(u)
+		}
+		if !strings.HasPrefix(lowerU, "about:") {
+			allowPriv := os.Getenv("VBOT_BROWSER_ALLOW_PRIVATE") == "1"
+			if _, verr := ecosystem.ValidateExternalEndpoint(u, allowPriv); verr != nil {
+				return ActionResult{}, fmt.Errorf("blocked unsafe browser url: %w", verr)
+			}
 		}
 		var nav struct {
 			ErrorText string `json:"errorText"`

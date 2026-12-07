@@ -504,9 +504,10 @@ func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamReq
 	}
 
 	bodyMap := map[string]any{
-		"model":    resolveGatewayModel(p.BaseURL, req.Model),
-		"stream":   true,
-		"messages": msgs,
+		"model":          resolveGatewayModel(p.BaseURL, req.Model),
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+		"messages":       msgs,
 	}
 	if len(tools) > 0 {
 		bodyMap["tools"] = tools

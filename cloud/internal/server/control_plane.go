@@ -27,6 +27,7 @@ import (
 	"github.com/curu-labs/vbot/cloud/internal/session"
 	"github.com/curu-labs/vbot/cloud/internal/takeover"
 	"github.com/curu-labs/vbot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/vcodercloud"
 )
 
 const (
@@ -50,6 +51,10 @@ type ControlPlane struct {
 	Delegates             *delegate.Store
 	Feishu                *channel.FeishuBridge
 	Takeovers             *takeover.Coordinator
+	VCoderCloud           *vcodercloud.Client
+	VCoderCloudURL        string
+	VCoderServiceToken    string
+	TrustedCoderURL       string
 	FeishuHTTPClient      *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
 	RunnerExec            gitforge.RunnerToolExecutor
@@ -503,6 +508,9 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		return res, rpcErr
 	}
 	if res, rpcErr, handled := cp.handleM6RPC(ctx, caller, method, params); handled {
+		return res, rpcErr
+	}
+	if res, rpcErr, handled := cp.handleVCoderCloudRPC(ctx, caller, method, params); handled {
 		return res, rpcErr
 	}
 	switch method {

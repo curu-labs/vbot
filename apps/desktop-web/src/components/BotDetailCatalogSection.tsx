@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ClipboardPaste, ExternalLink, KeyRound, Moon, QrCode } from 'lucide-react';
+import { ClipboardPaste, Code2, ExternalLink, KeyRound, Moon, Play, QrCode, RefreshCw } from 'lucide-react';
 import { Button } from '@vcoder/ui/components/button';
 import { cn } from '@vcoder/ui/lib/utils';
 import type { CloudBotBridgeController } from '../cloudBotBridge.ts';
@@ -41,6 +41,64 @@ export function BotDetailCatalogSection({
   const [pasteRaw, setPasteRaw] = useState('');
   const [scanStatus, setScanStatus] = useState<FeishuScanStatusInfo | null>(null);
   const [busy, setBusy] = useState(false);
+  const [coderWorkspaces, setCoderWorkspaces] = useState<
+    Array<{
+      id: string;
+      name: string;
+      owner_name: string;
+      status: string;
+      runner_online: boolean;
+      coder_web_ide_url?: string;
+    }>
+  >([]);
+  const [cloudTasks, setCloudTasks] = useState<
+    Array<{
+      task_id: string;
+      title: string;
+      workspace_name: string;
+      branch_name: string;
+      status: string;
+      coder_web_ide_url?: string;
+      vscode_remote_uri?: string;
+      pr_url?: string;
+    }>
+  >([]);
+  const [pairingCmd, setPairingCmd] = useState<string | null>(null);
+
+  const loadCoderState = useCallback(async () => {
+    try {
+      const wsRes = await controller.callCloudRpc<{
+        workspaces: Array<{
+          id: string;
+          name: string;
+          owner_name: string;
+          status: string;
+          runner_online: boolean;
+          coder_web_ide_url?: string;
+        }>;
+      }>('coder.workspaces.list', { bot_id: bot.bot_id });
+      setCoderWorkspaces(Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : []);
+    } catch {
+      setCoderWorkspaces([]);
+    }
+    try {
+      const tkRes = await controller.callCloudRpc<{
+        tasks: Array<{
+          task_id: string;
+          title: string;
+          workspace_name: string;
+          branch_name: string;
+          status: string;
+          coder_web_ide_url?: string;
+          vscode_remote_uri?: string;
+          pr_url?: string;
+        }>;
+      }>('vcoder.tasks.list', {});
+      setCloudTasks(Array.isArray(tkRes?.tasks) ? tkRes.tasks : []);
+    } catch {
+      setCloudTasks([]);
+    }
+  }, [bot.bot_id, controller]);
 
   const loadCatalog = useCallback(async () => {
     try {
@@ -56,7 +114,8 @@ export function BotDetailCatalogSection({
 
   useEffect(() => {
     void loadCatalog();
-  }, [loadCatalog]);
+    void loadCoderState();
+  }, [loadCatalog, loadCoderState]);
 
   // Poll GitHub Device Flow while pending
   useEffect(() => {
@@ -408,6 +467,171 @@ export function BotDetailCatalogSection({
           {feishuInfo?.away ? '外出模式 · 已开启' : '外出模式 · 关闭'}
         </button>
       </section>
+
+      {/* K8s Coder Persistent Workspaces & VCoder Cloud Tasks */}
+      {catalog.some((c) => c.slug === 'coder' && c.connected) && (
+        <section className="space-y-2 rounded-xl border border-border bg-muted/15 p-3">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <Code2 className="size-3.5 text-primary" />
+              K8s Coder 常驻工作区 & VCoder Cloud 研发任务
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadCoderState()}
+              className="inline-flex items-center gap-1 text-2xs text-muted-foreground hover:text-foreground"
+            >
+              <RefreshCw className="size-3" />
+              刷新
+            </button>
+          </div>
+
+          {coderWorkspaces.length === 0 ? (
+            <p className="m-0 text-2xs text-muted-foreground">
+              已连接个人 Coder 令牌；将此连接授权给当前同事后即可查看并按需唤醒你的常驻 Coder 工作区。
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              {coderWorkspaces.map((ws) => (
+                <div
+                  key={ws.id || ws.name}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5 text-2xs"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono font-medium text-foreground">
+                      {ws.owner_name}/{ws.name}
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded px-1.5 py-0.2',
+                        ws.status === 'running'
+                          ? 'bg-emerald-500/15 text-emerald-500'
+                          : 'bg-amber-500/15 text-amber-500',
+                      )}
+                    >
+                      {ws.status}
+                    </span>
+                    {ws.runner_online && (
+                      <span className="rounded bg-primary/15 px-1.5 py-0.2 text-primary">
+                        Runner 在线
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        onError(null);
+                        try {
+                          const res = await controller.callCloudRpc<{
+                            woke_from_sleep: boolean;
+                            pairing_command?: string;
+                          }>('coder.workspaces.wake', {
+                            bot_id: bot.bot_id,
+                            workspace_owner: ws.owner_name,
+                            workspace_name: ws.name,
+                          });
+                          if (res?.pairing_command) {
+                            setPairingCmd(res.pairing_command);
+                          }
+                          onStatus(
+                            res?.woke_from_sleep
+                              ? `已唤醒 Coder 工作区 ${ws.name}`
+                              : `Coder 工作区 ${ws.name} 已处于运行态`,
+                          );
+                          await loadCoderState();
+                        } catch (e) {
+                          onError(e instanceof Error ? e.message : String(e));
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 hover:bg-muted"
+                    >
+                      <Play className="size-2.5" />
+                      唤醒 / 配对命令
+                    </button>
+                    {ws.coder_web_ide_url && (
+                      <a
+                        href={ws.coder_web_ide_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 text-primary hover:underline"
+                      >
+                        Web IDE <ExternalLink className="size-2.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {pairingCmd && (
+            <div className="space-y-1 rounded-lg border border-primary/30 bg-primary/5 p-2">
+              <div className="text-2xs font-medium text-foreground">
+                首次在 Coder 终端执行一次写入连接凭据（此后由模板 coder_script 自动拉起）：
+              </div>
+              <pre className="m-0 overflow-x-auto rounded bg-background p-1.5 font-mono text-2xs">
+                {pairingCmd}
+              </pre>
+            </div>
+          )}
+
+          {cloudTasks.length > 0 && (
+            <div className="space-y-1 pt-1">
+              <div className="text-2xs font-medium text-muted-foreground">
+                最近 VCoder Cloud 独立 Worktree 研发任务
+              </div>
+              {cloudTasks.slice(0, 5).map((tk) => (
+                <div
+                  key={tk.task_id}
+                  className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-2xs"
+                >
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">{tk.title}</span>
+                    <span className="ml-1.5 font-mono text-muted-foreground">
+                      ({tk.workspace_name} · {tk.status})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {tk.coder_web_ide_url && (
+                      <a
+                        href={tk.coder_web_ide_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 text-primary hover:underline"
+                      >
+                        Web IDE 接手 <ExternalLink className="size-2.5" />
+                      </a>
+                    )}
+                    {tk.vscode_remote_uri && (
+                      <a
+                        href={tk.vscode_remote_uri}
+                        className="inline-flex items-center gap-0.5 text-primary hover:underline"
+                      >
+                        VS Code
+                      </a>
+                    )}
+                    {tk.pr_url && (
+                      <a
+                        href={tk.pr_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 text-emerald-500 hover:underline"
+                      >
+                        查看 PR <ExternalLink className="size-2.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

@@ -215,6 +215,18 @@ func BuiltinCatalogApps() []SaveCatalogAppInput {
 			TokenPrefix: &bearer,
 			TokenHint:   "在 Postman → Settings → API Keys 生成 PMAK-... 密钥粘贴至此",
 		},
+		{
+			AppID:       "builtin-coder",
+			Slug:        "coder",
+			Title:       "K8s Coder",
+			Description: "连接个人常驻 K8s Coder 远程研发工作区，供办公同事向 VCoder Cloud 派发独立 Git Worktree 编程任务并一键跳转 Web IDE",
+			Kind:        ConnKindCoder,
+			AuthType:    "token",
+			EndpointURL: "https://coder.example.com",
+			TokenHeader: "Coder-Session-Token",
+			TokenPrefix: &empty,
+			TokenHint:   "在 Coder → Account → Tokens 创建个人访问令牌粘贴至此（遵循 Coder 自身权限与配额）",
+		},
 	}
 }
 

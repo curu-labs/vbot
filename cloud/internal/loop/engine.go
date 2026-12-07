@@ -566,8 +566,15 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 		}
 		chain = MaskStaleObservations(chain, 0, 0)
 
-		// Periodic `<system-reminder>` task-tracking nudge (1:1 parity with `reminders.ts`)
-		if prompt.ShouldInjectTaskReminder(chain, true) {
+		var botProf BotRuntimeProfile
+		var isBotSession bool
+		if hooks != nil {
+			botProf, isBotSession = hooks.ResolveSessionBot(bg, sessionID)
+		}
+
+		// Periodic `<system-reminder>` task-tracking nudge applies only to pure CLI-parity coding sessions,
+		// not daily-office Bot conversations.
+		if !isBotSession && prompt.ShouldInjectTaskReminder(chain, true) {
 			todos, _ := e.store.GetTodos(bg, sessionID)
 			chain = append(chain, session.Entry{
 				SessionID: sessionID,
@@ -576,13 +583,16 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			})
 		}
 
-		var botProf BotRuntimeProfile
-		var isBotSession bool
-		if hooks != nil {
-			botProf, isBotSession = hooks.ResolveSessionBot(bg, sessionID)
+		var toolSpecs []llm.ToolSpec
+		if isBotSession {
+			explicitAllow := make(map[string]bool, len(botProf.ToolsAllowlist))
+			for _, name := range botProf.ToolsAllowlist {
+				explicitAllow[strings.TrimSpace(name)] = true
+			}
+			toolSpecs = llm.OfficeBotToolSpecs(explicitAllow)
+		} else {
+			toolSpecs = llm.CLIParityToolSpecs(nil)
 		}
-
-		toolSpecs := llm.CLIParityToolSpecs(nil)
 		if e.cfg.WebSearch != nil && e.cfg.WebSearch.Enabled() {
 			toolSpecs = append(toolSpecs, e.cfg.WebSearch.ToolSpec(time.Now()))
 		}
@@ -609,13 +619,19 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 		if isBotSession && botProf.PromptSection != "" {
 			appendSys = strings.TrimSpace(appendSys + "\n" + botProf.PromptSection)
 		}
-		sysPrompt := prompt.BuildCliParitySystemPrompt(prompt.SystemPromptOptions{
+		promptOpts := prompt.SystemPromptOptions{
 			EnabledTools:       enabledMap,
 			Snapshot:           snap,
 			MCPInstructions:    mcpInstructions,
 			AppendSystemPrompt: appendSys,
 			PermissionMode:     meta.PermissionMode,
-		})
+		}
+		var sysPrompt string
+		if isBotSession {
+			sysPrompt = prompt.BuildOfficeBotSystemPrompt(promptOpts)
+		} else {
+			sysPrompt = prompt.BuildCliParitySystemPrompt(promptOpts)
+		}
 
 		if isBotSession && hooks != nil {
 			if berr := hooks.CheckBotDailyBudget(bg, sessionID); berr != nil {
@@ -748,7 +764,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 
 		if len(streamRes.ToolCalls) == 0 {
 			if streamRes.Usage.InputTokens >= e.cfg.AutoCompactTokenCap {
-				e.runLLMAutoCompact(ctx, meta, turnID, sysPrompt, streamRes.Usage.InputTokens)
+				e.runLLMAutoCompact(ctx, meta, turnID, sysPrompt, streamRes.Usage.InputTokens, isBotSession)
 			}
 			if !e.finishTurn(sessionID, turnID, session.TurnCompleted, nil) {
 				return
@@ -845,17 +861,21 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 
 // runLLMAutoCompact invokes the LLM with VCoder's verbatim `NO_TOOLS_PREAMBLE + BASE_COMPACT_PROMPT`,
 // strips `<analysis>` via `FormatCompactSummary`, and writes a `compact_boundary` entry.
-func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta, turnID, sysPrompt string, inputTokens int) {
+func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta, turnID, sysPrompt string, inputTokens int, isBotSession bool) {
 	bg := context.Background()
 	chain, err := e.store.ProjectActiveChain(bg, meta.SessionID)
 	if err != nil || len(chain) == 0 {
 		return
 	}
+	compactInstruction := prompt.GetCompactPrompt("")
+	if isBotSession {
+		compactInstruction = prompt.GetOfficeCompactPrompt("")
+	}
 	compactMessages := append([]session.Entry(nil), chain...)
 	compactMessages = append(compactMessages, session.Entry{
 		SessionID: meta.SessionID,
 		Role:      session.RoleUser,
-		Blocks:    []session.ContentBlock{{Type: "text", Text: prompt.GetCompactPrompt("")}},
+		Blocks:    []session.ContentBlock{{Type: "text", Text: compactInstruction}},
 	})
 
 	activeProvider, activeModel := e.resolveProviderAndModel(bg, meta)
@@ -866,9 +886,12 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta
 		Tools:        nil, // strictly no tools during compaction turn
 	}, llm.StreamCallbacks{})
 
-	summaryBody := sumRes.Text
-	if err != nil || strings.TrimSpace(summaryBody) == "" {
-		summaryBody = "<summary>Conversation compacted due to token budget threshold.</summary>"
+	if err != nil || sumRes.IncompleteStream || len(sumRes.ToolCalls) > 0 {
+		return
+	}
+	summaryBody := strings.TrimSpace(sumRes.Text)
+	if strings.TrimSpace(prompt.FormatCompactSummary(summaryBody)) == "" {
+		return
 	}
 	persistedSummary := prompt.GetCompactUserSummaryMessage(summaryBody, true, true)
 	_, _ = e.store.CompactSession(bg, meta.SessionID, persistedSummary, 4)

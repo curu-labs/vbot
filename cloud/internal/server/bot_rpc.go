@@ -142,32 +142,35 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 	if st == nil || cp.Engine == nil {
 		return 0
 	}
-	var probe bot.ProcessExitProbeFunc
-	if cp.Runners != nil {
-		probe = func(pctx context.Context, runnerID, processID string) (bool, int, bool) {
-			rawArgs, _ := json.Marshal(map[string]any{
-				"task_id": processID,
-				"block":   false,
-				"offset":  1_000_000_000,
-			})
-			probeCtx, cancel := context.WithTimeout(pctx, 3*time.Second)
-			defer cancel()
-			res, err := cp.Runners.ExecuteTool(probeCtx, runnerID, protocol.ToolExecuteParams{
-				ToolName:  "TaskOutput",
-				Arguments: rawArgs,
-				TimeoutMs: 3_000,
-			}, nil)
-			if err != nil {
-				return false, 0, false
-			}
-			if res.Status == protocol.ToolStatusError && strings.Contains(res.Output, "background task not found") {
-				return false, 0, true
-			}
-			if res.Status == protocol.ToolStatusOk && res.ExitCode != nil {
-				return true, *res.ExitCode, false
-			}
+	probe := func(pctx context.Context, runnerID, processID string) (bool, int, bool) {
+		if sessionID, ok := strings.CutPrefix(runnerID, "vcoder_task:"); ok {
+			return cp.probeVCoderTaskWakeup(pctx, sessionID, processID)
+		}
+		if cp.Runners == nil {
 			return false, 0, false
 		}
+		rawArgs, _ := json.Marshal(map[string]any{
+			"task_id": processID,
+			"block":   false,
+			"offset":  1_000_000_000,
+		})
+		probeCtx, cancel := context.WithTimeout(pctx, 3*time.Second)
+		defer cancel()
+		res, err := cp.Runners.ExecuteTool(probeCtx, runnerID, protocol.ToolExecuteParams{
+			ToolName:  "TaskOutput",
+			Arguments: rawArgs,
+			TimeoutMs: 3_000,
+		}, nil)
+		if err != nil {
+			return false, 0, false
+		}
+		if res.Status == protocol.ToolStatusError && strings.Contains(res.Output, "background task not found") {
+			return false, 0, true
+		}
+		if res.Status == protocol.ToolStatusOk && res.ExitCode != nil {
+			return true, *res.ExitCode, false
+		}
+		return false, 0, false
 	}
 	return st.DispatchDueWithProbe(ctx, now, probe, func(tctx context.Context, sessionID, runnerID, prompt string) error {
 		if cp.Sandboxes != nil && strings.HasPrefix(runnerID, "vm-") {

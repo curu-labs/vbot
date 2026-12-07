@@ -26,6 +26,7 @@ const (
 	ConnKindMCPHTTP = "mcp_http"
 	ConnKindGitHub  = "github"
 	ConnKindGitea   = "gitea"
+	ConnKindCoder   = "coder"
 
 	PermModeDefault = ""
 	PermModeAllow   = "allow"
@@ -119,15 +120,20 @@ type ResolvedMcpRoute struct {
 
 // AppStore manages multi-user encrypted connections, per-Bot grants, and Streamable HTTP MCP sessions.
 type AppStore struct {
-	db           *sql.DB
-	postgres     bool
-	vault        *Vault
-	allowPrivate bool
-	httpClient   *http.Client
+	db              *sql.DB
+	postgres        bool
+	vault           *Vault
+	allowPrivate    bool
+	trustedCoderURL string
+	httpClient      *http.Client
 
 	mu       sync.Mutex
 	sessions map[string]*streamableMcpSession
 	oauth    oauthRuntimeState
+}
+
+func (s *AppStore) SetTrustedCoderURL(raw string) {
+	s.trustedCoderURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 type streamableMcpSession struct {
@@ -246,9 +252,9 @@ func ExposedMcpToolName(slug, tool string) string {
 func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, in SaveConnectionInput) (AppConnection, error) {
 	kind := strings.ToLower(strings.TrimSpace(in.Kind))
 	switch kind {
-	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea:
+	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
 	default:
-		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, or gitea)", in.Kind)
+		return AppConnection{}, fmt.Errorf("unsupported connection kind %q (expected mcp_http, github, gitea, or coder)", in.Kind)
 	}
 
 	name := strings.TrimSpace(in.Name)
@@ -258,6 +264,8 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 			name = "GitHub"
 		case ConnKindGitea:
 			name = "Gitea"
+		case ConnKindCoder:
+			name = "K8s Coder"
 		default:
 			return AppConnection{}, errors.New("connection name is required")
 		}
@@ -267,7 +275,11 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 	if endpoint == "" && kind == ConnKindGitHub {
 		endpoint = "https://api.github.com"
 	}
-	validURL, err := ValidateExternalEndpoint(endpoint, s.allowPrivate)
+	if endpoint == "" && kind == ConnKindCoder && s.trustedCoderURL != "" {
+		endpoint = s.trustedCoderURL
+	}
+	allowPriv := s.allowPrivate || (kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
+	validURL, err := ValidateExternalEndpoint(endpoint, allowPriv)
 	if err != nil {
 		return AppConnection{}, err
 	}
@@ -275,7 +287,11 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 
 	authHeader := strings.TrimSpace(in.AuthHeader)
 	if authHeader == "" {
-		authHeader = "Authorization"
+		if kind == ConnKindCoder {
+			authHeader = "Coder-Session-Token"
+		} else {
+			authHeader = "Authorization"
+		}
 	}
 	if IsReservedHeader(authHeader) {
 		return AppConnection{}, fmt.Errorf("header %q is reserved and cannot be overridden", authHeader)
@@ -285,6 +301,8 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 		authPrefix = *in.AuthPrefix
 	} else if kind == ConnKindGitea {
 		authPrefix = "token "
+	} else if kind == ConnKindCoder {
+		authPrefix = ""
 	}
 
 	cleanHeaders := make(map[string]string)
@@ -526,6 +544,39 @@ func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant
 		}
 	}
 	return AppConnection{}, "", errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+}
+
+// FindGrantedCoderConnection locates an enabled `coder` connection granted to `botID`
+// (or falls back to the user's sole Coder connection when `botID == ""`).
+func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+	grantedSet := make(map[string]bool)
+	if strings.TrimSpace(botID) != "" {
+		grants, err := s.ListBotGrants(ctx, caller, botID)
+		if err != nil {
+			return AppConnection{}, "", err
+		}
+		for _, g := range grants {
+			if g.Enabled {
+				grantedSet[g.ConnectionID] = true
+			}
+		}
+	}
+	conns, err := s.ListConnections(ctx, caller)
+	if err != nil {
+		return AppConnection{}, "", err
+	}
+	for _, c := range conns {
+		if c.Kind != ConnKindCoder {
+			continue
+		}
+		if preferConnID != "" && c.ConnectionID != preferConnID {
+			continue
+		}
+		if strings.TrimSpace(botID) == "" || grantedSet[c.ConnectionID] {
+			return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+		}
+	}
+	return AppConnection{}, "", errors.New("no authorized K8s Coder connection found (connect your personal Coder token in Connections tab)")
 }
 
 func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {
