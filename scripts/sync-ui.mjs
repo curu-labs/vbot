@@ -14,7 +14,15 @@ import { fileURLToPath } from "node:url";
 const VBOT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PACKAGES_DIR = path.join(VBOT_ROOT, "packages");
 const MANIFEST_PATH = path.join(PACKAGES_DIR, ".ui-sync-manifest.json");
-const DEFAULT_UPSTREAM = path.resolve(VBOT_ROOT, "..", "VCoder");
+const UPSTREAM_CANDIDATES = [
+  path.resolve(VBOT_ROOT, "..", "vcoder"),
+  path.resolve(VBOT_ROOT, "..", "VCoder"),
+  path.resolve(VBOT_ROOT, "..", "..", "vcoder"),
+  path.resolve(VBOT_ROOT, "..", "..", "VCoder"),
+];
+const DEFAULT_UPSTREAM =
+  UPSTREAM_CANDIDATES.find((dir) => fs.existsSync(path.join(dir, "packages", "ui", "package.json"))) ??
+  UPSTREAM_CANDIDATES[0];
 
 const IGNORE_NAMES = new Set([".DS_Store", "node_modules", "dist", ".turbo", "tsconfig.tsbuildinfo"]);
 
