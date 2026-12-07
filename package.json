@@ -5,13 +5,13 @@
   "type": "module",
   "description": "VBot Tauri Desktop Workbench, Homogeneous Runner & Cloud AI Teammates",
   "license": "MIT",
-  "homepage": "https://github.com/weank1984/VBot#readme",
+  "homepage": "https://github.com/curu-labs/vbot#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/weank1984/VBot.git"
+    "url": "git+https://github.com/curu-labs/vbot.git"
   },
   "bugs": {
-    "url": "https://github.com/weank1984/VBot/issues"
+    "url": "https://github.com/curu-labs/vbot/issues"
   },
   "scripts": {
     "sync:ui": "node scripts/sync-ui.mjs",

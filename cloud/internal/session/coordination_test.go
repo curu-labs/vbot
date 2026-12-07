@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/weank1984/VBot/cloud/internal/queue"
+	"github.com/curu-labs/vbot/cloud/internal/queue"
 )
 
 func TestCancelledWorkerCannotFinishOrParkReplacementTurn(t *testing.T) {

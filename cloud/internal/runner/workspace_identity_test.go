@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 func TestDeviceJWTAllowsOnlyExactWorkspaceIdentity(t *testing.T) {

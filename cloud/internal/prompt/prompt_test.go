@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/weank1984/VBot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
 )
 
 func TestBuildCliParitySystemPromptAndCompactFormatting(t *testing.T) {

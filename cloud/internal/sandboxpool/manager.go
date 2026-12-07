@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 var (
@@ -121,7 +121,7 @@ type Manager struct {
 
 func NewManager(driver Driver, authn *tenant.Authenticator, waiter RunnerWaiter, cfg ManagerConfig) *Manager {
 	if cfg.DefaultRunnerImage == "" {
-		cfg.DefaultRunnerImage = "ghcr.io/weank1984/vbot-runner:latest"
+		cfg.DefaultRunnerImage = "ghcr.io/curu-labs/vbot-runner:latest"
 	}
 	if cfg.DefaultCPULimit == "" {
 		cfg.DefaultCPULimit = "2000m"

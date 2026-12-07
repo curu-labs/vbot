@@ -12,7 +12,7 @@ import (
 	"sync"
 	"unicode/utf16"
 
-	"github.com/weank1984/VBot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/session"
 )
 
 type ToolSpec struct {

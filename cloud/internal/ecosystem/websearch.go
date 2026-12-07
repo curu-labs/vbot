@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/weank1984/VBot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
 )
 
 const (

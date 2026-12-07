@@ -6,10 +6,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/weank1984/VBot/cloud/internal/llm"
-	"github.com/weank1984/VBot/cloud/internal/policy"
-	"github.com/weank1984/VBot/cloud/internal/session"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/policy"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 // BotRuntimeProfile supplies the resolved identity, prompt augmentation, tool allowlist,

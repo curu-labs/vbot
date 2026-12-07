@@ -6,10 +6,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/queue"
-	"github.com/weank1984/VBot/cloud/internal/session"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/queue"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 type PendingGateView struct {

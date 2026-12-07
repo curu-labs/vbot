@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 const shareCodeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ" // unambiguous 32-char Crockford-like alphabet

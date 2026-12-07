@@ -3,7 +3,7 @@ package queue
 import (
 	"testing"
 
-	"github.com/weank1984/VBot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
 )
 
 func TestPriorityAndFIFOOrdering(t *testing.T) {

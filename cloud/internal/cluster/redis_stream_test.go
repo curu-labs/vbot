@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
 )
 
 // A RESP server exercises the same TCP request/response path as Redis. EVAL

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/browser"
+	"github.com/curu-labs/vbot/cloud/internal/browser"
 )
 
 func main() {

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/runner"
-	"github.com/weank1984/VBot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/runner"
+	"github.com/curu-labs/vbot/cloud/internal/session"
 )
 
 func TestOldSessionCannotWriteNewDesktopWorkspace(t *testing.T) {

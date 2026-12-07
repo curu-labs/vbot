@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/weank1984/VBot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/session"
 )
 
 type roundTripFunc func(req *http.Request) (*http.Response, error)

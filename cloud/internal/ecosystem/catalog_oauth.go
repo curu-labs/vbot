@@ -22,7 +22,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 type CatalogApp struct {

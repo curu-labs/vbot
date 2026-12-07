@@ -113,7 +113,12 @@ function sanitizeOpenSourceMirror(packagesDir) {
     fs.writeFileSync(brandIcon, BRAND_ICON_SOURCE, "utf8");
   }
   replaceInFileIfPresent(path.join(packagesDir, "ui/src/components/SlashMenu.tsx"), [
-    ["https://github.com/weank1984/vcoder/issues", "https://github.com/weank1984/VBot/issues"],
+    ["https://github.com/weank1984/vcoder/issues", "https://github.com/curu-labs/vbot/issues"],
+    ["https://github.com/weank1984/VBot/issues", "https://github.com/curu-labs/vbot/issues"],
+  ]);
+  replaceInFileIfPresent(path.join(packagesDir, "ui/src/components/Composer.tsx"), [
+    ["https://vagent.voyah.cn", "https://github.com/curu-labs/vbot"],
+    ["https://github.com/weank1984/VBot", "https://github.com/curu-labs/vbot"],
   ]);
 }
 

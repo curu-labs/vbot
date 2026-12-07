@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
 )
 
 // ── 1:1 Enterprise MCP Server Policy (`mcp/serverPolicy.ts` Parity) ──────────

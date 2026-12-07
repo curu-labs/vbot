@@ -18,16 +18,16 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/weank1984/VBot/cloud/internal/bot"
-	"github.com/weank1984/VBot/cloud/internal/browser"
-	"github.com/weank1984/VBot/cloud/internal/ecosystem"
-	"github.com/weank1984/VBot/cloud/internal/llm"
-	"github.com/weank1984/VBot/cloud/internal/loop"
-	"github.com/weank1984/VBot/cloud/internal/policy"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/runner"
-	"github.com/weank1984/VBot/cloud/internal/session"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/browser"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/loop"
+	"github.com/curu-labs/vbot/cloud/internal/policy"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/runner"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 // scriptedProvider drives deterministic multi-step tool-use Turns in M6 parity tests.

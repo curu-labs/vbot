@@ -514,7 +514,7 @@ function SlashList({ searchQuery, showFilter, onSelect, onClose, onHasItemsChang
         <span
           data-slot="slash-foot-link"
           className="cursor-pointer underline hover:text-foreground"
-          onClick={() => postMessage({ type: 'openExternal', url: 'https://github.com/weank1984/VBot/issues' })}
+          onClick={() => postMessage({ type: 'openExternal', url: 'https://github.com/curu-labs/vbot/issues' })}
         >
           {t('V2Slash.ReportAProblem')}
         </span>

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/ecosystem"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
 )
 
 var (

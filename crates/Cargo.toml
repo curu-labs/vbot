@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/weank1984/VBot"
+repository = "https://github.com/curu-labs/vbot"
 authors = ["VBot Contributors"]
 
 [workspace.dependencies]

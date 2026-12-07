@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/weank1984/VBot/cloud/internal/llm"
-	"github.com/weank1984/VBot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/session"
 )
 
 func TestStuckDetector_RepeatingAndPingPong(t *testing.T) {

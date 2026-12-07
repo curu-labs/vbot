@@ -10,7 +10,7 @@
 
 **Please do NOT report security vulnerabilities through public GitHub issues.**
 
-Instead, please report suspected vulnerabilities privately via **[GitHub Private Vulnerability Reporting](https://github.com/weank1984/VBot/security/advisories/new)** on this repository.
+Instead, please report suspected vulnerabilities privately via **[GitHub Private Vulnerability Reporting](https://github.com/curu-labs/vbot/security/advisories/new)** on this repository.
 
 When reporting an issue, please include:
 

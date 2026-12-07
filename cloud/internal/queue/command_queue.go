@@ -4,7 +4,7 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
 )
 
 type QueuedItem struct {

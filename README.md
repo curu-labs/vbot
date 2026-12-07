@@ -1,13 +1,13 @@
 # VBot
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/weank1984/VBot/actions/workflows/ci.yml/badge.svg)](https://github.com/weank1984/VBot/actions/workflows/ci.yml)
+[![CI](https://github.com/curu-labs/vbot/actions/workflows/ci.yml/badge.svg)](https://github.com/curu-labs/vbot/actions/workflows/ci.yml)
 
 **可自行部署的 AI 同事工作台，让 AI 参与代码开发、PR 评审和例行巡检。**
 
 为 AI 配置岗位、记忆、工具权限和定时任务，在桌面或 Web 工作台中交办任务、查看结果并处理审批。任务可以在本机目录中执行，也可以交给云端工作区处理。VBot 面向希望管理自己的 AI 工作环境、把重复工作交给 AI 的开发者与小团队。
 
-[开始试用](#从源码本地运行) · [项目状态](#项目状态) · [架构与开发指南](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/weank1984/VBot/issues)
+[开始试用](#从源码本地运行) · [项目状态](#项目状态) · [架构与开发指南](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/curu-labs/vbot/issues)
 
 ## 可以用来做什么
 
@@ -38,8 +38,8 @@
 需要 **Go ≥ 1.26.2**（以 [go.mod](cloud/go.mod) 为准）、**Rust stable / Cargo**、**Node.js 20.19+ 或 22.12+**、**pnpm 10.x** 和 Git。运行任务还需要可用的 Anthropic 或 OpenAI 兼容模型服务及 API Key，模型费用由所选服务收取。
 
 ```bash
-git clone https://github.com/weank1984/VBot.git
-cd VBot
+git clone https://github.com/curu-labs/vbot.git
+cd vbot
 
 pnpm install --frozen-lockfile
 pnpm build
@@ -124,7 +124,7 @@ pnpm start:app -- \
 
 ## 参与贡献
 
-欢迎通过 [Issue](https://github.com/weank1984/VBot/issues) 报告问题或讨论需求，通过 Pull Request 贡献改进。反馈运行问题时，请附上系统环境、启动方式、复现步骤与脱敏日志。
+欢迎通过 [Issue](https://github.com/curu-labs/vbot/issues) 报告问题或讨论需求，通过 Pull Request 贡献改进。反馈运行问题时，请附上系统环境、启动方式、复现步骤与脱敏日志。
 
 提交改动前请阅读[贡献指南](CONTRIBUTING.md)和[行为准则](CODE_OF_CONDUCT.md)。安全漏洞请按[安全策略](SECURITY.md)报告。
 

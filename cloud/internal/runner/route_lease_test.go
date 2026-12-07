@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/weank1984/VBot/cloud/internal/cluster"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/cluster"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
 )
 
 type observedDirectory struct {

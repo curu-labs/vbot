@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/weank1984/VBot/cloud/internal/bot"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 const (

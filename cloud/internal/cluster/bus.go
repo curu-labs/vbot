@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
 )
 
 // ── Distributed Runner Directory (Cross-Pod Routing + Ownership Binding) ─────

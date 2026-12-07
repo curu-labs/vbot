@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/weank1984/VBot/cloud/internal/bot"
-	"github.com/weank1984/VBot/cloud/internal/llm"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/queue"
-	"github.com/weank1984/VBot/cloud/internal/session"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/queue"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 func TestStartupCrashRecoveryDanglingToolRepairAndQueueDrain(t *testing.T) {

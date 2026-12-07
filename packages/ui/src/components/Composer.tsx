@@ -711,7 +711,7 @@ export function Composer() {
       return;
     }
     if (command === '__help') {
-      postMessage({ type: 'openExternal', url: 'https://github.com/weank1984/VBot' });
+      postMessage({ type: 'openExternal', url: 'https://github.com/curu-labs/vbot' });
       return;
     }
     setTextAndCursor('/' + command);

@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 const defaultFeishuRegistrationURL = "https://open.feishu.cn/oauth/v1/app/registration"

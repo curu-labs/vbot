@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/llm"
-	"github.com/weank1984/VBot/cloud/internal/loop"
-	"github.com/weank1984/VBot/cloud/internal/policy"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/runner"
-	"github.com/weank1984/VBot/cloud/internal/sandboxpool"
-	"github.com/weank1984/VBot/cloud/internal/session"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/loop"
+	"github.com/curu-labs/vbot/cloud/internal/policy"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/runner"
+	"github.com/curu-labs/vbot/cloud/internal/sandboxpool"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 type noopProvider struct{}

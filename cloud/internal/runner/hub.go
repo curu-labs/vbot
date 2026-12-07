@@ -15,10 +15,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
-	"github.com/weank1984/VBot/cloud/internal/cluster"
-	"github.com/weank1984/VBot/cloud/internal/ecosystem"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/cluster"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 var ErrRunnerOffline = errors.New("target runner is offline")

@@ -1,4 +1,4 @@
-module github.com/weank1984/VBot/cloud
+module github.com/curu-labs/vbot/cloud
 
 go 1.26.2
 

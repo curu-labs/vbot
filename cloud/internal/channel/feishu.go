@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/weank1984/VBot/cloud/internal/ecosystem"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 const defaultFeishuAPIBase = "https://open.feishu.cn"

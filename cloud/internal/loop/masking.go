@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/weank1984/VBot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/session"
 )
 
 const (

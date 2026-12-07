@@ -110,7 +110,7 @@ spec:
       serviceAccountName: agent-cored
       containers:
         - name: agent-cored
-          image: ghcr.io/weank1984/vbot-controld:latest
+          image: ghcr.io/curu-labs/vbot-controld:latest
           args:
             - "-addr=:8787"
             - "-sandbox-driver=k8s"

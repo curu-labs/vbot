@@ -18,16 +18,16 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/weank1984/VBot/cloud/internal/cluster"
-	"github.com/weank1984/VBot/cloud/internal/ecosystem"
-	"github.com/weank1984/VBot/cloud/internal/llm"
-	"github.com/weank1984/VBot/cloud/internal/loop"
-	"github.com/weank1984/VBot/cloud/internal/policy"
-	"github.com/weank1984/VBot/cloud/internal/protocol"
-	"github.com/weank1984/VBot/cloud/internal/runner"
-	"github.com/weank1984/VBot/cloud/internal/server"
-	"github.com/weank1984/VBot/cloud/internal/session"
-	"github.com/weank1984/VBot/cloud/internal/tenant"
+	"github.com/curu-labs/vbot/cloud/internal/cluster"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
+	"github.com/curu-labs/vbot/cloud/internal/llm"
+	"github.com/curu-labs/vbot/cloud/internal/loop"
+	"github.com/curu-labs/vbot/cloud/internal/policy"
+	"github.com/curu-labs/vbot/cloud/internal/protocol"
+	"github.com/curu-labs/vbot/cloud/internal/runner"
+	"github.com/curu-labs/vbot/cloud/internal/server"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
 )
 
 // chanListener feeds both OS pipe connections (from child `vcoder-runner`) and `net.Pipe()`
