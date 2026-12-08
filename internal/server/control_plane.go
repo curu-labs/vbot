@@ -42,8 +42,9 @@ type ControlPlane struct {
 	Store          session.Store
 	Runners        *runner.Hub
 	Engine         *loop.Engine
-	Authn          *tenant.Authenticator
+	Authn                 *tenant.Authenticator
 	OIDC                  *tenant.OIDCProvider
+	SSO                   tenant.SSOProvider
 	Sandboxes             *sandboxpool.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
@@ -131,7 +132,29 @@ func (cp *ControlPlane) Handler() http.Handler {
 	mux.HandleFunc("/internal/runner-rpc", cp.Runners.ServeInternalForward)
 	mux.HandleFunc("/auth/config", cp.serveAuthConfig)
 	mux.HandleFunc("/auth/login", cp.serveAuthLogin)
-	mux.HandleFunc("/auth/callback", cp.serveAuthCallback)
+	mux.HandleFunc("/auth/oidc/login", cp.serveAuthLogin)
+	mux.HandleFunc("/api/auth/oidc/login", cp.serveAuthLogin)
+	callbackPaths := map[string]bool{
+		"/auth/callback":          true,
+		"/auth/oidc/callback":     true,
+		"/api/auth/callback":      true,
+		"/api/auth/oidc/callback": true,
+	}
+	for p := range callbackPaths {
+		mux.HandleFunc(p, cp.serveAuthCallback)
+	}
+	if cp.OIDC != nil {
+		if customCb := strings.TrimSpace(cp.OIDC.RedirectCallbackPath()); customCb != "" && !callbackPaths[customCb] {
+			reserved := map[string]bool{
+				"/": true, "/healthz": true, "/ws/runner": true, "/internal/runner-rpc": true,
+				"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true, "/api/auth/oidc/login": true,
+				"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true, "/ws/client": true, "/rpc": true,
+			}
+			if !reserved[customCb] && !strings.HasPrefix(customCb, "/api/bots/") && !strings.HasPrefix(customCb, "/api/deliverables/") && !strings.HasPrefix(customCb, "/webhooks/") {
+				mux.HandleFunc(customCb, cp.serveAuthCallback)
+			}
+		}
+	}
 	mux.HandleFunc("/auth/token/exchange", cp.serveAuthTokenExchange)
 	mux.HandleFunc("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
 	mux.HandleFunc("/api/bots/", cp.serveBotUploadHTTP)
@@ -218,16 +241,60 @@ func (cp *ControlPlane) authorizeRunner(ctx context.Context, caller tenant.Princ
 	return nil
 }
 
+func (cp *ControlPlane) bindOIDCStore() {
+	if cp.OIDC == nil || cp.Store == nil {
+		return
+	}
+	if dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) }); ok {
+		db, pg := dbProvider.Database()
+		cp.OIDC.AttachSQLStore(db, pg)
+	}
+}
+
+func (cp *ControlPlane) activeSSO() tenant.SSOProvider {
+	cp.bindOIDCStore()
+	if cp.SSO != nil && cp.SSO.Enabled() {
+		return cp.SSO
+	}
+	if cp.OIDC != nil && cp.OIDC.Enabled() {
+		return cp.OIDC
+	}
+	return nil
+}
+
+func inferRequestOrigin(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
+	if host == "" {
+		host = strings.TrimSpace(r.Host)
+	}
+	if host == "" || strings.ContainsAny(host, " /\r\n\t\\@") {
+		return ""
+	}
+	proto := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]))
+	if proto != "http" && proto != "https" {
+		if r.TLS != nil {
+			proto = "https"
+		} else {
+			proto = "http"
+		}
+	}
+	return proto + "://" + host
+}
+
 func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) {
 	setCORS(w)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	oidcOn := cp.OIDC != nil && cp.OIDC.Enabled()
+	sso := cp.activeSSO()
+	oidcOn := sso != nil
 	provName := "Enterprise SSO"
 	if oidcOn {
-		provName = cp.OIDC.ProviderName()
+		provName = sso.ProviderName()
 	} else if cp.DevSSO {
 		provName = "Dev Enterprise SSO"
 	}
@@ -245,8 +312,23 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if origin == "" {
 		origin = "/"
 	}
-	if cp.OIDC != nil && cp.OIDC.Enabled() {
-		redirectURL, _, err := cp.OIDC.BeginAuthFlow(r.Context(), origin)
+	if sso := cp.activeSSO(); sso != nil {
+		var (
+			redirectURL string
+			err         error
+		)
+		reqOrigin := inferRequestOrigin(r)
+		fallbackRedirect := ""
+		if reqOrigin != "" {
+			fallbackRedirect = reqOrigin + "/auth/callback"
+		}
+		if reqAware, ok := sso.(interface {
+			BeginAuthFlowForRequest(ctx context.Context, returnOrigin, fallbackRedirectURI, requestOrigin string) (string, string, error)
+		}); ok {
+			redirectURL, _, err = reqAware.BeginAuthFlowForRequest(r.Context(), origin, fallbackRedirect, reqOrigin)
+		} else {
+			redirectURL, _, err = sso.BeginAuthFlow(r.Context(), origin)
+		}
 		if err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, tenant.ErrForbidden) {
@@ -297,7 +379,8 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request) {
-	if cp.OIDC == nil || !cp.OIDC.Enabled() {
+	sso := cp.activeSSO()
+	if sso == nil {
 		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
 		return
 	}
@@ -305,7 +388,7 @@ func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request
 		http.Error(w, "IdP returned error: "+errParam, http.StatusUnauthorized)
 		return
 	}
-	prin, vcoderJWT, returnOrigin, err := cp.OIDC.HandleCallback(
+	prin, vcoderJWT, returnOrigin, err := sso.HandleCallback(
 		r.Context(),
 		r.URL.Query().Get("state"),
 		r.URL.Query().Get("code"),
@@ -327,7 +410,8 @@ func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Re
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if cp.OIDC == nil || !cp.OIDC.Enabled() {
+	sso := cp.activeSSO()
+	if sso == nil {
 		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
 		return
 	}
@@ -338,7 +422,7 @@ func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Re
 		http.Error(w, "missing id_token", http.StatusBadRequest)
 		return
 	}
-	prin, vcoderJWT, err := cp.OIDC.VerifyExternalIDToken(r.Context(), req.IDToken)
+	prin, vcoderJWT, err := sso.VerifyExternalIDToken(r.Context(), req.IDToken)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return

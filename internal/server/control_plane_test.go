@@ -458,3 +458,133 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 		t.Fatalf("expected Alice able to release VM after restart on Pod C, got %+v", relPodC.Error)
 	}
 }
+
+func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "oidc_cluster.db")
+	sharedStore, err := session.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sharedStore.Close()
+
+	const (
+		issuer       = "https://oidc.corp.internal"
+		clientID     = "bot-lite-client"
+		clientSecret = "bot-lite-secret"
+	)
+
+	var lastSeenRedirectURI string
+	idpMux := http.NewServeMux()
+	idpMux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 issuer,
+			"authorization_endpoint": issuer + "/authorize",
+			"token_endpoint":         issuer + "/token",
+			"userinfo_endpoint":      issuer + "/userinfo",
+		})
+	})
+	idpMux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != clientID || p != clientSecret {
+			http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+			return
+		}
+		_ = r.ParseForm()
+		lastSeenRedirectURI = r.FormValue("redirect_uri")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"access_token": "tok_botlite_compat",
+			"token_type":   "Bearer",
+		})
+	})
+	idpMux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sub":                "u_7788",
+			"preferred_username": "chen.wei",
+			"email":              "chen.wei@corp.internal",
+			"name":               "Chen Wei",
+		})
+	})
+
+	idpClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		idpMux.ServeHTTP(rec, req)
+		return rec.Result(), nil
+	})}
+
+	authn := tenant.NewAuthenticator("cluster-shared-jwt-secret")
+	buildPod := func(podID, configuredRedirectURL string) http.Handler {
+		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
+		eng := loop.NewEngine(sharedStore, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+		cp := NewAuthenticatedControlPlane(sharedStore, hub, eng, authn)
+		cp.OIDC = tenant.NewOIDCProvider(tenant.OIDCConfig{
+			ProviderName: "BotLite Internal OIDC",
+			IssuerURL:    issuer,
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			RedirectURL:  configuredRedirectURL,
+			HTTPClient:   idpClient,
+		}, authn)
+		return cp.Handler()
+	}
+
+	// Case 1: Reuse legacy `bot-lite` RedirectURL (`/api/auth/oidc/callback`) across Pod A -> Pod B!
+	legacyRedirect := "https://bot.corp.internal/api/auth/oidc/callback"
+	podA := buildPod("pod_a", legacyRedirect)
+	podB := buildPod("pod_b", legacyRedirect)
+
+	loginReq := httptest.NewRequest(http.MethodGet, "https://bot.corp.internal/api/auth/oidc/login?origin=http://127.0.0.1:19888/auth/desktop-callback/nonce1", nil)
+	loginRec := httptest.NewRecorder()
+	podA.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from /api/auth/oidc/login on Pod A, got %d (%s)", loginRec.Code, loginRec.Body.String())
+	}
+	idpRedirect, _ := url.Parse(loginRec.Header().Get("Location"))
+	state := idpRedirect.Query().Get("state")
+	if gotRedir := idpRedirect.Query().Get("redirect_uri"); gotRedir != legacyRedirect {
+		t.Fatalf("expected redirect_uri=%q, got %q", legacyRedirect, gotRedir)
+	}
+
+	// Callback lands on Pod B at `/api/auth/oidc/callback` -> must succeed and mint valid JWT!
+	cbURL := "/api/auth/oidc/callback?state=" + url.QueryEscape(state) + "&code=code_from_idp"
+	cbReq := httptest.NewRequest(http.MethodGet, cbURL, nil)
+	cbRec := httptest.NewRecorder()
+	podB.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from /api/auth/oidc/callback on Pod B, got %d (%s)", cbRec.Code, cbRec.Body.String())
+	}
+	loc := cbRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "http://127.0.0.1:19888/auth/desktop-callback/nonce1#") || !strings.Contains(loc, "vcoder_jwt=") {
+		t.Fatalf("unexpected desktop handoff redirect location: %s", loc)
+	}
+	if lastSeenRedirectURI != legacyRedirect {
+		t.Fatalf("expected token exchange redirect_uri=%q, got %q", legacyRedirect, lastSeenRedirectURI)
+	}
+
+	// Replaying the same callback state on Pod A MUST fail via shared SQLite/Postgres nonce ledger!
+	replayRec := httptest.NewRecorder()
+	podA.ServeHTTP(replayRec, httptest.NewRequest(http.MethodGet, cbURL, nil))
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on cross-pod state replay, got %d", replayRec.Code)
+	}
+
+	// Case 2: Unset RedirectURL auto-derives `https://<host>/auth/callback` from request headers
+	podAuto := buildPod("pod_auto", "")
+	autoLoginReq := httptest.NewRequest(http.MethodGet, "http://internal-svc:8787/auth/login?origin=https://vbot.corp.internal", nil)
+	autoLoginReq.Header.Set("X-Forwarded-Proto", "https")
+	autoLoginReq.Header.Set("X-Forwarded-Host", "vbot.corp.internal")
+	autoLoginRec := httptest.NewRecorder()
+	podAuto.ServeHTTP(autoLoginRec, autoLoginReq)
+	if autoLoginRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 with auto-derived redirect_uri, got %d (%s)", autoLoginRec.Code, autoLoginRec.Body.String())
+	}
+	autoLoc, _ := url.Parse(autoLoginRec.Header().Get("Location"))
+	if got := autoLoc.Query().Get("redirect_uri"); got != "https://vbot.corp.internal/auth/callback" {
+		t.Fatalf("expected auto-derived redirect_uri https://vbot.corp.internal/auth/callback, got %q", got)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

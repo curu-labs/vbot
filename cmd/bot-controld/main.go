@@ -49,8 +49,21 @@ func main() {
 	oidcIssuer := flag.String("oidc-issuer", "", "Enterprise OIDC Issuer URL")
 	oidcClientID := flag.String("oidc-client-id", "", "Enterprise OIDC Client ID")
 	oidcClientSecret := flag.String("oidc-client-secret", "", "Enterprise OIDC Client Secret")
-	oidcRedirectURL := flag.String("oidc-redirect-url", "", "Enterprise OIDC Redirect Callback URL")
+	oidcRedirectURL := flag.String("oidc-redirect-url", "", "Enterprise OIDC Redirect Callback URL (auto-derived from request host if unset)")
 	oidcProviderName := flag.String("oidc-provider-name", "", "Display name for SSO login button")
+	oidcAuthURL := flag.String("oidc-auth-url", "", "Optional explicit OIDC/OAuth2 authorization endpoint")
+	oidcTokenURL := flag.String("oidc-token-url", "", "Optional explicit OIDC/OAuth2 token endpoint")
+	oidcUserinfoURL := flag.String("oidc-userinfo-url", "", "Optional explicit OIDC/OAuth2 userinfo endpoint")
+	oidcJWKSURL := flag.String("oidc-jwks-url", "", "Optional explicit OIDC JWKS endpoint")
+	oidcScopes := flag.String("oidc-scopes", "", "Comma- or space-separated OIDC scopes (default: openid,profile,email)")
+	oidcTokenAuth := flag.String("oidc-token-auth-method", "", "Token client auth method: auto | basic | post | none")
+	oidcDefaultOrg := flag.String("oidc-default-org", "", "Fallback organization ID when OIDC claims omit org_id/tenant_id")
+	oidcUserClaim := flag.String("oidc-user-claim", "", "Optional priority claim key for UserID (e.g. emp_id, uid, email, sub)")
+	oidcOrgClaim := flag.String("oidc-org-claim", "", "Optional priority claim key for OrgID (e.g. dept_id, tenant_id)")
+	oidcDisablePKCE := flag.Bool("oidc-disable-pkce", false, "Disable PKCE code_challenge for legacy OIDC/OAuth2 providers")
+	oidcSkipIssuerCheck := flag.Bool("oidc-skip-issuer-check", false, "Skip strict iss claim matching for split-horizon internal/external IdP URLs")
+	oidcCACert := flag.String("oidc-ca-cert", "", "Optional PEM CA certificate path for internal enterprise OIDC TLS")
+	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
 	devSSO := flag.Bool("dev-sso", false, "Enable local developer SSO login redirect (/auth/login)")
 
@@ -120,13 +133,26 @@ func main() {
 	applyEnvString("runner-token", runnerToken, "VCODER_RUNNER_TOKEN")
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
 	applyEnvString("web-dist", webDist, "VCODER_WEB_DIST")
-	applyEnvString("oidc-issuer", oidcIssuer, "VCODER_OIDC_ISSUER")
-	applyEnvString("oidc-client-id", oidcClientID, "VCODER_OIDC_CLIENT_ID")
-	applyEnvString("oidc-client-secret", oidcClientSecret, "VCODER_OIDC_CLIENT_SECRET")
-	applyEnvString("oidc-redirect-url", oidcRedirectURL, "VCODER_OIDC_REDIRECT_URL")
-	applyEnvString("oidc-provider-name", oidcProviderName, "VCODER_OIDC_PROVIDER_NAME")
-	applyEnvString("allowed-origins", allowedOriginsFlag, "VCODER_ALLOWED_ORIGINS")
-	applyEnvBool("dev-sso", devSSO, "VCODER_DEV_SSO")
+	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "VCODER_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
+	applyEnvString("oidc-client-id", oidcClientID, "VBOT_OIDC_CLIENT_ID", "VCODER_OIDC_CLIENT_ID", "OIDC_CLIENT_ID")
+	applyEnvString("oidc-client-secret", oidcClientSecret, "VBOT_OIDC_CLIENT_SECRET", "VCODER_OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET")
+	applyEnvString("oidc-redirect-url", oidcRedirectURL, "VBOT_OIDC_REDIRECT_URL", "VCODER_OIDC_REDIRECT_URL", "OIDC_REDIRECT_URL", "OIDC_REDIRECT_URI")
+	applyEnvString("oidc-provider-name", oidcProviderName, "VBOT_OIDC_PROVIDER_NAME", "VCODER_OIDC_PROVIDER_NAME", "OIDC_PROVIDER_NAME")
+	applyEnvString("oidc-auth-url", oidcAuthURL, "VBOT_OIDC_AUTH_URL", "VCODER_OIDC_AUTH_URL", "OIDC_AUTH_URL")
+	applyEnvString("oidc-token-url", oidcTokenURL, "VBOT_OIDC_TOKEN_URL", "VCODER_OIDC_TOKEN_URL", "OIDC_TOKEN_URL")
+	applyEnvString("oidc-userinfo-url", oidcUserinfoURL, "VBOT_OIDC_USERINFO_URL", "VCODER_OIDC_USERINFO_URL", "OIDC_USERINFO_URL")
+	applyEnvString("oidc-jwks-url", oidcJWKSURL, "VBOT_OIDC_JWKS_URL", "VCODER_OIDC_JWKS_URL", "OIDC_JWKS_URL")
+	applyEnvString("oidc-scopes", oidcScopes, "VBOT_OIDC_SCOPES", "VCODER_OIDC_SCOPES", "OIDC_SCOPES")
+	applyEnvString("oidc-token-auth-method", oidcTokenAuth, "VBOT_OIDC_TOKEN_AUTH_METHOD", "VCODER_OIDC_TOKEN_AUTH_METHOD", "OIDC_TOKEN_AUTH_METHOD")
+	applyEnvString("oidc-default-org", oidcDefaultOrg, "VBOT_OIDC_DEFAULT_ORG", "VCODER_OIDC_DEFAULT_ORG", "OIDC_DEFAULT_ORG")
+	applyEnvString("oidc-user-claim", oidcUserClaim, "VBOT_OIDC_USER_CLAIM", "VCODER_OIDC_USER_CLAIM", "OIDC_USER_CLAIM")
+	applyEnvString("oidc-org-claim", oidcOrgClaim, "VBOT_OIDC_ORG_CLAIM", "VCODER_OIDC_ORG_CLAIM", "OIDC_ORG_CLAIM")
+	applyEnvBool("oidc-disable-pkce", oidcDisablePKCE, "VBOT_OIDC_DISABLE_PKCE", "VCODER_OIDC_DISABLE_PKCE", "OIDC_DISABLE_PKCE")
+	applyEnvBool("oidc-skip-issuer-check", oidcSkipIssuerCheck, "VBOT_OIDC_SKIP_ISSUER_CHECK", "VCODER_OIDC_SKIP_ISSUER_CHECK", "OIDC_SKIP_ISSUER_CHECK")
+	applyEnvString("oidc-ca-cert", oidcCACert, "VBOT_OIDC_CA_CERT", "VCODER_OIDC_CA_CERT", "OIDC_CA_CERT")
+	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
+	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
+	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
 	applyEnvString("sandbox-driver", sandboxDriverName, "VCODER_SANDBOX_DRIVER")
 	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VCODER_SANDBOX_K8S_NS")
 	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VCODER_SANDBOX_RUNTIME_CLASS")
@@ -227,15 +253,41 @@ func main() {
 
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *tenant.OIDCProvider
-	if *oidcIssuer != "" && *oidcClientID != "" {
+	if *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != "")) {
+		var parsedScopes []string
+		for _, sc := range strings.FieldsFunc(*oidcScopes, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t'
+		}) {
+			if trimmed := strings.TrimSpace(sc); trimmed != "" {
+				parsedScopes = append(parsedScopes, trimmed)
+			}
+		}
 		oidcProv = tenant.NewOIDCProvider(tenant.OIDCConfig{
-			ProviderName:   *oidcProviderName,
-			IssuerURL:      *oidcIssuer,
-			ClientID:       *oidcClientID,
-			ClientSecret:   *oidcClientSecret,
-			RedirectURL:    *oidcRedirectURL,
-			AllowedOrigins: allowedOrigins,
+			ProviderName:       *oidcProviderName,
+			IssuerURL:          *oidcIssuer,
+			ClientID:           *oidcClientID,
+			ClientSecret:       *oidcClientSecret,
+			RedirectURL:        *oidcRedirectURL,
+			AuthEndpoint:       *oidcAuthURL,
+			TokenEndpoint:      *oidcTokenURL,
+			UserinfoEndpoint:   *oidcUserinfoURL,
+			JWKSURL:            *oidcJWKSURL,
+			TokenAuthMethod:    *oidcTokenAuth,
+			DefaultOrgID:       *oidcDefaultOrg,
+			UserClaim:          *oidcUserClaim,
+			OrgClaim:           *oidcOrgClaim,
+			Scopes:             parsedScopes,
+			AllowedOrigins:     allowedOrigins,
+			DisablePKCE:        *oidcDisablePKCE,
+			SkipIssuerCheck:    *oidcSkipIssuerCheck,
+			CACertPath:         *oidcCACert,
+			InsecureSkipVerify: *oidcInsecureTLS,
 		}, authn)
+		db, pg := store.Database()
+		oidcProv.AttachSQLStore(db, pg)
+		if !authn.Enabled() {
+			log.Printf("[bot-controld] warning: OIDC is configured without -jwt-secret (VCODER_JWT_SECRET); configure a 32+ byte secret in production")
+		}
 	}
 
 	limiter := tenant.NewLimiter(tenant.QuotaConfig{
