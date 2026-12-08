@@ -10,57 +10,36 @@ permissions:
   contents: read
 
 jobs:
-  frontend:
-    name: Frontend (UI Sync, Typecheck & Build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.22.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm build
-
-  rust:
-    name: Rust Workspace & Tauri Host
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux Tauri system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates
-      - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
-      - name: Check Tauri native host features
-        run: |
-          mkdir -p apps/desktop-web/dist
-          test -f apps/desktop-web/dist/index.html || printf '<!doctype html><html></html>\n' > apps/desktop-web/dist/index.html
-          cargo check --locked --manifest-path crates/Cargo.toml -p vcoder-desktop --features tauri-shell,custom-protocol
-
-  cloud-go:
+  go-control-plane:
     name: Go Control Plane (-race)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout vbot-controld
+        uses: actions/checkout@v4
+        with:
+          path: vbot-controld
+
+      - name: Checkout vcoder-cloud (authoritative Rust vcoder-runner for E2E)
+        uses: actions/checkout@v4
+        with:
+          repository: curu-labs/vcoder-cloud
+          path: vcoder-cloud
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates
+          workspaces: vcoder-cloud/crates
+
       - uses: actions/setup-go@v5
         with:
-          go-version-file: cloud/go.mod
-          cache-dependency-path: cloud/go.sum
+          go-version-file: vbot-controld/go.mod
+          cache-dependency-path: vbot-controld/go.sum
+
       - name: Build vcoder-runner for E2E tests
-        run: cargo build --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+        run: cargo build --locked --manifest-path vcoder-cloud/crates/Cargo.toml -p vcoder-runner
+
       - name: Run Go race test suite
-        run: go -C cloud test -count=1 -race ./...
+        working-directory: vbot-controld
+        env:
+          VCODER_RUNNER_BIN: ${{ github.workspace }}/vcoder-cloud/crates/target/debug/vcoder-runner
+        run: go test -count=1 -race ./...

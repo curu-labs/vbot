@@ -1,0 +1,991 @@
+package ecosystem
+
+// Built-in 8-App External Service Catalog + OAuth Authorization Code + GitHub Device Code Login (`0002-mcp` parity from `bot-lite`):
+// - Seeds 8 official catalog items (`github`, `gitea`, `plane`, `jira`, `confluence`, `feishu`, `rancher`, `postman`)
+// - Supports OAuth authorization-code flow (including user-supplied `client_id` / `client_secret` for Feishu Docs MCP)
+// - Supports GitHub OAuth Device Code login (`POST /login/device/code` + background polling `/login/oauth/access_token`)
+// - Builds Bot system prompt external-services overview (`已授权` / `已连接待授权` / `平台提供尚未连接`)
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+)
+
+type CatalogApp struct {
+	AppID              string            `json:"app_id"`
+	Slug               string            `json:"slug"`
+	Title              string            `json:"title"`
+	Description        string            `json:"description"`
+	Kind               string            `json:"kind"`      // github | gitea | mcp_http
+	AuthType           string            `json:"auth_type"` // token | oauth | none
+	EndpointURL        string            `json:"endpoint_url"`
+	TokenHeader        string            `json:"token_header"`
+	TokenPrefix        string            `json:"token_prefix"`
+	Headers            map[string]string `json:"headers,omitempty"`
+	TokenHint          string            `json:"token_hint"`
+	OAuthAuthorizeURL  string            `json:"oauth_authorize_url,omitempty"`
+	OAuthTokenURL      string            `json:"oauth_token_url,omitempty"`
+	OAuthTokenBody     string            `json:"oauth_token_body,omitempty"` // form | json
+	OAuthScopes        string            `json:"oauth_scopes,omitempty"`
+	OAuthClientID      string            `json:"oauth_client_id,omitempty"`
+	HasClientSecret    bool              `json:"has_client_secret,omitempty"`
+	NeedsUserClient    bool              `json:"needs_user_client,omitempty"`
+	SupportsDeviceFlow bool              `json:"supports_device_flow,omitempty"`
+	Enabled            bool              `json:"enabled"`
+	UpdatedAtMs        int64             `json:"updated_at_ms"`
+	Connected          *AppConnection    `json:"connected,omitempty"`
+
+	oauthClientSecretCipher string
+}
+
+type SaveCatalogAppInput struct {
+	AppID             string            `json:"app_id,omitempty"`
+	Slug              string            `json:"slug"`
+	Title             string            `json:"title"`
+	Description       string            `json:"description"`
+	Kind              string            `json:"kind"`
+	AuthType          string            `json:"auth_type"`
+	EndpointURL       string            `json:"endpoint_url"`
+	TokenHeader       string            `json:"token_header,omitempty"`
+	TokenPrefix       *string           `json:"token_prefix,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	TokenHint         string            `json:"token_hint,omitempty"`
+	OAuthAuthorizeURL string            `json:"oauth_authorize_url,omitempty"`
+	OAuthTokenURL     string            `json:"oauth_token_url,omitempty"`
+	OAuthTokenBody    string            `json:"oauth_token_body,omitempty"`
+	OAuthScopes       string            `json:"oauth_scopes,omitempty"`
+	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret *string           `json:"oauth_client_secret,omitempty"`
+	Enabled           *bool             `json:"enabled,omitempty"`
+}
+
+type DeviceFlowStatus struct {
+	State           string `json:"state"` // none | pending | done | error
+	AppSlug         string `json:"app_slug,omitempty"`
+	UserCode        string `json:"user_code,omitempty"`
+	VerificationURI string `json:"verification_uri,omitempty"`
+	ExpiresAtMs     int64  `json:"expires_at_ms,omitempty"`
+	ConnectionID    string `json:"connection_id,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+type oauthStateTicket struct {
+	caller       tenant.Principal
+	app          CatalogApp
+	clientID     string
+	clientSecret string
+	redirectURI  string
+	returnOrigin string
+	expiresAt    time.Time
+}
+
+type deviceFlowRun struct {
+	mu     sync.Mutex
+	status DeviceFlowStatus
+	cancel context.CancelFunc
+}
+
+type oauthRuntimeState struct {
+	mu                 sync.Mutex
+	states             map[string]oauthStateTicket
+	devices            map[string]*deviceFlowRun
+	githubOAuthBaseURL string // overrideable in tests (defaults to "https://github.com")
+	onAppConnected     func(ctx context.Context, caller tenant.Principal, slug, connectionID string)
+}
+
+func BuiltinCatalogApps() []SaveCatalogAppInput {
+	bearer := "Bearer "
+	tokenSp := "Token "
+	empty := ""
+	return []SaveCatalogAppInput{
+		{
+			AppID:       "builtin-github",
+			Slug:        "github",
+			Title:       "GitHub",
+			Description: "读取仓库、Issue 与 Pull Request；支持零密钥进沙箱的 PR 评审与 swe/* 分支提审（亦可启用 GitHub 设备码登录）",
+			Kind:        ConnKindGitHub,
+			AuthType:    "token",
+			EndpointURL: "https://api.github.com",
+			TokenHeader: "Authorization",
+			TokenPrefix: &bearer,
+			TokenHint:   "在 GitHub → Settings → Developer settings → Personal access tokens 创建令牌粘贴至此（或使用设备码登录）",
+		},
+		{
+			AppID:       "builtin-gitea",
+			Slug:        "gitea",
+			Title:       "Gitea",
+			Description: "读取自建或云端 Gitea 仓库、PR Diff、行内评审线程收口与受控分支推送",
+			Kind:        ConnKindGitea,
+			AuthType:    "token",
+			EndpointURL: "https://gitea.cn/api/v1",
+			TokenHeader: "Authorization",
+			TokenPrefix: &empty,
+			TokenHint:   "在 Gitea → 设置 → 应用 → 生成新令牌（勾选 repo / issue / pull_request）粘贴至此",
+		},
+		{
+			AppID:       "builtin-plane",
+			Slug:        "plane",
+			Title:       "Plane",
+			Description: "管理 Plane 项目、工作项、迭代周期与模块，写操作默认需用户审批确认",
+			Kind:        ConnKindMCPHTTP,
+			AuthType:    "token",
+			EndpointURL: "https://mcp.plane.so/http/mcp",
+			TokenHeader: "Authorization",
+			TokenPrefix: &bearer,
+			TokenHint:   "在 Plane → 个人设置 → API 令牌 → 创建个人访问令牌粘贴至此",
+		},
+		{
+			AppID:       "builtin-jira",
+			Slug:        "jira",
+			Title:       "Jira",
+			Description: "查询 Jira 项目、工作项、看板与迭代进度，创建或修改工作项需用户批准",
+			Kind:        ConnKindMCPHTTP,
+			AuthType:    "token",
+			EndpointURL: "http://jira-mcp/mcp",
+			TokenHeader: "Authorization",
+			TokenPrefix: &tokenSp,
+			TokenHint:   "在 Jira → 个人资料 → 个人访问令牌 创建令牌粘贴至此（部署后管理员可配置内网 Jira MCP 地址）",
+		},
+		{
+			AppID:       "builtin-confluence",
+			Slug:        "confluence",
+			Title:       "Confluence",
+			Description: "搜索和读取 Confluence 知识库页面、评论与架构文档，新建或修改页面需用户批准",
+			Kind:        ConnKindMCPHTTP,
+			AuthType:    "token",
+			EndpointURL: "http://confluence-mcp/mcp",
+			TokenHeader: "Authorization",
+			TokenPrefix: &tokenSp,
+			TokenHint:   "在 Confluence → 设置 → 个人访问令牌 创建令牌粘贴至此",
+		},
+		{
+			AppID:       "builtin-feishu",
+			Slug:        "feishu",
+			Title:       "飞书云文档",
+			Description: "读取、搜索、创建与更新飞书云文档/知识库及评论（支持 OAuth 授权登录，写操作默认需审批）",
+			Kind:        ConnKindMCPHTTP,
+			AuthType:    "oauth",
+			EndpointURL: "https://mcp.feishu.cn/mcp",
+			TokenHeader: "X-Lark-MCP-UAT",
+			TokenPrefix: &empty,
+			Headers: map[string]string{
+				"X-Lark-MCP-Allowed-Tools": "fetch-doc,search-doc,list-docs,get-comments,create-doc,update-doc,add-comments,fetch-file,get-user,search-user",
+			},
+			OAuthAuthorizeURL: "https://accounts.feishu.cn/open-apis/authen/v1/authorize",
+			OAuthTokenURL:     "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
+			OAuthTokenBody:    "json",
+			OAuthScopes:       "docx:document:readonly docx:document:create docx:document:write_only wiki:node:read search:docs:read offline_access",
+			TokenHint:         "在飞书开放平台自建应用开通云文档权限并配置回调地址后，填入 App ID 与 App Secret 发起登录授权（或直接填入 UAT 令牌）",
+		},
+		{
+			AppID:       "builtin-rancher",
+			Slug:        "rancher",
+			Title:       "Rancher",
+			Description: "查询与管理 Rancher Kubernetes 集群和工作负载，默认开启审批保护",
+			Kind:        ConnKindMCPHTTP,
+			AuthType:    "token",
+			EndpointURL: "https://mock.rancher.mcp",
+			TokenHeader: "R_token",
+			TokenPrefix: &empty,
+			TokenHint:   "在 Rancher → API & Keys 生成个人 Bearer Token 粘贴至此",
+		},
+		{
+			AppID:       "builtin-postman",
+			Slug:        "postman",
+			Title:       "Postman",
+			Description: "查询与维护 Postman API 集合、环境变量与接口规范，写操作需用户批准",
+			Kind:        ConnKindMCPHTTP,
+			AuthType:    "token",
+			EndpointURL: "https://mcp.postman.com/mcp",
+			TokenHeader: "Authorization",
+			TokenPrefix: &bearer,
+			TokenHint:   "在 Postman → Settings → API Keys 生成 PMAK-... 密钥粘贴至此",
+		},
+		{
+			AppID:       "builtin-coder",
+			Slug:        "coder",
+			Title:       "K8s Coder",
+			Description: "连接个人常驻 K8s Coder 远程研发工作区，供办公同事向 VCoder Cloud 派发独立 Git Worktree 编程任务并一键跳转 Web IDE",
+			Kind:        ConnKindCoder,
+			AuthType:    "token",
+			EndpointURL: "https://coder.example.com",
+			TokenHeader: "Coder-Session-Token",
+			TokenPrefix: &empty,
+			TokenHint:   "在 Coder → Account → Tokens 创建个人访问令牌粘贴至此（遵循 Coder 自身权限与配额）",
+		},
+	}
+}
+
+func (s *AppStore) initCatalogAndUserLLMSchema() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS app_catalog (
+			app_id TEXT PRIMARY KEY,
+			slug TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'mcp_http',
+			auth_type TEXT NOT NULL DEFAULT 'token',
+			endpoint_url TEXT NOT NULL,
+			token_header TEXT NOT NULL DEFAULT 'Authorization',
+			token_prefix TEXT NOT NULL DEFAULT 'Bearer ',
+			headers_json TEXT NOT NULL DEFAULT '{}',
+			token_hint TEXT NOT NULL DEFAULT '',
+			oauth_authorize_url TEXT NOT NULL DEFAULT '',
+			oauth_token_url TEXT NOT NULL DEFAULT '',
+			oauth_token_body TEXT NOT NULL DEFAULT 'form',
+			oauth_scopes TEXT NOT NULL DEFAULT '',
+			oauth_client_id TEXT NOT NULL DEFAULT '',
+			oauth_client_secret_cipher TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			updated_at_ms BIGINT NOT NULL
+		)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate app_catalog: %w", err)
+		}
+	}
+	if err := s.seedBuiltinCatalog(); err != nil {
+		return err
+	}
+	return s.initUserLLMSchema()
+}
+
+func (s *AppStore) seedBuiltinCatalog() error {
+	nowMs := time.Now().UnixMilli()
+	for _, in := range BuiltinCatalogApps() {
+		if err := s.upsertSeedCatalogApp(in, false, nowMs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncCatalogFromDir loads declarative `mcp/*.json` definitions (from `vbot-hub/mcp`)
+// and upserts non-secret metadata into `app_catalog` without overwriting admin OAuth secrets.
+func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		return 0, err
+	}
+	nowMs := time.Now().UnixMilli()
+	loaded := 0
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
+		if rerr != nil {
+			return loaded, rerr
+		}
+		var in SaveCatalogAppInput
+		if jerr := json.Unmarshal(raw, &in); jerr != nil {
+			return loaded, fmt.Errorf("parse %s: %w", ent.Name(), jerr)
+		}
+		if strings.TrimSpace(in.Slug) == "" || strings.TrimSpace(in.EndpointURL) == "" {
+			continue
+		}
+		if strings.TrimSpace(in.AppID) == "" {
+			in.AppID = "hub-" + strings.TrimSpace(in.Slug)
+		}
+		if err := s.upsertSeedCatalogApp(in, true, nowMs); err != nil {
+			return loaded, err
+		}
+		loaded++
+	}
+	return loaded, nil
+}
+
+func (s *AppStore) upsertSeedCatalogApp(in SaveCatalogAppInput, updateExisting bool, nowMs int64) error {
+	hdrs, _ := json.Marshal(in.Headers)
+	if len(hdrs) == 0 || string(hdrs) == "null" {
+		hdrs = []byte("{}")
+	}
+	prefix := "Bearer "
+	if in.TokenPrefix != nil {
+		prefix = *in.TokenPrefix
+	}
+	tokBody := in.OAuthTokenBody
+	if tokBody == "" {
+		tokBody = "form"
+	}
+	enabledInt := 1
+	if in.Enabled != nil && !*in.Enabled {
+		enabledInt = 0
+	}
+	conflictClause := "ON CONFLICT (slug) DO NOTHING"
+	if updateExisting {
+		conflictClause = `ON CONFLICT (slug) DO UPDATE SET
+			title = EXCLUDED.title,
+			description = EXCLUDED.description,
+			kind = EXCLUDED.kind,
+			auth_type = EXCLUDED.auth_type,
+			endpoint_url = EXCLUDED.endpoint_url,
+			token_header = EXCLUDED.token_header,
+			token_prefix = EXCLUDED.token_prefix,
+			headers_json = EXCLUDED.headers_json,
+			token_hint = EXCLUDED.token_hint,
+			oauth_authorize_url = EXCLUDED.oauth_authorize_url,
+			oauth_token_url = EXCLUDED.oauth_token_url,
+			oauth_token_body = EXCLUDED.oauth_token_body,
+			oauth_scopes = EXCLUDED.oauth_scopes,
+			updated_at_ms = EXCLUDED.updated_at_ms`
+	}
+	_, err := s.db.Exec(
+		s.rebind(`INSERT INTO app_catalog (
+			app_id, slug, title, description, kind, auth_type, endpoint_url,
+			token_header, token_prefix, headers_json, token_hint,
+			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
+			oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?) `+conflictClause),
+		in.AppID, in.Slug, in.Title, in.Description, in.Kind, in.AuthType, in.EndpointURL,
+		in.TokenHeader, prefix, string(hdrs), in.TokenHint,
+		in.OAuthAuthorizeURL, in.OAuthTokenURL, tokBody, in.OAuthScopes, enabledInt, nowMs,
+	)
+	return err
+}
+
+func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller tenant.Principal, slug, connectionID string)) {
+	s.oauth.mu.Lock()
+	s.oauth.onAppConnected = fn
+	s.oauth.mu.Unlock()
+}
+
+func (s *AppStore) SetGitHubOAuthBaseURL(raw string) {
+	s.oauth.mu.Lock()
+	s.oauth.githubOAuthBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+	s.oauth.mu.Unlock()
+}
+
+func (s *AppStore) notifyAppConnected(ctx context.Context, caller tenant.Principal, slug, connID string) {
+	s.oauth.mu.Lock()
+	fn := s.oauth.onAppConnected
+	s.oauth.mu.Unlock()
+	if fn != nil {
+		fn(ctx, caller, slug, connID)
+	}
+}
+
+func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]CatalogApp, error) {
+	q := `SELECT app_id, slug, title, description, kind, auth_type, endpoint_url,
+		token_header, token_prefix, headers_json, token_hint,
+		oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
+		oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
+		FROM app_catalog`
+	if !includeDisabled {
+		q += ` WHERE enabled = 1`
+	}
+	q += ` ORDER BY app_id ASC`
+	rows, err := s.db.QueryContext(ctx, s.rebind(q))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []CatalogApp{}
+	for rows.Next() {
+		app, err := scanCatalogRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, app)
+	}
+	return out, rows.Err()
+}
+
+func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogApp, error) {
+	clean := strings.ToLower(strings.TrimSpace(idOrSlug))
+	row := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT app_id, slug, title, description, kind, auth_type, endpoint_url,
+			token_header, token_prefix, headers_json, token_hint,
+			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
+			oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
+			FROM app_catalog WHERE LOWER(app_id) = ? OR LOWER(slug) = ? OR LOWER(title) = ? LIMIT 1`),
+		clean, clean, clean,
+	)
+	app, err := scanCatalogRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CatalogApp{}, ErrConnectionNotFound
+	}
+	return app, err
+}
+
+func scanCatalogRow(r interface{ Scan(...any) error }) (CatalogApp, error) {
+	var a CatalogApp
+	var hdrRaw string
+	var enInt int
+	err := r.Scan(
+		&a.AppID, &a.Slug, &a.Title, &a.Description, &a.Kind, &a.AuthType, &a.EndpointURL,
+		&a.TokenHeader, &a.TokenPrefix, &hdrRaw, &a.TokenHint,
+		&a.OAuthAuthorizeURL, &a.OAuthTokenURL, &a.OAuthTokenBody, &a.OAuthScopes,
+		&a.OAuthClientID, &a.oauthClientSecretCipher, &enInt, &a.UpdatedAtMs,
+	)
+	if err != nil {
+		return CatalogApp{}, err
+	}
+	a.Enabled = enInt != 0
+	a.HasClientSecret = a.oauthClientSecretCipher != ""
+	a.NeedsUserClient = a.AuthType == "oauth" && a.OAuthClientID == ""
+	a.SupportsDeviceFlow = a.Slug == "github"
+	_ = json.Unmarshal([]byte(hdrRaw), &a.Headers)
+	return a, nil
+}
+
+func (s *AppStore) ListCatalogForUser(ctx context.Context, caller tenant.Principal) ([]CatalogApp, error) {
+	cat, err := s.ListCatalog(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	conns, _ := s.ListConnections(ctx, caller)
+	bySlug := make(map[string]AppConnection, len(conns))
+	for _, c := range conns {
+		bySlug[strings.ToLower(c.Slug)] = c
+	}
+	for i := range cat {
+		if c, ok := bySlug[strings.ToLower(cat[i].Slug)]; ok {
+			copyConn := c
+			cat[i].Connected = &copyConn
+		}
+	}
+	return cat, nil
+}
+
+func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInput) (CatalogApp, error) {
+	slug := normalizeSlug(in.Slug, in.Title)
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = slug
+	}
+	endpoint := strings.TrimSpace(in.EndpointURL)
+	if _, err := ValidateExternalEndpoint(endpoint, true); err != nil {
+		return CatalogApp{}, err
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if kind == "" {
+		kind = ConnKindMCPHTTP
+	}
+	authType := strings.TrimSpace(in.AuthType)
+	if authType == "" {
+		authType = "token"
+	}
+	appID := strings.TrimSpace(in.AppID)
+	var cur CatalogApp
+	if existing, err := s.GetCatalogApp(ctx, slug); err == nil {
+		cur = existing
+		if appID == "" {
+			appID = existing.AppID
+		}
+	}
+	if appID == "" {
+		appID = "cat_" + slug
+	}
+	tokHdr := strings.TrimSpace(in.TokenHeader)
+	if tokHdr == "" {
+		tokHdr = "Authorization"
+	}
+	tokPrefix := "Bearer "
+	if in.TokenPrefix != nil {
+		tokPrefix = *in.TokenPrefix
+	}
+	hdrJSON, _ := json.Marshal(in.Headers)
+	if len(hdrJSON) == 0 || string(hdrJSON) == "null" {
+		hdrJSON = []byte("{}")
+	}
+	secretCipher := cur.oauthClientSecretCipher
+	if in.OAuthClientSecret != nil {
+		rawSec := strings.TrimSpace(*in.OAuthClientSecret)
+		if rawSec == "" {
+			secretCipher = ""
+		} else {
+			enc, err := s.vault.Encrypt(rawSec)
+			if err != nil {
+				return CatalogApp{}, err
+			}
+			secretCipher = enc
+		}
+	}
+	enInt := 1
+	if in.Enabled != nil && !*in.Enabled {
+		enInt = 0
+	}
+	tokBody := strings.TrimSpace(in.OAuthTokenBody)
+	if tokBody == "" {
+		tokBody = "form"
+	}
+	nowMs := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`INSERT INTO app_catalog (
+			app_id, slug, title, description, kind, auth_type, endpoint_url,
+			token_header, token_prefix, headers_json, token_hint,
+			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
+			oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (slug) DO UPDATE SET
+			title = EXCLUDED.title,
+			description = EXCLUDED.description,
+			kind = EXCLUDED.kind,
+			auth_type = EXCLUDED.auth_type,
+			endpoint_url = EXCLUDED.endpoint_url,
+			token_header = EXCLUDED.token_header,
+			token_prefix = EXCLUDED.token_prefix,
+			headers_json = EXCLUDED.headers_json,
+			token_hint = EXCLUDED.token_hint,
+			oauth_authorize_url = EXCLUDED.oauth_authorize_url,
+			oauth_token_url = EXCLUDED.oauth_token_url,
+			oauth_token_body = EXCLUDED.oauth_token_body,
+			oauth_scopes = EXCLUDED.oauth_scopes,
+			oauth_client_id = EXCLUDED.oauth_client_id,
+			oauth_client_secret_cipher = EXCLUDED.oauth_client_secret_cipher,
+			enabled = EXCLUDED.enabled,
+			updated_at_ms = EXCLUDED.updated_at_ms`),
+		appID, slug, title, strings.TrimSpace(in.Description), kind, authType, endpoint,
+		tokHdr, tokPrefix, string(hdrJSON), strings.TrimSpace(in.TokenHint),
+		strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
+		strings.TrimSpace(in.OAuthClientID), secretCipher, enInt, nowMs,
+	)
+	if err != nil {
+		return CatalogApp{}, err
+	}
+	return s.GetCatalogApp(ctx, slug)
+}
+
+func (s *AppStore) DeleteCatalogAppAdmin(ctx context.Context, idOrSlug string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM app_catalog WHERE app_id = ? OR slug = ?`), idOrSlug, idOrSlug)
+	return err
+}
+
+// ConnectCatalogApp connects a user to one of the catalog apps via PAT/token (and fires `onAppConnected`).
+func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller tenant.Principal, slug, token, endpointOverride string) (AppConnection, error) {
+	cat, err := s.GetCatalogApp(ctx, slug)
+	if err != nil {
+		return AppConnection{}, err
+	}
+	endpoint := strings.TrimSpace(endpointOverride)
+	if endpoint == "" {
+		endpoint = cat.EndpointURL
+	}
+	var existingID string
+	if conns, cerr := s.ListConnections(ctx, caller); cerr == nil {
+		for _, c := range conns {
+			if strings.EqualFold(c.Slug, cat.Slug) {
+				existingID = c.ConnectionID
+				break
+			}
+		}
+	}
+	prefix := cat.TokenPrefix
+	sec := strings.TrimSpace(token)
+	conn, err := s.SaveConnection(ctx, caller, SaveConnectionInput{
+		ConnectionID: existingID,
+		Name:         cat.Title,
+		Slug:         cat.Slug,
+		Kind:         cat.Kind,
+		EndpointURL:  endpoint,
+		AuthHeader:   cat.TokenHeader,
+		AuthPrefix:   &prefix,
+		Secret:       &sec,
+		Headers:      cat.Headers,
+	})
+	if err != nil {
+		return AppConnection{}, err
+	}
+	s.notifyAppConnected(ctx, caller, cat.Slug, conn.ConnectionID)
+	return conn, nil
+}
+
+// --- OAuth Authorization Code Flow (`apps.oauth.start` + `/auth/mcp/oauth/callback`) ---
+
+func (s *AppStore) BeginOAuthFlow(ctx context.Context, caller tenant.Principal, slug, userClientID, userClientSecret, redirectURI, returnOrigin string) (string, error) {
+	cat, err := s.GetCatalogApp(ctx, slug)
+	if err != nil {
+		return "", err
+	}
+	if cat.AuthType != "oauth" || cat.OAuthAuthorizeURL == "" || cat.OAuthTokenURL == "" {
+		return "", fmt.Errorf("应用「%s」未配置 OAuth 登录授权", cat.Title)
+	}
+	clientID := strings.TrimSpace(userClientID)
+	clientSecret := strings.TrimSpace(userClientSecret)
+	if clientID == "" {
+		clientID = cat.OAuthClientID
+		if cat.oauthClientSecretCipher != "" {
+			clientSecret, _ = s.vault.Decrypt(cat.oauthClientSecretCipher)
+		}
+	}
+	if clientID == "" || clientSecret == "" {
+		return "", errors.New("请提供应用的 OAuth Client ID 与 Client Secret（例如飞书自建应用 App ID / App Secret）")
+	}
+	var stateBytes [16]byte
+	_, _ = rand.Read(stateBytes[:])
+	state := hex.EncodeToString(stateBytes[:])
+
+	s.oauth.mu.Lock()
+	if s.oauth.states == nil {
+		s.oauth.states = make(map[string]oauthStateTicket)
+	}
+	s.oauth.states[state] = oauthStateTicket{
+		caller:       caller,
+		app:          cat,
+		clientID:     clientID,
+		clientSecret: clientSecret,
+		redirectURI:  redirectURI,
+		returnOrigin: returnOrigin,
+		expiresAt:    time.Now().Add(15 * time.Minute),
+	}
+	s.oauth.mu.Unlock()
+
+	u, err := url.Parse(cat.OAuthAuthorizeURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("response_type", "code")
+	q.Set("client_id", clientID)
+	if redirectURI != "" {
+		q.Set("redirect_uri", redirectURI)
+	}
+	if cat.OAuthScopes != "" {
+		q.Set("scope", cat.OAuthScopes)
+	}
+	q.Set("state", state)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string) (AppConnection, string, error) {
+	s.oauth.mu.Lock()
+	ticket, ok := s.oauth.states[strings.TrimSpace(state)]
+	if ok {
+		delete(s.oauth.states, strings.TrimSpace(state))
+	}
+	s.oauth.mu.Unlock()
+	if !ok || time.Now().After(ticket.expiresAt) {
+		return AppConnection{}, "", errors.New("OAuth state invalid or expired")
+	}
+	if strings.TrimSpace(code) == "" {
+		return AppConnection{}, ticket.returnOrigin, errors.New("missing authorization code")
+	}
+
+	var req *http.Request
+	var err error
+	if ticket.app.OAuthTokenBody == "json" {
+		payload, _ := json.Marshal(map[string]string{
+			"grant_type":    "authorization_code",
+			"client_id":     ticket.clientID,
+			"client_secret": ticket.clientSecret,
+			"code":          code,
+			"redirect_uri":  ticket.redirectURI,
+		})
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, ticket.app.OAuthTokenURL, bytes.NewReader(payload))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	} else {
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"client_id":     {ticket.clientID},
+			"client_secret": {ticket.clientSecret},
+			"code":          {code},
+			"redirect_uri":  {ticket.redirectURI},
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, ticket.app.OAuthTokenURL, strings.NewReader(form.Encode()))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+	}
+	if err != nil {
+		return AppConnection{}, ticket.returnOrigin, err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return AppConnection{}, ticket.returnOrigin, err
+	}
+	defer resp.Body.Close()
+
+	var tokResp struct {
+		AccessToken string `json:"access_token"`
+		Data        struct {
+			AccessToken string `json:"access_token"`
+		} `json:"data"`
+		Error string `json:"error_description"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&tokResp); err != nil {
+		return AppConnection{}, ticket.returnOrigin, err
+	}
+	accessTok := strings.TrimSpace(tokResp.AccessToken)
+	if accessTok == "" {
+		accessTok = strings.TrimSpace(tokResp.Data.AccessToken)
+	}
+	if accessTok == "" {
+		if tokResp.Error != "" {
+			return AppConnection{}, ticket.returnOrigin, errors.New(tokResp.Error)
+		}
+		return AppConnection{}, ticket.returnOrigin, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", resp.StatusCode)
+	}
+	conn, err := s.ConnectCatalogApp(ctx, ticket.caller, ticket.app.Slug, accessTok, "")
+	return conn, ticket.returnOrigin, err
+}
+
+// --- GitHub OAuth Device Code Flow (`0002-mcp` `device.go` parity) ---
+
+func deviceUserKey(caller tenant.Principal, slug string) string {
+	return caller.OrgID + "|" + caller.UserID + "|" + strings.ToLower(slug)
+}
+
+func (s *AppStore) StartGitHubDeviceFlow(ctx context.Context, caller tenant.Principal, userClientID string) (DeviceFlowStatus, error) {
+	cat, err := s.GetCatalogApp(ctx, "github")
+	if err != nil {
+		return DeviceFlowStatus{}, err
+	}
+	clientID := strings.TrimSpace(userClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(cat.OAuthClientID)
+	}
+	if clientID == "" {
+		return DeviceFlowStatus{}, errors.New("请先配置 GitHub OAuth App Client ID 后再发起设备码登录（或直接粘贴 Personal Access Token）")
+	}
+
+	s.oauth.mu.Lock()
+	ghBase := s.oauth.githubOAuthBaseURL
+	s.oauth.mu.Unlock()
+	if ghBase == "" {
+		ghBase = "https://github.com"
+	}
+
+	form := url.Values{
+		"client_id": {clientID},
+		"scope":     {"repo read:org"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/device/code", strings.NewReader(form.Encode()))
+	if err != nil {
+		return DeviceFlowStatus{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return DeviceFlowStatus{}, err
+	}
+	defer resp.Body.Close()
+
+	var dc struct {
+		DeviceCode      string `json:"device_code"`
+		UserCode        string `json:"user_code"`
+		VerificationURI string `json:"verification_uri"`
+		ExpiresIn       int    `json:"expires_in"`
+		Interval        int    `json:"interval"`
+		Error           string `json:"error_description"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&dc); err != nil {
+		return DeviceFlowStatus{}, err
+	}
+	if dc.DeviceCode == "" || dc.UserCode == "" {
+		if dc.Error != "" {
+			return DeviceFlowStatus{}, errors.New(dc.Error)
+		}
+		return DeviceFlowStatus{}, fmt.Errorf("GitHub device code request failed (HTTP %d)", resp.StatusCode)
+	}
+	if dc.ExpiresIn <= 0 {
+		dc.ExpiresIn = 600
+	}
+	if dc.Interval <= 0 {
+		dc.Interval = 5
+	}
+	exp := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
+	pollCtx, cancel := context.WithDeadline(context.Background(), exp)
+	run := &deviceFlowRun{
+		status: DeviceFlowStatus{
+			State:           "pending",
+			AppSlug:         "github",
+			UserCode:        dc.UserCode,
+			VerificationURI: dc.VerificationURI,
+			ExpiresAtMs:     exp.UnixMilli(),
+		},
+		cancel: cancel,
+	}
+
+	key := deviceUserKey(caller, "github")
+	s.oauth.mu.Lock()
+	if s.oauth.devices == nil {
+		s.oauth.devices = make(map[string]*deviceFlowRun)
+	}
+	if prev := s.oauth.devices[key]; prev != nil {
+		prev.cancel()
+	}
+	s.oauth.devices[key] = run
+	s.oauth.mu.Unlock()
+
+	go s.pollGitHubDeviceToken(pollCtx, caller, ghBase, clientID, dc.DeviceCode, time.Duration(dc.Interval)*time.Second, run)
+	return run.status, nil
+}
+
+func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Principal, ghBase, clientID, deviceCode string, interval time.Duration, run *deviceFlowRun) {
+	defer run.cancel()
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	// Allow fast polling when testing against loopback mock servers
+	if strings.HasPrefix(ghBase, "http://127.0.0.1") || strings.HasPrefix(ghBase, "http://localhost") {
+		interval = 40 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			run.mu.Lock()
+			if run.status.State == "pending" {
+				run.status.State = "error"
+				run.status.Error = "设备码已过期或已取消"
+			}
+			run.mu.Unlock()
+			return
+		case <-ticker.C:
+			form := url.Values{
+				"client_id":   {clientID},
+				"device_code": {deviceCode},
+				"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ghBase+"/login/oauth/access_token", strings.NewReader(form.Encode()))
+			if err != nil {
+				continue
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Accept", "application/json")
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				continue
+			}
+			var tr struct {
+				AccessToken string `json:"access_token"`
+				Error       string `json:"error"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&tr)
+			resp.Body.Close()
+
+			switch {
+			case tr.AccessToken != "":
+				conn, cerr := s.ConnectCatalogApp(context.Background(), caller, "github", tr.AccessToken, "")
+				run.mu.Lock()
+				if cerr != nil {
+					run.status.State = "error"
+					run.status.Error = cerr.Error()
+				} else {
+					run.status.State = "done"
+					run.status.ConnectionID = conn.ConnectionID
+				}
+				run.mu.Unlock()
+				return
+			case tr.Error == "authorization_pending":
+				continue
+			case tr.Error == "slow_down":
+				ticker.Reset(interval + 5*time.Second)
+			case tr.Error != "":
+				run.mu.Lock()
+				run.status.State = "error"
+				run.status.Error = tr.Error
+				run.mu.Unlock()
+				return
+			}
+		}
+	}
+}
+
+func (s *AppStore) GetDeviceFlowStatus(caller tenant.Principal, slug string) DeviceFlowStatus {
+	if slug == "" {
+		slug = "github"
+	}
+	s.oauth.mu.Lock()
+	run := s.oauth.devices[deviceUserKey(caller, slug)]
+	s.oauth.mu.Unlock()
+	if run == nil {
+		return DeviceFlowStatus{State: "none", AppSlug: slug}
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.status
+}
+
+func (s *AppStore) CancelDeviceFlow(caller tenant.Principal, slug string) {
+	if slug == "" {
+		slug = "github"
+	}
+	key := deviceUserKey(caller, slug)
+	s.oauth.mu.Lock()
+	run := s.oauth.devices[key]
+	delete(s.oauth.devices, key)
+	s.oauth.mu.Unlock()
+	if run != nil {
+		run.cancel()
+	}
+}
+
+// BuildBotAppsPromptSection summarizes granted, grantable, and connectable external apps
+// so the Bot knows when to call `app_connect`, `app_grant`, or `app_revoke` (`0002-mcp` §6.1).
+func (s *AppStore) BuildBotAppsPromptSection(ctx context.Context, caller tenant.Principal, botID string) string {
+	cat, err := s.ListCatalogForUser(ctx, caller)
+	if err != nil {
+		return ""
+	}
+	conns, _ := s.ListConnections(ctx, caller)
+	grants, _ := s.ListBotGrants(ctx, caller, botID)
+	grantByConn := make(map[string]bool, len(grants))
+	for _, g := range grants {
+		grantByConn[g.ConnectionID] = g.Enabled
+	}
+	var grantedNames []string
+	var grantableNames []string
+	for _, conn := range conns {
+		if grantByConn[conn.ConnectionID] {
+			grantedNames = append(grantedNames, fmt.Sprintf("%s (%s)", conn.Name, conn.Slug))
+		} else {
+			grantableNames = append(grantableNames, fmt.Sprintf("%s (%s)", conn.Name, conn.Slug))
+		}
+	}
+	var connectableNames []string
+	for _, c := range cat {
+		if c.Connected == nil {
+			connectableNames = append(connectableNames, fmt.Sprintf("%s (%s)", c.Title, c.Slug))
+		}
+	}
+	if len(grantedNames) == 0 && len(grantableNames) == 0 && len(connectableNames) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n## 外部应用与授权状态\n")
+	if len(grantedNames) > 0 {
+		sb.WriteString("- 已授权给你使用的外部应用：" + strings.Join(grantedNames, "、") + "\n")
+	}
+	if len(grantableNames) > 0 {
+		sb.WriteString("- 用户已连接、可调用 `app_grant(app)` 申请授权的应用：" + strings.Join(grantableNames, "、") + "\n")
+	}
+	if len(connectableNames) > 0 {
+		sb.WriteString("- 平台提供、用户尚未连接（需要时可调用 `app_connect(app)` 弹连接卡片）的应用：" + strings.Join(connectableNames, "、") + "\n")
+	}
+	return sb.String()
+}
