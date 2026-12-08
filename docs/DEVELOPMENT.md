@@ -77,16 +77,16 @@
 | `control/internal/run/pending.go` | `cloud/internal/server/bot_rpc.go` + `loop/` | 聚合全局 `pending.list` 收件箱，接入 `allow_with_patch` 参数微调放行与外部 `WebSearch` 污点态确认 | 已完成（M2） |
 | `control/internal/run`：`schedules`、`wakeups`、`no_update` | `cloud/internal/bot/scheduler.go` + `loop/bot_hooks.go` | 5 段 Cron/间隔任务（≥3m 保护）、`wait_for(timer \| process_exit)` 自唤醒（豁免休眠）与 `no_update` 静默结束 | 已完成（M2） |
 | `provisioner/*`（持久机器休眠唤醒语义） | `cloud/internal/sandboxpool/` | `HibernatableDriver`（`StopSandbox`/`StartSandbox` 保留 `/workspace`）、`EnsureUserMachine` 与按需自动唤醒 | 已完成（M2） |
-| `control/internal/run/delegate.go` | `cloud/internal/delegate/` + `server/m4_rpc.go` | 落地跨 Pod SQL 持久化防死锁（深度 `≤3` + 传递互等环检测）的 `send_message` / `handoff` 与桌面一键 `bot.handoff_fork` | 已完成（M4） |
+| `control/internal/run/delegate.go` | `cloud/internal/delegate/` + `server/delegation_rpc.go` | 落地跨 Pod SQL 持久化防死锁（深度 `≤3` + 传递互等环检测）的 `send_message` / `handoff` 与桌面一键 `bot.handoff_fork` | 已完成（M4） |
 | `control/internal/mcp` + 自定义 HTTP MCP（`0009`） | `cloud/internal/{ecosystem,gitforge,server}/` | 落地 AES-256-GCM 凭据仓、DNS 重绑定 SSRF 拦截、Streamable HTTP MCP（JSON/SSE + 会话续期 + 写操作必审）与零密钥进沙箱的 GitHub/Gitea PR 拉取/评审/分支发布 | 已完成（M3） |
-| `control/internal/feishu`（`0006`） | `cloud/internal/channel/feishu.go` + `server/m4_rpc.go` | 飞书私聊一次性绑定码、Webhook 事件去重、`notify_feishu` 主动通知与 Pending 审批卡片桌面/飞书双向幂等同步 | 已完成（M4） |
+| `control/internal/feishu`（`0006`） | `cloud/internal/channel/feishu.go` + `server/feishu_rpc.go` | 飞书私聊一次性绑定码、Webhook 事件去重、`notify_feishu` 主动通知与 Pending 审批卡片桌面/飞书双向幂等同步 | 已完成（M4） |
 | `machine/internal/{browser,desktop}` + `provisioner/*` | `cloud/cmd/{vm-browserd,provisionerd}/` + `cloud/internal/{browser,takeover}/` + `deploy/` | 封装 CDP 无障碍树浏览器守护（含 `browser_tabs` 多标签与工作区受限 `browser_upload`）、容器供给守护、`request_takeover` 挂起续跑与桌面接管模态窗 | 已完成（M4 / M6） |
-| `control/internal/{skills,store}` + `0003-skill` | `cloud/internal/bot/skills.go` + `server/m6_botlite_rpc.go` | 9 篇内置公共引导/元技能、用户自建 `bot_skills`、SHA-256 乐观锁 `undo`、`skill_list / skill_load / skill_save / skill_delete` 与 `BotSpec` 技能随包导出 | 已完成（M6） |
+| `control/internal/{skills,store}` + `0003-skill` | `cloud/internal/bot/skills.go` + `server/skills_rpc.go` | 9 篇内置公共引导/元技能、用户自建 `bot_skills`、SHA-256 乐观锁 `undo`、`skill_list / skill_load / skill_save / skill_delete` 与 `BotSpec` 技能随包导出 | 已完成（M6） |
 | `control/internal/mcp/{catalog,oauth,github_device}` + `web/src/mcpPaste.ts` | `cloud/internal/ecosystem/catalog_oauth.go` + `apps/desktop-web/src/mcpPaste.ts` | 8 款内置外部应用目录、OAuth 授权码回调、GitHub 设备码登录、对话内 `app_connect / app_grant / app_revoke`（连接后自动恢复挂起轮次）及额外 4 套官方岗位模板（共 8 套） | 已完成（M6） |
 | `control/internal/store/{market,share}` + `run/export.go` | `cloud/internal/bot/market_share.go` + `BotCreatorModal.tsx` | `bot_export` 脱敏草稿、`XXXX-XXXX` 8 位稳定分享码发布/预览/跨用户导入撤销、岗位市场模板目录与管理员维护 | 已完成（M6） |
 | `control/internal/feishu/{scan,away}` | `cloud/internal/channel/feishu_advanced.go` | 飞书开放平台扫码一键创建自建应用（`channel.feishu.scan.*`）、`away` 外出模式（桌面发消息自动复位）及 `request_feishu_connect / request_feishu_pair_code / set_away` | 已完成（M6） |
 | `control/internal/prreview/followup.go` | `cloud/internal/gitforge/followup.go` | `pr_fetch` 注入历史未解决行内评审线程（`prior_threads`）+ `pr_resolve_thread` 复查解决闭环 | 已完成（M6） |
-| `control/internal/server/{upload,deliverable_content}` | `crates/vcoder-runner` (`fs.write_raw`/`fs.read_raw`) + `server/m6_botlite_rpc.go` | 云工作区文件上传（`PUT /api/bots/{id}/upload` ≤10MB 自动唤醒写入 `/workspace/uploads/`）与防 XSS 交付物内容安全预览/下载（`nosniff` + `inlineSafe`） | 已完成（M6） |
+| `control/internal/server/{upload,deliverable_content}` | `crates/vcoder-runner` (`fs.write_raw`/`fs.read_raw`) + `server/workspace_files_rpc.go` | 云工作区文件上传（`PUT /api/bots/{id}/upload` ≤10MB 自动唤醒写入 `/workspace/uploads/`）与防 XSS 交付物内容安全预览/下载（`nosniff` + `inlineSafe`） | 已完成（M6） |
 | `control/internal/{llmcfg,admin}` + `run/{botrole,botcreate}` (`0004-admin`) | `cloud/internal/ecosystem/user_llm_admin.go` + `PlatformSettingsModal.tsx` | 用户级 BYOK 自定义网关/模型配置与 `/v1/models` 探测、Bot 自我演进（`bot_update_profile` + 最小权限交集 `create_bot`）及平台管理员接口（`admin.*`） | 已完成（M6） |
 | `machine/internal/{pty,files,conn}`、`protocol/` | **不迁移（废弃）** | 由 Rust `crates/vcoder-runner` 与 `specs/agent-rpc` 完整替代 | 已定废弃 |
 | `control/internal/{openhands,prreview}` | **不迁移（废弃）** | 由原生 SWE Loop + Worktree + 单卡 Diff 审批 PR 发布替代 | 已定废弃 |
@@ -118,7 +118,7 @@
 | **G3** | **单 Bot 账单透明化与日预算熔断** | 调研报告 §3.3-9 / 融合方案 §3.5 | **已完成**：按日累计单 Bot 输入输出 Token 与轮次，支持设置每日 Token 上限自动熔断保护 | `cloud/internal/bot/m5_features.go`、`cloud/internal/loop/engine.go` |
 | **G4** | **纯声明式 `BotSpec` 导入导出** | 调研报告 §3.3-10 / 融合方案 §3.5 | **已完成**：兼容 `vcoderbot.grok/1` 格式导出/导入（含 2MB 守卫，导入例行任务默认暂停待试跑） | `cloud/internal/bot/m5_features.go`、`BotCreatorModal.tsx` |
 | **G5** | **前端密钥粘贴防呆与污点审批提示** | 调研报告 §3.1-1 & §3.1-3 | **已完成**：输入框拦截 `sk-` / `ghp_` / JWT 粘贴引导进 Vault；`tainted` 审批卡显式高亮预警并禁用免审 | `DesktopChatStage.tsx`、`PendingInboxModal.tsx` |
-| **G6** | **`send_message` 零协程挂起与 `now` 流式抢占** | 融合方案 §3.2-5 & §3.4-1 | **已完成**：`send_message` 落盘 `delegation` 检查点释放协程与槽位；`now` 插话实时 `step_cut` 保留半截输出并 1s 礼让前台工具 | `cloud/internal/loop/engine.go`、`cloud/internal/server/m4_rpc.go` |
+| **G6** | **`send_message` 零协程挂起与 `now` 流式抢占** | 融合方案 §3.2-5 & §3.4-1 | **已完成**：`send_message` 落盘 `delegation` 检查点释放协程与槽位；`now` 插话实时 `step_cut` 保留半截输出并 1s 礼让前台工具 | `cloud/internal/loop/engine.go`、`cloud/internal/server/delegation_rpc.go` |
 | **G7** | **Pending 24h 过期、飞书提问卡与多桌面守护** | 调研报告 §1.3-3 / 融合方案 §3.2-3 & §3.3 | **已完成**：检查点 24h 超时自动清理、飞书 `AskUserQuestion` 交互卡同步、复用 `bot-lite` 多桌面守护与 `repo_list / pr_list` | `cloud/internal/session/store.go`、`cloud/internal/browser/desktop.go`、`cloud/internal/gitforge/list.go` |
 
 ---

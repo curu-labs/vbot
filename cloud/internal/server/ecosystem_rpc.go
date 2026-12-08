@@ -37,8 +37,7 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 		return nil
 	}
 	db, pg := dbProvider.Database()
-	vault := ecosystem.NewVault(cp.VaultMasterKey)
-	s, err := ecosystem.NewAppStore(db, pg, vault, cp.AllowPrivateEndpoints)
+	s, err := ecosystem.NewAppStore(db, pg, cp.credentialVault(), cp.AllowPrivateEndpoints)
 	if err != nil {
 		return nil
 	}
@@ -88,10 +87,10 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.
 	if apps != nil {
 		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
 		out = append(out, mcpSpecs...)
-		if _, _, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
+		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, loop.BotForgeToolSpecs()...)
 		}
-		if _, _, err := apps.FindGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
+		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
 			out = append(out, loop.BotVCoderCloudToolSpecs()...)
 		}
 	}
@@ -130,8 +129,15 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
-	if handled, verdict, reason, outboundPreview, err = cp.prepareM6CloudTool(ctx, caller, turnID, prof, toolName, rawArgs); handled {
-		return handled, verdict, reason, outboundPreview, err
+	for _, prep := range []func(context.Context, tenant.Principal, string, loop.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
+		cp.prepareSkillsTool,
+		cp.prepareMarketShareTool,
+		cp.prepareAppCatalogTool,
+		cp.prepareFeishuTool,
+	} {
+		if handled, verdict, reason, outboundPreview, err = prep(ctx, caller, turnID, prof, toolName, rawArgs); handled {
+			return handled, verdict, reason, outboundPreview, err
+		}
 	}
 	if handled, verdict, reason, outboundPreview, err = cp.prepareVCoderCloudTool(ctx, caller, prof, toolName, rawArgs); handled {
 		return handled, verdict, reason, outboundPreview, err
@@ -249,7 +255,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			ConnectionID string `json:"connection_id"`
 		}
 		_ = json.Unmarshal(rawArgs, &p)
-		if _, _, ferr := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
+		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
 			return true, "", "", nil, ferr
 		}
 		return true, policy.VerdictAllow, "", nil, nil
@@ -265,7 +271,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		if _, _, rerr := gitforge.ValidateRepoSlug(p.Repo); rerr != nil {
 			return true, "", "", nil, rerr
 		}
-		if _, _, ferr := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
+		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
 			return true, "", "", nil, ferr
 		}
 		return true, policy.VerdictAllow, "", nil, nil
@@ -285,7 +291,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		if p.PRNumber <= 0 {
 			return true, "", "", nil, errors.New("pr_number must be > 0")
 		}
-		if _, _, ferr := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
+		if _, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID); ferr != nil {
 			return true, "", "", nil, ferr
 		}
 		return true, policy.VerdictAllow, "", nil, nil
@@ -304,7 +310,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		if p.PRNumber <= 0 || strings.TrimSpace(p.Body) == "" {
 			return true, "", "", nil, errors.New("repo, pr_number, and body are required for pr_comment")
 		}
-		conn, _, ferr := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
+		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
 		if ferr != nil {
 			return true, "", "", nil, ferr
 		}
@@ -346,7 +352,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		if berr != nil {
 			return true, "", "", nil, berr
 		}
-		conn, _, ferr := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
+		conn, ferr := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
 		if ferr != nil {
 			return true, "", "", nil, ferr
 		}
@@ -405,8 +411,15 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	toolName string,
 	rawArgs json.RawMessage,
 ) (output string, isError bool, taintTurn bool, concludeTurn bool, err error) {
-	if m6Handled, m6Out, m6IsErr, m6Taint, m6Conclude, m6Err := cp.executeM6CloudTool(ctx, caller, sessionID, turnID, prof, toolName, rawArgs); m6Handled {
-		return m6Out, m6IsErr, m6Taint, m6Conclude, m6Err
+	for _, exec := range []func(context.Context, tenant.Principal, string, string, loop.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, bool, error){
+		cp.executeSkillsTool,
+		cp.executeMarketShareTool,
+		cp.executeAppCatalogTool,
+		cp.executeFeishuTool,
+	} {
+		if handled, out, isErr, taint, conclude, derr := exec(ctx, caller, sessionID, turnID, prof, toolName, rawArgs); handled {
+			return out, isErr, taint, conclude, derr
+		}
 	}
 	if vcHandled, vcOut, vcIsErr, vcTaint, vcConclude, vcErr := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); vcHandled {
 		return vcOut, vcIsErr, vcTaint, vcConclude, vcErr
@@ -527,15 +540,19 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			Limit        int    `json:"limit"`
 		}
 		_ = json.Unmarshal(rawArgs, &p)
-		conn, secret, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
+		var out string
+		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			repos, lerr := forge.ListRepos(ctx, conn, secret, p.Limit)
+			if lerr != nil {
+				return lerr
+			}
+			out = gitforge.FormatRepoList(conn.Name, repos)
+			return nil
+		})
 		if err != nil {
 			return "", true, false, false, err
 		}
-		repos, err := forge.ListRepos(ctx, conn, secret, p.Limit)
-		if err != nil {
-			return "", true, false, false, err
-		}
-		return gitforge.FormatRepoList(conn.Name, repos), false, false, false, nil
+		return out, false, false, false, nil
 
 	case loop.ToolPRList:
 		var p struct {
@@ -545,11 +562,12 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
 			return "", true, false, false, err
 		}
-		conn, secret, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if err != nil {
-			return "", true, false, false, err
-		}
-		_, formatted, err := forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
+		var formatted string
+		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			var lerr error
+			_, formatted, lerr = forge.ListPullRequests(ctx, conn, secret, p.ListPullRequestsInput)
+			return lerr
+		})
 		if err != nil {
 			return "", true, false, false, err
 		}
@@ -564,11 +582,12 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
 			return "", true, false, false, err
 		}
-		conn, secret, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if err != nil {
-			return "", true, false, false, err
-		}
-		view, err := forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
+		var view gitforge.PullRequestView
+		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			var ferr error
+			view, ferr = forge.FetchPullRequest(ctx, conn, secret, p.Repo, p.PRNumber)
+			return ferr
+		})
 		if err != nil {
 			return "", true, false, false, err
 		}
@@ -584,11 +603,12 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
 			return "", true, false, false, err
 		}
-		conn, secret, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if err != nil {
-			return "", true, false, false, err
-		}
-		reviewURL, err := forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
+		var reviewURL string
+		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			var serr error
+			reviewURL, serr = forge.SubmitReview(ctx, conn, secret, p.CreateReviewInput)
+			return serr
+		})
 		if err != nil {
 			return "", true, false, false, err
 		}
@@ -611,22 +631,23 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		if err != nil {
 			return "", true, false, false, err
 		}
-		conn, secret, err := apps.FindGrantedForgeConnection(ctx, caller, prof.BotID, p.ConnectionID)
-		if err != nil {
-			return "", true, false, false, err
-		}
 		summary, err := gitforge.CollectWorkspaceChanges(ctx, cp.resolveRunnerExecutor(), runnerID, sessionID, true)
 		if err != nil {
 			return "", true, false, false, err
 		}
-		pubRes, err := forge.PublishBranchAndCreatePR(ctx, conn, secret, gitforge.PublishPRInput{
-			Repo:          p.Repo,
-			BaseBranch:    p.BaseBranch,
-			BranchName:    normBranch,
-			CommitMessage: p.CommitMessage,
-			Title:         p.Title,
-			Body:          p.Body,
-			Files:         summary.Mutations,
+		var pubRes gitforge.PublishPRResult
+		err = apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
+			var perr error
+			pubRes, perr = forge.PublishBranchAndCreatePR(ctx, conn, secret, gitforge.PublishPRInput{
+				Repo:          p.Repo,
+				BaseBranch:    p.BaseBranch,
+				BranchName:    normBranch,
+				CommitMessage: p.CommitMessage,
+				Title:         p.Title,
+				Body:          p.Body,
+				Files:         summary.Mutations,
+			})
+			return perr
 		})
 		if err != nil {
 			return "", true, false, false, err

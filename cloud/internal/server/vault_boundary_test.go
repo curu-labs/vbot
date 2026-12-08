@@ -1,0 +1,101 @@
+package server
+
+import (
+	"context"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
+	"github.com/curu-labs/vbot/cloud/internal/session"
+	"github.com/curu-labs/vbot/cloud/internal/tenant"
+)
+
+func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testing.T) {
+	// 1. Guardrail: ControlPlane must never expose raw master key fields on its exported struct type.
+	cpType := reflect.TypeOf(ControlPlane{})
+	for i := 0; i < cpType.NumField(); i++ {
+		f := cpType.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		lower := strings.ToLower(f.Name)
+		if strings.Contains(lower, "masterkey") || strings.Contains(lower, "vaultkey") {
+			t.Fatalf("ControlPlane must not expose raw vault master key field %q", f.Name)
+		}
+	}
+
+	// 2. Verify metadata lookup (`LookupGrantedForgeConnection`) does not decrypt ciphertext,
+	// whereas outbound `WithGrantedForgeSecret` scopes decryption strictly to the execution callback.
+	dbPath := filepath.Join(t.TempDir(), "vault_boundary.sqlite")
+	st, err := session.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cpA := NewControlPlane(st, nil, nil)
+	cpA.AllowPrivateEndpoints = true
+	cpA.SetVault(ecosystem.NewVault("master-key-alpha"))
+
+	ctx := context.Background()
+	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
+
+	b, err := cpA.createBotWithPrimarySession(ctx, alice, bot.CreateBotInput{
+		TemplateID: "swe-engineer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appsA := cpA.ensureAppStore()
+	secret := "ghp_super_secret_pat_1234567890"
+	conn, err := appsA.SaveConnection(ctx, alice, ecosystem.SaveConnectionInput{
+		Kind:        ecosystem.ConnKindGitHub,
+		Name:        "Curu GitHub",
+		EndpointURL: "https://api.github.com",
+		Secret:      &secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appsA.SaveBotGrant(ctx, alice, ecosystem.BotConnectionGrant{
+		BotID:        b.BotID,
+		ConnectionID: conn.ConnectionID,
+		Enabled:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spin up a second ControlPlane with a DIFFERENT vault key against the same DB:
+	// metadata-only lookup must succeed without touching AES-GCM Open(), while secret callback must fail decryption!
+	cpB := NewControlPlane(st, nil, nil)
+	cpB.AllowPrivateEndpoints = true
+	cpB.SetVault(ecosystem.NewVault("master-key-beta-mismatch"))
+	appsB := cpB.ensureAppStore()
+
+	meta, err := appsB.LookupGrantedForgeConnection(ctx, alice, b.BotID, "")
+	if err != nil {
+		t.Fatalf("expected metadata-only LookupGrantedForgeConnection to succeed without decrypting: %v", err)
+	}
+	if meta.ConnectionID != conn.ConnectionID || meta.Name != "Curu GitHub" {
+		t.Fatalf("unexpected connection metadata: %+v", meta)
+	}
+
+	if err := appsB.WithGrantedForgeSecret(ctx, alice, b.BotID, "", func(_ ecosystem.AppConnection, _ string) error {
+		t.Fatal("callback must not execute when vault key mismatches")
+		return nil
+	}); err == nil {
+		t.Fatal("expected WithGrantedForgeSecret to fail under mismatched vault key")
+	}
+
+	var resolved string
+	if err := appsA.WithGrantedForgeSecret(ctx, alice, b.BotID, "", func(_ ecosystem.AppConnection, tok string) error {
+		resolved = tok
+		return nil
+	}); err != nil || resolved != secret {
+		t.Fatalf("expected WithGrantedForgeSecret with matching vault to yield secret, got err=%v", err)
+	}
+}

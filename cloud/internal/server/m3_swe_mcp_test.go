@@ -241,7 +241,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	engine := loop.NewEngine(st, runnerMock, policy.NewBroker(), prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
-	cp.VaultMasterKey = "unit-test-master-secret-2026"
+	cp.SetVault(ecosystem.NewVault("unit-test-master-secret-2026"))
 	cp.AllowPrivateEndpoints = true // allow local httptest servers
 	cp.RunnerExec = runnerMock
 

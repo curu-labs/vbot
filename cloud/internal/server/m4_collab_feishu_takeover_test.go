@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
 	"github.com/curu-labs/vbot/cloud/internal/llm"
 	"github.com/curu-labs/vbot/cloud/internal/loop"
 	"github.com/curu-labs/vbot/cloud/internal/policy"
@@ -147,7 +148,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	runnerMock := &zeroSecretRunnerMock{}
 	engine := loop.NewEngine(st, runnerMock, policy.NewBroker(), prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
-	cp.VaultMasterKey = "m4-test-vault-key"
+	cp.SetVault(ecosystem.NewVault("m4-test-vault-key"))
 	cp.FeishuHTTPClient = feishuAPI.Client()
 
 	srv := httptest.NewServer(cp.Handler())

@@ -57,7 +57,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t 
 	mockModel := &noopOfficeLLM{}
 	eng := loop.NewEngine(st, hub, policy.NewBroker(), mockModel, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, eng, authn)
-	cp.VaultMasterKey = "vault-master-32-byte-seed"
+	cp.SetVault(ecosystem.NewVault("vault-master-32-byte-seed"))
 	cp.TrustedCoderURL = "http://coder.coder.svc.cluster.local"
 	cp.VCoderCloudURL = "http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788"
 	cp.VCoderServiceToken = "shared-svc-token"

@@ -58,11 +58,12 @@ type ControlPlane struct {
 	FeishuHTTPClient      *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
 	RunnerExec            gitforge.RunnerToolExecutor
-	VaultMasterKey        string
 	AllowPrivateEndpoints bool
+	vault                 *ecosystem.Vault
+	vaultMu               sync.RWMutex
 	botsMu                sync.Mutex
 	appsMu                sync.Mutex
-	m4Mu                  sync.Mutex
+	subsysMu              sync.Mutex
 	DevSSO                bool
 	AdminUsers            []string
 	AllowedOrigins        []string
@@ -89,6 +90,29 @@ func NewAuthenticatedControlPlane(store session.Store, runners *runner.Hub, engi
 	}
 	_ = cp.ensureBotStore()
 	return cp
+}
+
+// SetVault seals the pre-derived AES-256-GCM credential vault onto the ControlPlane
+// so raw master key strings never sit exposed on exported struct fields.
+func (cp *ControlPlane) SetVault(v *ecosystem.Vault) {
+	cp.vaultMu.Lock()
+	cp.vault = v
+	cp.vaultMu.Unlock()
+}
+
+func (cp *ControlPlane) credentialVault() *ecosystem.Vault {
+	cp.vaultMu.RLock()
+	v := cp.vault
+	cp.vaultMu.RUnlock()
+	if v != nil {
+		return v
+	}
+	cp.vaultMu.Lock()
+	defer cp.vaultMu.Unlock()
+	if cp.vault == nil {
+		cp.vault = ecosystem.NewVault("")
+	}
+	return cp.vault
 }
 
 func (cp *ControlPlane) Handler() http.Handler {
@@ -498,20 +522,23 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 	if apps := cp.ensureAppStore(); apps != nil && method != "auth.whoami" && apps.IsUserDisabled(ctx, caller) {
 		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "账号已被管理员禁用"}
 	}
-	if res, rpcErr, handled := cp.handleBotRPC(ctx, caller, method, params); handled {
-		return res, rpcErr
-	}
-	if res, rpcErr, handled := cp.handleEcosystemRPC(ctx, caller, method, params); handled {
-		return res, rpcErr
-	}
-	if res, rpcErr, handled := cp.handleM4RPC(ctx, caller, method, params); handled {
-		return res, rpcErr
-	}
-	if res, rpcErr, handled := cp.handleM6RPC(ctx, caller, method, params); handled {
-		return res, rpcErr
-	}
-	if res, rpcErr, handled := cp.handleVCoderCloudRPC(ctx, caller, method, params); handled {
-		return res, rpcErr
+	for _, handler := range []func(context.Context, tenant.Principal, string, json.RawMessage) (any, *protocol.RpcError, bool){
+		cp.handleBotRPC,
+		cp.handleEcosystemRPC,
+		cp.handleDelegationRPC,
+		cp.handleTakeoverRPC,
+		cp.handleFeishuRPC,
+		cp.handleSkillsRPC,
+		cp.handleAppCatalogRPC,
+		cp.handleMarketShareRPC,
+		cp.handleWorkspaceFilesRPC,
+		cp.handleUserLLMRPC,
+		cp.handleAdminDomainRPC,
+		cp.handleVCoderCloudRPC,
+	} {
+		if res, rpcErr, handled := handler(ctx, caller, method, params); handled {
+			return res, rpcErr
+		}
 	}
 	switch method {
 	case "auth.whoami":

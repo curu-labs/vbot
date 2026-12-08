@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
 	"github.com/curu-labs/vbot/cloud/internal/loop"
 	"github.com/curu-labs/vbot/cloud/internal/policy"
 	"github.com/curu-labs/vbot/cloud/internal/protocol"
@@ -31,20 +32,33 @@ func (cp *ControlPlane) ensureVCoderCloudClient() *vcodercloud.Client {
 	return cp.VCoderCloud
 }
 
-func (cp *ControlPlane) resolveCoderCredentials(ctx context.Context, caller tenant.Principal, botID string) (string, string, error) {
+func (cp *ControlPlane) withCoderCredentials(
+	ctx context.Context,
+	caller tenant.Principal,
+	botID string,
+	fn func(endpoint, token string) error,
+) error {
 	apps := cp.ensureAppStore()
 	if apps == nil {
-		return "", "", errors.New("app store unavailable")
+		return errors.New("app store unavailable")
 	}
-	conn, secret, err := apps.FindGrantedCoderConnection(ctx, caller, botID, "")
-	if err != nil {
-		return "", "", err
-	}
-	endpoint := strings.TrimSpace(conn.EndpointURL)
-	if endpoint == "" {
-		endpoint = cp.TrustedCoderURL
-	}
-	return endpoint, secret, nil
+	return apps.WithGrantedCoderSecret(ctx, caller, botID, "", func(conn ecosystem.AppConnection, secret string) error {
+		endpoint := strings.TrimSpace(conn.EndpointURL)
+		if endpoint == "" {
+			endpoint = cp.TrustedCoderURL
+		}
+		return fn(endpoint, secret)
+	})
+}
+
+func (cp *ControlPlane) resolveCoderCredentials(ctx context.Context, caller tenant.Principal, botID string) (string, string, error) {
+	var endpoint, secret string
+	err := cp.withCoderCredentials(ctx, caller, botID, func(ep, tok string) error {
+		endpoint = ep
+		secret = tok
+		return nil
+	})
+	return endpoint, secret, err
 }
 
 func (cp *ControlPlane) probeVCoderTaskWakeup(ctx context.Context, sessionID, taskID string) (ready bool, code int, notFound bool) {
@@ -146,11 +160,14 @@ func (cp *ControlPlane) buildDispatchRequestWithVaultSecrets(
 				in.Model = cfg.DefaultModel
 			}
 		}
-		if fConn, fSec, ferr := apps.FindGrantedForgeConnection(ctx, caller, botID, ""); ferr == nil && fSec != "" {
-			in.ForgeKind = fConn.Kind
-			in.ForgeURL = fConn.EndpointURL
-			in.ForgeToken = fSec
-		}
+		_ = apps.WithGrantedForgeSecret(ctx, caller, botID, "", func(fConn ecosystem.AppConnection, fSec string) error {
+			if fSec != "" {
+				in.ForgeKind = fConn.Kind
+				in.ForgeURL = fConn.EndpointURL
+				in.ForgeToken = fSec
+			}
+			return nil
+		})
 	}
 	return in, nil
 }

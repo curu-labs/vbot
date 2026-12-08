@@ -515,12 +515,12 @@ func (s *AppStore) ListBotGrants(ctx context.Context, caller tenant.Principal, b
 	return out, rows.Err()
 }
 
-// FindGrantedForgeConnection finds an enabled `github` or `gitea` connection granted to `botID`
-// (or falls back to the user's sole matching forge connection if `preferConnID` is specified/granted).
-func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+// LookupGrantedForgeConnection returns non-secret connection metadata for an enabled `github` or `gitea`
+// connection granted to `botID` WITHOUT decrypting the stored credential from the Vault.
+func (s *AppStore) LookupGrantedForgeConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, error) {
 	grants, err := s.ListBotGrants(ctx, caller, botID)
 	if err != nil {
-		return AppConnection{}, "", err
+		return AppConnection{}, err
 	}
 	grantedSet := make(map[string]bool)
 	for _, g := range grants {
@@ -530,7 +530,7 @@ func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant
 	}
 	conns, err := s.ListConnections(ctx, caller)
 	if err != nil {
-		return AppConnection{}, "", err
+		return AppConnection{}, err
 	}
 	for _, c := range conns {
 		if c.Kind != ConnKindGitHub && c.Kind != ConnKindGitea {
@@ -540,20 +540,44 @@ func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant
 			continue
 		}
 		if grantedSet[c.ConnectionID] {
-			return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+			return c, nil
 		}
 	}
-	return AppConnection{}, "", errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
+	return AppConnection{}, errors.New("no authorized GitHub/Gitea connection granted to this Bot (configure & grant in Connections tab)")
 }
 
-// FindGrantedCoderConnection locates an enabled `coder` connection granted to `botID`
-// (or falls back to the user's sole Coder connection when `botID == ""`).
-func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+// WithGrantedForgeSecret scopes decrypted GitHub/Gitea credentials strictly to the outbound `fn` callback.
+func (s *AppStore) WithGrantedForgeSecret(
+	ctx context.Context,
+	caller tenant.Principal,
+	botID, preferConnID string,
+	fn func(conn AppConnection, token string) error,
+) error {
+	conn, secret, err := s.FindGrantedForgeConnection(ctx, caller, botID, preferConnID)
+	if err != nil {
+		return err
+	}
+	return fn(conn, secret)
+}
+
+// FindGrantedForgeConnection finds an enabled `github` or `gitea` connection granted to `botID`
+// and decrypts its credential for outbound execution.
+func (s *AppStore) FindGrantedForgeConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+	c, err := s.LookupGrantedForgeConnection(ctx, caller, botID, preferConnID)
+	if err != nil {
+		return AppConnection{}, "", err
+	}
+	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+}
+
+// LookupGrantedCoderConnection returns non-secret metadata for an enabled `coder` connection
+// granted to `botID` (or user-scoped when `botID == ""`) WITHOUT decrypting the Vault ciphertext.
+func (s *AppStore) LookupGrantedCoderConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, error) {
 	grantedSet := make(map[string]bool)
 	if strings.TrimSpace(botID) != "" {
 		grants, err := s.ListBotGrants(ctx, caller, botID)
 		if err != nil {
-			return AppConnection{}, "", err
+			return AppConnection{}, err
 		}
 		for _, g := range grants {
 			if g.Enabled {
@@ -563,7 +587,7 @@ func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant
 	}
 	conns, err := s.ListConnections(ctx, caller)
 	if err != nil {
-		return AppConnection{}, "", err
+		return AppConnection{}, err
 	}
 	for _, c := range conns {
 		if c.Kind != ConnKindCoder {
@@ -573,10 +597,34 @@ func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant
 			continue
 		}
 		if strings.TrimSpace(botID) == "" || grantedSet[c.ConnectionID] {
-			return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
+			return c, nil
 		}
 	}
-	return AppConnection{}, "", errors.New("no authorized K8s Coder connection found (connect your personal Coder token in Connections tab)")
+	return AppConnection{}, errors.New("no authorized K8s Coder connection found (connect your personal Coder token in Connections tab)")
+}
+
+// WithGrantedCoderSecret scopes decrypted Coder credentials strictly to the outbound `fn` callback.
+func (s *AppStore) WithGrantedCoderSecret(
+	ctx context.Context,
+	caller tenant.Principal,
+	botID, preferConnID string,
+	fn func(conn AppConnection, token string) error,
+) error {
+	conn, secret, err := s.FindGrantedCoderConnection(ctx, caller, botID, preferConnID)
+	if err != nil {
+		return err
+	}
+	return fn(conn, secret)
+}
+
+// FindGrantedCoderConnection locates an enabled `coder` connection granted to `botID`
+// (or falls back to the user's sole Coder connection when `botID == ""`).
+func (s *AppStore) FindGrantedCoderConnection(ctx context.Context, caller tenant.Principal, botID, preferConnID string) (AppConnection, string, error) {
+	c, err := s.LookupGrantedCoderConnection(ctx, caller, botID, preferConnID)
+	if err != nil {
+		return AppConnection{}, "", err
+	}
+	return s.DecryptConnectionSecret(ctx, caller, c.ConnectionID)
 }
 
 func EffectiveMcpToolMode(explicit string, readOnlyHint bool) string {

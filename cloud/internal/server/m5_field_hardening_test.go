@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot/cloud/internal/bot"
+	"github.com/curu-labs/vbot/cloud/internal/ecosystem"
 	"github.com/curu-labs/vbot/cloud/internal/llm"
 	"github.com/curu-labs/vbot/cloud/internal/loop"
 	"github.com/curu-labs/vbot/cloud/internal/policy"
@@ -148,7 +149,7 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	engine := loop.NewEngine(st, &zeroSecretRunnerMock{}, policy.NewBroker(), prov, loop.Config{Limiter: strictLimiter})
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
-	cp.VaultMasterKey = "m5-test-vault-key"
+	cp.SetVault(ecosystem.NewVault("m5-test-vault-key"))
 	cp.AllowPrivateEndpoints = true
 
 	srv := httptest.NewServer(cp.Handler())

@@ -93,7 +93,7 @@ func newM6Harness(t *testing.T) *m6Harness {
 	eng := loop.NewEngine(store, hub, policy.NewBroker(), prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.AllowPrivateEndpoints = true
-	cp.VaultMasterKey = "m6-vault-master-key"
+	cp.SetVault(ecosystem.NewVault("m6-vault-master-key"))
 	h := cp.Handler()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)

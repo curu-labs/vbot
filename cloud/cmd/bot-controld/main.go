@@ -311,7 +311,7 @@ func main() {
 	if vKey == "" {
 		vKey = strings.TrimSpace(*jwtSecret)
 	}
-	cp.VaultMasterKey = vKey
+	cp.SetVault(ecosystem.NewVault(vKey))
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
