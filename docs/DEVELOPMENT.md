@@ -1,22 +1,25 @@
-# VBot 架构与开发指南
+# VBot Control Plane (`vbot-controld`) 架构与开发指南
 
-维护日期：2026-12-07。本文汇总自 [《VBot 办公化重构与 K8s Coder × VCoder 协同架构方案》](reports/vbot-office-and-coder-vcoder-architecture.md)、[《VCoder × bot-lite 融合与 vbot 架构设计方案》](reports/vcoder-bot-lite-unification-design.md) 与 [《OpenHands 与 Grok Bot 架构演进及社区实战启示》](reports/openhands-and-grok-bot-analysis.md)，统一维护 `vbot` 的北极星目标、产品边界、技术栈决策、双源仓迁移台账与分阶段演进标准。
+维护日期：2026-12-08。本文汇总自 [《VBot 办公化重构与 K8s Coder × VCoder 协同架构方案》](reports/vbot-office-and-coder-vcoder-architecture.md)、[《VCoder × bot-lite 融合与 vbot 架构设计方案》](reports/vcoder-bot-lite-unification-design.md) 与 [《OpenHands 与 Grok Bot 架构演进及社区实战启示》](reports/openhands-and-grok-bot-analysis.md)，统一维护 `vbot-controld` 的北极星目标、多仓职责切分、模块边界、历史迁移台账与门禁标准。
 
-> **北极星目标**：在 **1～2 人长期维护整条产品线** 且支撑 **1000+ 并发云端用户** 的约束下，将产品线清晰解耦为 **`vbot`（7×24 日常办公与团队协同工作台 + 独立轻量办公/浏览器容器池）** 与 **`vcoder-cloud`（复用成熟 Go SWE Agent Core + Rust `vcoder-runner`、运行于用户既有 K8s `Coder` 常驻主力工作区的云端自主编程平台）**，配合本地 `vcoder`（CLI + VSCode），实现办公轻量常驻与重度研发满血算力的各司其职与底层组件单源复用。
+> **北极星目标**：在 **1～2 人长期维护整条产品线** 且支撑 **1000+ 并发云端用户** 的约束下，将产品线按运行时与职责清晰拆分为 **`vbot-app`（纯 Tauri 2 桌面客户端 + 内嵌本地 Rust Runner）**、**`vbot-controld`（100% 纯 Go 7×24 轻办公 AI 同事控制面 + 持久办公容器池守护）**、**`vcoder-cloud`（运行于用户既有 K8s `Coder` 常驻主力工作区的云端 SWE 编程控制面 + 权威 Rust `vcoder-runner`）**、**`vbot-hub`（声明式岗位包 / Skills / MCP JSON 目录）** 与 **`vbot-deploy`（Docker / K8s / Coder Terraform 编排）**，配合本地 `vcoder`（CLI + VSCode），实现各司其职与单源复用。
 
 ---
 
 ## 1. 产品定位与仓库切分决策
 
-### 1.1 与原 `VCoder`、`bot-lite` 的关系
+### 1.1 Curu Labs 多仓分工矩阵
 
-为适配 **1～2 人长期开发与维护** 的团队规模，消除四套工具链混居与双套 Agent Loop 并存的负担，产品线按产品形态切分为两个聚焦仓库：
+为消除同一仓库内 Go / Rust / Node / Docker 四套工具链混居的维护负担，产品线切分为以下聚焦仓库：
 
 | 仓库 | 定位与覆盖范围 | 技术栈 | 演进策略 |
 | :--- | :--- | :--- | :--- |
-| **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 权威共享对话 UI 底座（`@vcoder/shared`、`@vcoder/ui`） | 100% TypeScript（Node / Bun） | 迁出 `crates/`、`services/agent-core`、`cloudBotBridge` 与桌面壳后，专注本地进程内编码体验 |
-| **`vbot`（本仓）** | **Tauri 桌面工作台 + 同构 Rust Runner + 7×24 云端 AI 同事（Bot）平台** | Rust（Tauri + Runner）+ Go（Cloud）+ React/Vite（WebView） | 融合 `VCoder` 的云原生底座/Runner 与 `bot-lite` 的持久 AI 同事领域模型 |
-| **`bot-lite`（原型仓）** | 历史业务验证与 Demo 仓 | Go + SQLite + React | **Feature Freeze（功能冻结）**；核心领域能力按台账迁入本仓后设为只读归档 |
+| **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 通过 `pnpm sync:ui` 同步 `VCoder` 共享 UI，通过 `pnpm sync:runner` 同步 `vcoder-cloud` 权威 Runner |
+| **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面与云电脑伴生守护**：`bot-controld`、`provisionerd`、`vm-browserd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），不内嵌静态前端资产 |
+| **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面与权威执行引擎**：`vcoder-cloudd` + `crates/vcoder-*` | Go + Rust | 唤醒用户常驻 K8s Coder Workspace，锁定独立 Git Worktree 执行编译单测与受控提 PR |
+| **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 控制面镜像通过 `VBOT_HUB_MCP_DIR` 同步声明式 MCP 应用目录，桌面端与门户按需拉取 |
+| **`curu-labs/vbot-deploy`** | **镜像与集群编排**：多阶段 Dockerfiles、Docker Compose、K8s 清单与 Coder Terraform 自启动模块 | Docker / K8s YAML / HCL | 统一编排双层云工作区与沙箱 `NetworkPolicy` |
+| **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 权威共享对话 UI 底座（`@vcoder/shared`、`@vcoder/ui`） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
 
 ### 1.2 已确认的架构基线
 
@@ -39,18 +42,18 @@
 
 ---
 
-## 2. 模块职责与代码放置规则
+## 2. 本仓模块职责与代码放置规则
 
 | 目录 | 职责边界 | 禁止事项 |
 | :--- | :--- | :--- |
 | [`specs/agent-rpc`](../specs/agent-rpc/README.md) | 跨边界 JSON-RPC / 事件流契约、错误码、黄金测试样本 | 禁止放有状态业务实现或特定平台私有依赖 |
-| [`packages/*`](../packages/README.md) | 从 `VCoder` 单向同步的 `@vcoder/shared` 与 `@vcoder/ui` 通用对话组件镜像 | **禁止在本仓直接手改**；禁止塞入 Bot 专属面板或云端桥接代码 |
-| [`apps/desktop-web`](../apps/desktop-web/README.md) | 桌面工作台界面：`cloudBotBridge`、项目导航、Bot 花名册、全局 Pending 收件箱、岗位抽屉、Deliverables 视图、noVNC 桌面接管 | 禁止引入 Node/Electron API 或手写绕过契约的私有消息格式 |
-| [`crates/*`](../crates/README.md) | Tauri 桌面原生壳、`vcoder-runner`、文件冲突保护/Diff/Rewind、有状态 PTY、搜索与后台命令池 | Runner 内禁止硬编码特定岗位业务逻辑或持有模型密钥 |
-| [`cloud/cmd/bot-controld`](../cloud/README.md) | 多租户办公协同控制面：办公/工程双模 Loop、Bot、记忆、Pending、定时/自唤醒、委派、应用级 MCP、Coder 工作区连接与唤醒（`cloud/internal/coder`）、飞书渠道、轻量办公容器池调度 | 禁止用单进程内存锁维护跨请求协调态；禁止将明文凭据拼入工具输出 |
-| [`cloud/cmd/provisionerd`](../cloud/README.md) | 持久 Machine 容器/微虚拟机供给守护（`Create / Start / Stop / Destroy / Status`） | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
-| [`cloud/cmd/vm-browserd`](../cloud/README.md) | 云端 Machine 内伴生守护：CDP 可访问性树浏览器工具与 Xvnc 反向隧道接管 | 本地桌面端不打包该守护，仅随云端 Machine 镜像按岗位白名单按需启动 |
-| [`deploy/`](../deploy/README.md) | `machine.Dockerfile`、`docker-compose.yml`、Kubernetes 部署与沙箱网络隔离策略 | 禁止提交真实密钥或环境私有配置 |
+| [`cmd/bot-controld`](../cmd/bot-controld/main.go) | 无状态办公协同控制面入口：装配 OIDC/JWT、Vault、SQLite/PG、Redis Streams、声明式 `vbot-hub/mcp` 同步与飞书/Coder 桥接 | 禁止在 `ControlPlane` 上导出明文主密钥字段；禁止托管前端静态网页 |
+| [`cmd/provisionerd`](../cmd/provisionerd/main.go) | 持久 Office Machine 容器/微虚拟机供给守护（`Create / Start / Stop / Destroy / Status`） | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
+| [`cmd/vm-browserd`](../cmd/vm-browserd/main.go) | 云端 Office Machine 内伴生守护：CDP 可访问性树浏览器工具与 Xvnc 反向隧道接管 | 本地桌面端不打包该守护，仅随云端 Machine 镜像按需启动 |
+| [`internal/server`](../internal/server/) | 按业务域拆分的 JSON-RPC 与 HTTP 处理器（`bot_rpc`、`delegation_rpc`、`feishu_rpc`、`takeover_browser_rpc`、`skills_rpc`、`market_share_rpc`、`app_oauth_rpc`、`workspace_files_rpc`、`llm_admin_rpc`） | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
+| [`internal/ecosystem`](../internal/ecosystem/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲）、防 DNS 重绑定 Streamable HTTP MCP、声明式目录同步与 BYOK 模型网关 | 禁止将明文凭据拼入工具返回值或日志 |
+| [`internal/coder`](../internal/coder/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
+| [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（自动探测 `VCODER_RUNNER_BIN` 或相邻 `../vcoder-cloud/crates`） | 禁止依赖公网外部服务 |
 
 ---
 
@@ -125,27 +128,26 @@
 
 ## 6. 常用开发与门禁命令
 
-在仓库根目录执行：
+在本仓库（`vbot-controld`）根目录执行：
 
 ```sh
-# 1. 从上游 VCoder 单向同步共享 UI 与纯前端契约（及校验只读一致性）
-pnpm sync:ui
-pnpm check:ui-sync
+# 1. 运行全量 Go 单元测试与真 vcoder-runner 端到端竞态测试
+#    （e2e 自动读取 VCODER_RUNNER_BIN，或从相邻 ../vcoder-cloud/crates、../vbot-app/crates 编译）
+go test -count=1 -race ./...
 
-# 2. 桌面前端类型检查与生产构建
-pnpm typecheck
-pnpm build
+# 2. 编译三大纯 Go 服务端守护进程
+go build -o bin/bot-controld ./cmd/bot-controld
+go build -o bin/provisionerd ./cmd/provisionerd
+go build -o bin/vm-browserd ./cmd/vm-browserd
 
-# 3. Rust 同构 Runner 与桌面壳单测 + Tauri 原生宿主检查
-cargo test --locked --workspace --manifest-path crates/Cargo.toml
-cargo check --locked --manifest-path crates/Cargo.toml -p vcoder-desktop --features tauri-shell,custom-protocol
-
-# 4. Go 云端控制面单测与真 vcoder-runner 端到端竞态测试
-go -C cloud test -count=1 -race ./...
-
-# 5. 构建或启动 Tauri 桌面应用
-pnpm build:app
-pnpm start:app -- --workspace /path/to/project
+# 3. 本地单机启动办公控制面（自动同步相邻 vbot-hub 声明式 MCP 目录）
+mkdir -p data
+./bin/bot-controld \
+  -addr 127.0.0.1:8787 \
+  -db ./data/controld.sqlite \
+  -hub-mcp-dir ../vbot-hub/mcp \
+  -sandbox-driver local \
+  -dev-sso
 ```
 
 ---
