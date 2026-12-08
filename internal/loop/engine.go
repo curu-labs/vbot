@@ -1859,11 +1859,12 @@ func (e *Engine) resolveProviderAndModel(ctx context.Context, meta session.Sessi
 	activeProvider := e.provider
 	activeModel := meta.Model
 	if upResolver, ok := e.getBotHooks().(UserProviderResolver); ok {
-		if userProv, userDefaultModel := upResolver.ResolveUserProvider(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}); userProv != nil {
+		userProv, userDefaultModel := upResolver.ResolveUserProvider(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID})
+		if userProv != nil {
 			activeProvider = userProv
-			if strings.TrimSpace(activeModel) == "" && strings.TrimSpace(userDefaultModel) != "" {
-				activeModel = userDefaultModel
-			}
+		}
+		if strings.TrimSpace(activeModel) == "" && strings.TrimSpace(userDefaultModel) != "" {
+			activeModel = userDefaultModel
 		}
 	}
 	return activeProvider, activeModel

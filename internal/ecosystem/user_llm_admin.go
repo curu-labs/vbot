@@ -173,8 +173,11 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 
 func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, string) {
 	cfg, apiKey, ok, err := s.ResolveUserLLMSecret(ctx, caller)
-	if err != nil || !ok {
+	if err != nil {
 		return nil, ""
+	}
+	if !ok {
+		return nil, strings.TrimSpace(cfg.DefaultModel)
 	}
 	if cfg.ProviderKind == "openai" {
 		base := cfg.BaseURL

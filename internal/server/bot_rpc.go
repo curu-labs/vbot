@@ -445,8 +445,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		if in.Model != nil && *in.Model != "" {
-			_ = cp.Store.UpdateModel(ctx, updated.SessionID, *in.Model)
+		if in.Model != nil {
+			_ = cp.Store.UpdateModel(ctx, updated.SessionID, strings.TrimSpace(*in.Model))
 		}
 		if in.RunnerID != nil && updated.RunnerID != "" {
 			_ = cp.Store.UpdateRunnerID(ctx, updated.SessionID, updated.RunnerID)

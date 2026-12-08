@@ -414,6 +414,16 @@ func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, 
 	return b, true, nil
 }
 
+func (s *SQLStore) UpdateBotModelBySession(ctx context.Context, caller tenant.Principal, sessionID, model string) error {
+	nowMs := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bots SET model = ?, updated_at_ms = ? WHERE session_id = ? AND org_id = ? AND user_id = ?`),
+		strings.TrimSpace(model), nowMs, strings.TrimSpace(sessionID), caller.OrgID, caller.UserID,
+	)
+	return err
+}
+
 func (s *SQLStore) ListBots(ctx context.Context, caller tenant.Principal) ([]Bot, error) {
 	rows, err := s.db.QueryContext(
 		ctx,

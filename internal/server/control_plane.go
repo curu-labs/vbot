@@ -873,6 +873,9 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		if err := cp.Store.UpdateModel(ctx, p.SessionID, p.Model); err != nil {
 			return nil, mapDomainError(err)
 		}
+		if bots := cp.ensureBotStore(); bots != nil {
+			_ = bots.UpdateBotModelBySession(ctx, caller, p.SessionID, p.Model)
+		}
 		return map[string]any{"ok": true, "model": p.Model}, nil
 
 	case "runner.list":
