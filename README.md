@@ -26,7 +26,7 @@ mkdir -p data
 ./bin/bot-controld \
   -addr 127.0.0.1:8787 \
   -db ./data/vbot.sqlite \
-  -hub-mcp-dir ../vbot-hub/mcp \
+  -hub-dir ../vbot-hub \
   -dev-sso
 ```
 

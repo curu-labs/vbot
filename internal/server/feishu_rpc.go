@@ -361,21 +361,31 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		chief = &list[0]
 	}
 	if chief == nil {
-		if seeded, serr := cp.createBotWithPrimarySession(r.Context(), caller, bot.CreateBotInput{
+		cp.ensureHubSyncedOnce(r.Context())
+		bootIn := bot.CreateBotInput{
 			TemplateID: "chief-assistant",
 			IsPrimary:  true,
-		}); serr == nil {
+		}
+		if _, ok := bots.ResolveTemplate(r.Context(), "chief-assistant"); !ok {
+			bootIn.TemplateID = ""
+			bootIn.Name = "首席助理"
+			bootIn.Avatar = "👑"
+			bootIn.Role = "chief"
+		}
+		if seeded, serr := cp.createBotWithPrimarySession(r.Context(), caller, bootIn); serr == nil {
 			chief = &seeded
 		}
 	}
+	routedID := ""
 	if chief != nil {
+		routedID = chief.BotID
 		_, _ = cp.Engine.Submit(r.Context(), protocol.TurnSubmitParams{
 			SessionID: chief.SessionID,
 			Prompt:    "【来自用户飞书私聊】\n" + text,
 			Priority:  protocol.PriorityNext,
 		})
 	}
-	writeJSON(w, map[string]any{"ok": true, "routed_bot": chief.BotID})
+	writeJSON(w, map[string]any{"ok": chief != nil, "routed_bot": routedID})
 }
 
 func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Request) {

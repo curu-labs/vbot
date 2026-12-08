@@ -275,30 +275,30 @@ func ValidateBotName(name string) error {
 
 func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessionID string, in CreateBotInput) (Bot, error) {
 	if in.TemplateID != "" {
-		for _, tpl := range OfficialTemplates() {
-			if tpl.TemplateID == in.TemplateID {
-				if strings.TrimSpace(in.Name) == "" {
-					in.Name = tpl.Name
-				}
-				if strings.TrimSpace(in.Avatar) == "" {
-					in.Avatar = tpl.Avatar
-				}
-				if strings.TrimSpace(in.Role) == "" {
-					in.Role = tpl.Role
-				}
-				if strings.TrimSpace(in.Instructions) == "" {
-					in.Instructions = tpl.Instructions
-				}
-				if len(in.ToolsAllowlist) == 0 && len(tpl.ToolsAllowlist) > 0 {
-					in.ToolsAllowlist = append([]string(nil), tpl.ToolsAllowlist...)
-				}
-				if len(in.RequireRules) == 0 && len(tpl.RequireRules) > 0 {
-					in.RequireRules = append([]string(nil), tpl.RequireRules...)
-				}
-				if !in.IsPrimary && tpl.DefaultPrimary {
-					in.IsPrimary = true
-				}
-				break
+		if tpl, ok := s.ResolveTemplate(ctx, in.TemplateID); ok {
+			if strings.TrimSpace(in.Name) == "" {
+				in.Name = tpl.Name
+			}
+			if strings.TrimSpace(in.Avatar) == "" {
+				in.Avatar = tpl.Avatar
+			}
+			if strings.TrimSpace(in.Role) == "" {
+				in.Role = tpl.Role
+			}
+			if strings.TrimSpace(in.Instructions) == "" {
+				in.Instructions = tpl.Instructions
+			}
+			if len(in.ToolsAllowlist) == 0 && len(tpl.ToolsAllowlist) > 0 {
+				in.ToolsAllowlist = append([]string(nil), tpl.ToolsAllowlist...)
+			}
+			if len(in.RequireRules) == 0 && len(tpl.RequireRules) > 0 {
+				in.RequireRules = append([]string(nil), tpl.RequireRules...)
+			}
+			if len(in.AllowRules) == 0 && len(tpl.AllowRules) > 0 {
+				in.AllowRules = append([]string(nil), tpl.AllowRules...)
+			}
+			if !in.IsPrimary && tpl.DefaultPrimary {
+				in.IsPrimary = true
 			}
 		}
 	}

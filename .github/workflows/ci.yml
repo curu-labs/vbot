@@ -25,6 +25,12 @@ jobs:
           repository: curu-labs/vcoder-cloud
           path: vcoder-cloud
 
+      - name: Checkout vbot-hub (external declarative bots, skills, and MCP catalog)
+        uses: actions/checkout@v4
+        with:
+          repository: curu-labs/vbot-hub
+          path: vbot-hub
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

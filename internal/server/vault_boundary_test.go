@@ -42,6 +42,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 
 	ctx := context.Background()
 	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
+	_, _ = cpA.ensureBotStore().SyncTemplatesFromDir(ctx, filepath.Join(resolveTestHubDir(t), "bots"))
 
 	b, err := cpA.createBotWithPrimarySession(ctx, alice, bot.CreateBotInput{
 		TemplateID: "swe-engineer",

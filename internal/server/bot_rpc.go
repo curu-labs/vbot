@@ -355,7 +355,14 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 	st := cp.ensureBotStore()
 	switch method {
 	case "bot.templates":
-		return map[string]any{"templates": bot.OfficialTemplates()}, nil, true
+		if st == nil {
+			return map[string]any{"templates": []bot.BotTemplate{}}, nil, true
+		}
+		tpls, err := st.ListOfficialTemplates(ctx)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return map[string]any{"templates": tpls}, nil, true
 
 	case "bot.list":
 		if st == nil {
@@ -372,10 +379,18 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, mapDomainError(err), true
 		}
 		if len(list) == 0 && p.AutoBootstrap {
-			if seeded, serr := cp.createBotWithPrimarySession(ctx, caller, bot.CreateBotInput{
+			bootIn := bot.CreateBotInput{
 				TemplateID: "chief-assistant",
 				IsPrimary:  true,
-			}); serr == nil {
+			}
+			if _, ok := st.ResolveTemplate(ctx, "chief-assistant"); !ok {
+				// Graceful minimal primary assistant fallback (`bot-lite` `bootstrap.go` parity) when no Hub directory is configured.
+				bootIn.TemplateID = ""
+				bootIn.Name = "首席助理"
+				bootIn.Avatar = "👑"
+				bootIn.Role = "chief"
+			}
+			if seeded, serr := cp.createBotWithPrimarySession(ctx, caller, bootIn); serr == nil {
 				list = []bot.Bot{seeded}
 			}
 		}

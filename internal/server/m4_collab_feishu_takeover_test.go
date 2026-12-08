@@ -150,6 +150,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
 	cp.SetVault(ecosystem.NewVault("m4-test-vault-key"))
 	cp.FeishuHTTPClient = feishuAPI.Client()
+	cp.HubDir = resolveTestHubDir(t)
 
 	srv := httptest.NewServer(cp.Handler())
 	defer srv.Close()

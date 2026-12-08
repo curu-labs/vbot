@@ -1,7 +1,8 @@
 package ecosystem
 
-// Built-in 8-App External Service Catalog + OAuth Authorization Code + GitHub Device Code Login (`0002-mcp` parity from `bot-lite`):
-// - Seeds 8 official catalog items (`github`, `gitea`, `plane`, `jira`, `confluence`, `feishu`, `rancher`, `postman`)
+// External Service Catalog + OAuth Authorization Code + GitHub Device Code Login (`0002-mcp` parity from `bot-lite`):
+// - Declarative catalog dynamically synced from external `vbot-hub/mcp/*.json` or managed online via `admin.mcp.catalog.*` (zero hardcoded items)
+// - Preserves admin online overrides (`source = 'admin'`) across Hub hot-reloads and invalidates live MCP `tools/list` caches on endpoint updates
 // - Supports OAuth authorization-code flow (including user-supplied `client_id` / `client_secret` for Feishu Docs MCP)
 // - Supports GitHub OAuth Device Code login (`POST /login/device/code` + background polling `/login/oauth/access_token`)
 // - Builds Bot system prompt external-services overview (`已授权` / `已连接待授权` / `平台提供尚未连接`)
@@ -16,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +49,7 @@ type CatalogApp struct {
 	HasClientSecret    bool              `json:"has_client_secret,omitempty"`
 	NeedsUserClient    bool              `json:"needs_user_client,omitempty"`
 	SupportsDeviceFlow bool              `json:"supports_device_flow,omitempty"`
+	Source             string            `json:"source,omitempty"`
 	Enabled            bool              `json:"enabled"`
 	UpdatedAtMs        int64             `json:"updated_at_ms"`
 	Connected          *AppConnection    `json:"connected,omitempty"`
@@ -109,127 +112,8 @@ type oauthRuntimeState struct {
 	onAppConnected     func(ctx context.Context, caller tenant.Principal, slug, connectionID string)
 }
 
-func BuiltinCatalogApps() []SaveCatalogAppInput {
-	bearer := "Bearer "
-	tokenSp := "Token "
-	empty := ""
-	return []SaveCatalogAppInput{
-		{
-			AppID:       "builtin-github",
-			Slug:        "github",
-			Title:       "GitHub",
-			Description: "读取仓库、Issue 与 Pull Request；支持零密钥进沙箱的 PR 评审与 swe/* 分支提审（亦可启用 GitHub 设备码登录）",
-			Kind:        ConnKindGitHub,
-			AuthType:    "token",
-			EndpointURL: "https://api.github.com",
-			TokenHeader: "Authorization",
-			TokenPrefix: &bearer,
-			TokenHint:   "在 GitHub → Settings → Developer settings → Personal access tokens 创建令牌粘贴至此（或使用设备码登录）",
-		},
-		{
-			AppID:       "builtin-gitea",
-			Slug:        "gitea",
-			Title:       "Gitea",
-			Description: "读取自建或云端 Gitea 仓库、PR Diff、行内评审线程收口与受控分支推送",
-			Kind:        ConnKindGitea,
-			AuthType:    "token",
-			EndpointURL: "https://gitea.cn/api/v1",
-			TokenHeader: "Authorization",
-			TokenPrefix: &empty,
-			TokenHint:   "在 Gitea → 设置 → 应用 → 生成新令牌（勾选 repo / issue / pull_request）粘贴至此",
-		},
-		{
-			AppID:       "builtin-plane",
-			Slug:        "plane",
-			Title:       "Plane",
-			Description: "管理 Plane 项目、工作项、迭代周期与模块，写操作默认需用户审批确认",
-			Kind:        ConnKindMCPHTTP,
-			AuthType:    "token",
-			EndpointURL: "https://mcp.plane.so/http/mcp",
-			TokenHeader: "Authorization",
-			TokenPrefix: &bearer,
-			TokenHint:   "在 Plane → 个人设置 → API 令牌 → 创建个人访问令牌粘贴至此",
-		},
-		{
-			AppID:       "builtin-jira",
-			Slug:        "jira",
-			Title:       "Jira",
-			Description: "查询 Jira 项目、工作项、看板与迭代进度，创建或修改工作项需用户批准",
-			Kind:        ConnKindMCPHTTP,
-			AuthType:    "token",
-			EndpointURL: "http://jira-mcp/mcp",
-			TokenHeader: "Authorization",
-			TokenPrefix: &tokenSp,
-			TokenHint:   "在 Jira → 个人资料 → 个人访问令牌 创建令牌粘贴至此（部署后管理员可配置内网 Jira MCP 地址）",
-		},
-		{
-			AppID:       "builtin-confluence",
-			Slug:        "confluence",
-			Title:       "Confluence",
-			Description: "搜索和读取 Confluence 知识库页面、评论与架构文档，新建或修改页面需用户批准",
-			Kind:        ConnKindMCPHTTP,
-			AuthType:    "token",
-			EndpointURL: "http://confluence-mcp/mcp",
-			TokenHeader: "Authorization",
-			TokenPrefix: &tokenSp,
-			TokenHint:   "在 Confluence → 设置 → 个人访问令牌 创建令牌粘贴至此",
-		},
-		{
-			AppID:       "builtin-feishu",
-			Slug:        "feishu",
-			Title:       "飞书云文档",
-			Description: "读取、搜索、创建与更新飞书云文档/知识库及评论（支持 OAuth 授权登录，写操作默认需审批）",
-			Kind:        ConnKindMCPHTTP,
-			AuthType:    "oauth",
-			EndpointURL: "https://mcp.feishu.cn/mcp",
-			TokenHeader: "X-Lark-MCP-UAT",
-			TokenPrefix: &empty,
-			Headers: map[string]string{
-				"X-Lark-MCP-Allowed-Tools": "fetch-doc,search-doc,list-docs,get-comments,create-doc,update-doc,add-comments,fetch-file,get-user,search-user",
-			},
-			OAuthAuthorizeURL: "https://accounts.feishu.cn/open-apis/authen/v1/authorize",
-			OAuthTokenURL:     "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
-			OAuthTokenBody:    "json",
-			OAuthScopes:       "docx:document:readonly docx:document:create docx:document:write_only wiki:node:read search:docs:read offline_access",
-			TokenHint:         "在飞书开放平台自建应用开通云文档权限并配置回调地址后，填入 App ID 与 App Secret 发起登录授权（或直接填入 UAT 令牌）",
-		},
-		{
-			AppID:       "builtin-rancher",
-			Slug:        "rancher",
-			Title:       "Rancher",
-			Description: "查询与管理 Rancher Kubernetes 集群和工作负载，默认开启审批保护",
-			Kind:        ConnKindMCPHTTP,
-			AuthType:    "token",
-			EndpointURL: "https://mock.rancher.mcp",
-			TokenHeader: "R_token",
-			TokenPrefix: &empty,
-			TokenHint:   "在 Rancher → API & Keys 生成个人 Bearer Token 粘贴至此",
-		},
-		{
-			AppID:       "builtin-postman",
-			Slug:        "postman",
-			Title:       "Postman",
-			Description: "查询与维护 Postman API 集合、环境变量与接口规范，写操作需用户批准",
-			Kind:        ConnKindMCPHTTP,
-			AuthType:    "token",
-			EndpointURL: "https://mcp.postman.com/mcp",
-			TokenHeader: "Authorization",
-			TokenPrefix: &bearer,
-			TokenHint:   "在 Postman → Settings → API Keys 生成 PMAK-... 密钥粘贴至此",
-		},
-		{
-			AppID:       "builtin-coder",
-			Slug:        "coder",
-			Title:       "K8s Coder",
-			Description: "连接个人常驻 K8s Coder 远程研发工作区，供办公同事向 VCoder Cloud 派发独立 Git Worktree 编程任务并一键跳转 Web IDE",
-			Kind:        ConnKindCoder,
-			AuthType:    "token",
-			EndpointURL: "https://coder.example.com",
-			TokenHeader: "Coder-Session-Token",
-			TokenPrefix: &empty,
-			TokenHint:   "在 Coder → Account → Tokens 创建个人访问令牌粘贴至此（遵循 Coder 自身权限与配额）",
-		},
-	}
+func isHubCatalogSource(src string) bool {
+	return src == "" || src == "hub" || src == "seed" || strings.HasPrefix(src, "hub:") || strings.HasPrefix(src, "seed:")
 }
 
 func (s *AppStore) initCatalogAndUserLLMSchema() error {
@@ -252,6 +136,7 @@ func (s *AppStore) initCatalogAndUserLLMSchema() error {
 			oauth_scopes TEXT NOT NULL DEFAULT '',
 			oauth_client_id TEXT NOT NULL DEFAULT '',
 			oauth_client_secret_cipher TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'hub',
 			enabled INTEGER NOT NULL DEFAULT 1,
 			updated_at_ms BIGINT NOT NULL
 		)`,
@@ -261,24 +146,16 @@ func (s *AppStore) initCatalogAndUserLLMSchema() error {
 			return fmt.Errorf("migrate app_catalog: %w", err)
 		}
 	}
-	if err := s.seedBuiltinCatalog(); err != nil {
-		return err
-	}
+	// Idempotent column migration for existing SQLite/PostgreSQL databases.
+	_, _ = s.db.Exec(`ALTER TABLE app_catalog ADD COLUMN source TEXT NOT NULL DEFAULT 'hub'`)
 	return s.initUserLLMSchema()
 }
 
-func (s *AppStore) seedBuiltinCatalog() error {
-	nowMs := time.Now().UnixMilli()
-	for _, in := range BuiltinCatalogApps() {
-		if err := s.upsertSeedCatalogApp(in, false, nowMs); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// SyncCatalogFromDir loads declarative `mcp/*.json` definitions (from `vbot-hub/mcp`)
-// and upserts non-secret metadata into `app_catalog` without overwriting admin OAuth secrets.
+// SyncCatalogFromDir loads declarative `mcp/*.json` definitions (from external `vbot-hub/mcp`)
+// and upserts non-secret metadata into `app_catalog`:
+// - Missing directory is a no-op; malformed files are logged and skipped without blocking startup.
+// - Preserves admin online overrides (`source = 'admin'`), admin `enabled` toggles, and OAuth secrets.
+// - Invalidates live cached MCP `tools/list` sessions whenever a synced server's endpoint or headers change.
 func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 	cleanDir := strings.TrimSpace(dir)
 	if cleanDir == "" {
@@ -286,46 +163,69 @@ func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 	}
 	entries, err := os.ReadDir(cleanDir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	nowMs := time.Now().UnixMilli()
-	loaded := 0
+	synced := 0
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") || strings.HasPrefix(ent.Name(), ".") {
 			continue
 		}
 		raw, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
 		if rerr != nil {
-			return loaded, rerr
+			log.Printf("[ecosystem] hub mcp read error (%s): %v", ent.Name(), rerr)
+			continue
 		}
 		var in SaveCatalogAppInput
 		if jerr := json.Unmarshal(raw, &in); jerr != nil {
-			return loaded, fmt.Errorf("parse %s: %w", ent.Name(), jerr)
+			log.Printf("[ecosystem] skipping invalid hub mcp %s: %v", ent.Name(), jerr)
+			continue
 		}
-		if strings.TrimSpace(in.Slug) == "" || strings.TrimSpace(in.EndpointURL) == "" {
+		in.Slug = strings.TrimSpace(in.Slug)
+		in.EndpointURL = strings.TrimSpace(in.EndpointURL)
+		if in.Slug == "" || in.EndpointURL == "" {
 			continue
 		}
 		if strings.TrimSpace(in.AppID) == "" {
-			in.AppID = "hub-" + strings.TrimSpace(in.Slug)
+			in.AppID = "hub-" + in.Slug
 		}
-		if err := s.upsertSeedCatalogApp(in, true, nowMs); err != nil {
-			return loaded, err
+		changed, uerr := s.upsertHubCatalogApp(context.Background(), in, nowMs)
+		if uerr != nil {
+			return synced, uerr
 		}
-		loaded++
+		if changed {
+			synced++
+		}
 	}
-	return loaded, nil
+	return synced, nil
 }
 
-func (s *AppStore) upsertSeedCatalogApp(in SaveCatalogAppInput, updateExisting bool, nowMs int64) error {
+func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInput, nowMs int64) (bool, error) {
 	hdrs, _ := json.Marshal(in.Headers)
 	if len(hdrs) == 0 || string(hdrs) == "null" {
 		hdrs = []byte("{}")
+	}
+	hdrStr := string(hdrs)
+	tokHdr := strings.TrimSpace(in.TokenHeader)
+	if tokHdr == "" {
+		tokHdr = "Authorization"
 	}
 	prefix := "Bearer "
 	if in.TokenPrefix != nil {
 		prefix = *in.TokenPrefix
 	}
-	tokBody := in.OAuthTokenBody
+	kind := strings.TrimSpace(in.Kind)
+	if kind == "" {
+		kind = ConnKindMCPHTTP
+	}
+	authType := strings.TrimSpace(in.AuthType)
+	if authType == "" {
+		authType = "token"
+	}
+	tokBody := strings.TrimSpace(in.OAuthTokenBody)
 	if tokBody == "" {
 		tokBody = "form"
 	}
@@ -333,36 +233,132 @@ func (s *AppStore) upsertSeedCatalogApp(in SaveCatalogAppInput, updateExisting b
 	if in.Enabled != nil && !*in.Enabled {
 		enabledInt = 0
 	}
-	conflictClause := "ON CONFLICT (slug) DO NOTHING"
-	if updateExisting {
-		conflictClause = `ON CONFLICT (slug) DO UPDATE SET
-			title = EXCLUDED.title,
-			description = EXCLUDED.description,
-			kind = EXCLUDED.kind,
-			auth_type = EXCLUDED.auth_type,
-			endpoint_url = EXCLUDED.endpoint_url,
-			token_header = EXCLUDED.token_header,
-			token_prefix = EXCLUDED.token_prefix,
-			headers_json = EXCLUDED.headers_json,
-			token_hint = EXCLUDED.token_hint,
-			oauth_authorize_url = EXCLUDED.oauth_authorize_url,
-			oauth_token_url = EXCLUDED.oauth_token_url,
-			oauth_token_body = EXCLUDED.oauth_token_body,
-			oauth_scopes = EXCLUDED.oauth_scopes,
-			updated_at_ms = EXCLUDED.updated_at_ms`
-	}
-	_, err := s.db.Exec(
-		s.rebind(`INSERT INTO app_catalog (
-			app_id, slug, title, description, kind, auth_type, endpoint_url,
+	src := "hub:" + in.Slug
+
+	var oldSource, oldTitle, oldDesc, oldKind, oldAuth, oldURL, oldTokHdr, oldPrefix, oldHdrs, oldHint, oldAuthURL, oldTokURL, oldTokBody, oldScopes string
+	qerr := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT source, title, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
-			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-			oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?) `+conflictClause),
-		in.AppID, in.Slug, in.Title, in.Description, in.Kind, in.AuthType, in.EndpointURL,
-		in.TokenHeader, prefix, string(hdrs), in.TokenHint,
-		in.OAuthAuthorizeURL, in.OAuthTokenURL, tokBody, in.OAuthScopes, enabledInt, nowMs,
+			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes
+			FROM app_catalog WHERE slug = ?`),
+		in.Slug,
+	).Scan(
+		&oldSource, &oldTitle, &oldDesc, &oldKind, &oldAuth, &oldURL,
+		&oldTokHdr, &oldPrefix, &oldHdrs, &oldHint,
+		&oldAuthURL, &oldTokURL, &oldTokBody, &oldScopes,
 	)
-	return err
+
+	switch {
+	case errors.Is(qerr, sql.ErrNoRows):
+		_, ierr := s.db.ExecContext(
+			ctx,
+			s.rebind(`INSERT INTO app_catalog (
+				app_id, slug, title, description, kind, auth_type, endpoint_url,
+				token_header, token_prefix, headers_json, token_hint,
+				oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
+				oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`),
+			in.AppID, in.Slug, strings.TrimSpace(in.Title), strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
+			tokHdr, prefix, hdrStr, strings.TrimSpace(in.TokenHint),
+			strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
+			src, enabledInt, nowMs,
+		)
+		return ierr == nil, ierr
+
+	case qerr != nil:
+		return false, qerr
+
+	case !isHubCatalogSource(oldSource):
+		// Admin customized (`source = 'admin'`) — do not overwrite intranet URLs, headers, or enabled toggle.
+		return false, nil
+	}
+
+	if oldTitle == strings.TrimSpace(in.Title) &&
+		oldDesc == strings.TrimSpace(in.Description) &&
+		oldKind == kind &&
+		oldAuth == authType &&
+		oldURL == in.EndpointURL &&
+		oldTokHdr == tokHdr &&
+		oldPrefix == prefix &&
+		oldHdrs == hdrStr &&
+		oldHint == strings.TrimSpace(in.TokenHint) &&
+		oldAuthURL == strings.TrimSpace(in.OAuthAuthorizeURL) &&
+		oldTokURL == strings.TrimSpace(in.OAuthTokenURL) &&
+		oldTokBody == tokBody &&
+		oldScopes == strings.TrimSpace(in.OAuthScopes) &&
+		oldSource == src {
+		return false, nil
+	}
+
+	_, uerr := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE app_catalog SET
+			title = ?,
+			description = ?,
+			kind = ?,
+			auth_type = ?,
+			endpoint_url = ?,
+			token_header = ?,
+			token_prefix = ?,
+			headers_json = ?,
+			token_hint = ?,
+			oauth_authorize_url = ?,
+			oauth_token_url = ?,
+			oauth_token_body = ?,
+			oauth_scopes = ?,
+			source = ?,
+			updated_at_ms = ?
+			WHERE slug = ?`),
+		strings.TrimSpace(in.Title), strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
+		tokHdr, prefix, hdrStr, strings.TrimSpace(in.TokenHint),
+		strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
+		src, nowMs, in.Slug,
+	)
+	if uerr != nil {
+		return false, uerr
+	}
+	if oldURL != in.EndpointURL || oldHdrs != hdrStr || oldTokHdr != tokHdr || oldPrefix != prefix {
+		s.invalidateCatalogConnections(ctx, in.Slug, oldURL, in.EndpointURL, hdrStr)
+	}
+	return true, nil
+}
+
+// invalidateCatalogConnections clears cached MCP `tools/list` sessions for `slug` (matching `bot-lite` `InvalidateServer`)
+// and propagates catalog URL/header updates to existing connections that did not use a custom URL override.
+func (s *AppStore) invalidateCatalogConnections(ctx context.Context, slug, oldURL, newURL, newHeadersJSON string) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind(`SELECT connection_id, endpoint_url FROM app_connections WHERE LOWER(slug) = LOWER(?)`),
+		slug,
+	)
+	if err != nil {
+		return
+	}
+	type connRef struct {
+		id  string
+		url string
+	}
+	var refs []connRef
+	for rows.Next() {
+		var r connRef
+		if rows.Scan(&r.id, &r.url) == nil {
+			refs = append(refs, r)
+		}
+	}
+	rows.Close()
+
+	nowMs := time.Now().UnixMilli()
+	for _, r := range refs {
+		if oldURL != "" && newURL != "" && r.url == oldURL {
+			_, _ = s.db.ExecContext(
+				ctx,
+				s.rebind(`UPDATE app_connections SET endpoint_url = ?, headers_json = ?, updated_at_ms = ? WHERE connection_id = ?`),
+				newURL, newHeadersJSON, nowMs, r.id,
+			)
+		}
+		s.invalidateSession(r.id)
+	}
 }
 
 func (s *AppStore) SetOnAppConnected(fn func(ctx context.Context, caller tenant.Principal, slug, connectionID string)) {
@@ -390,7 +386,7 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 	q := `SELECT app_id, slug, title, description, kind, auth_type, endpoint_url,
 		token_header, token_prefix, headers_json, token_hint,
 		oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-		oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
+		oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
 		FROM app_catalog`
 	if !includeDisabled {
 		q += ` WHERE enabled = 1`
@@ -420,7 +416,7 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 		s.rebind(`SELECT app_id, slug, title, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
 			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-			oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
+			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
 			FROM app_catalog WHERE LOWER(app_id) = ? OR LOWER(slug) = ? OR LOWER(title) = ? LIMIT 1`),
 		clean, clean, clean,
 	)
@@ -439,7 +435,7 @@ func scanCatalogRow(r interface{ Scan(...any) error }) (CatalogApp, error) {
 		&a.AppID, &a.Slug, &a.Title, &a.Description, &a.Kind, &a.AuthType, &a.EndpointURL,
 		&a.TokenHeader, &a.TokenPrefix, &hdrRaw, &a.TokenHint,
 		&a.OAuthAuthorizeURL, &a.OAuthTokenURL, &a.OAuthTokenBody, &a.OAuthScopes,
-		&a.OAuthClientID, &a.oauthClientSecretCipher, &enInt, &a.UpdatedAtMs,
+		&a.OAuthClientID, &a.oauthClientSecretCipher, &a.Source, &enInt, &a.UpdatedAtMs,
 	)
 	if err != nil {
 		return CatalogApp{}, err
@@ -540,8 +536,8 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 			app_id, slug, title, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
 			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
-			oauth_client_id, oauth_client_secret_cipher, enabled, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin', ?, ?)
 		ON CONFLICT (slug) DO UPDATE SET
 			title = EXCLUDED.title,
 			description = EXCLUDED.description,
@@ -558,6 +554,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 			oauth_scopes = EXCLUDED.oauth_scopes,
 			oauth_client_id = EXCLUDED.oauth_client_id,
 			oauth_client_secret_cipher = EXCLUDED.oauth_client_secret_cipher,
+			source = 'admin',
 			enabled = EXCLUDED.enabled,
 			updated_at_ms = EXCLUDED.updated_at_ms`),
 		appID, slug, title, strings.TrimSpace(in.Description), kind, authType, endpoint,
@@ -567,6 +564,15 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	)
 	if err != nil {
 		return CatalogApp{}, err
+	}
+	if cur.AppID != "" {
+		curHdrJSON, _ := json.Marshal(cur.Headers)
+		if len(curHdrJSON) == 0 || string(curHdrJSON) == "null" {
+			curHdrJSON = []byte("{}")
+		}
+		if cur.EndpointURL != endpoint || string(curHdrJSON) != string(hdrJSON) || cur.TokenHeader != tokHdr || cur.TokenPrefix != tokPrefix {
+			s.invalidateCatalogConnections(ctx, slug, cur.EndpointURL, endpoint, string(hdrJSON))
+		}
 	}
 	return s.GetCatalogApp(ctx, slug)
 }

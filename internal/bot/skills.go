@@ -14,6 +14,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -62,6 +65,7 @@ type SaveSkillInput struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Body        string `json:"body"`
+	Text        string `json:"text,omitempty"` // optional full SKILL.md (`---` YAML frontmatter + body)
 	Enabled     *bool  `json:"enabled,omitempty"`
 	Source      string `json:"source,omitempty"`
 }
@@ -127,56 +131,6 @@ func ParseSkillMarkdown(text string) (string, string, string, error) {
 	return ValidateSkill(name, desc, after)
 }
 
-func defaultSeededPublicSkills() []SaveSkillInput {
-	return []SaveSkillInput{
-		{
-			Name:        "assistant-getting-started",
-			Description: "首席助理首次接待引导：梳理日常办公偏好、常驻 K8s Coder 工作区与长期记忆约定",
-			Body:        "1. 用简短两三句话了解用户当前负责的核心项目、日常协作工具（飞书/Plane/GitHub/Gitea/K8s Coder）与汇报偏好。\n2. 将稳定的全局背景通过抽屉或 `memory_save` 沉淀为长期记忆，不要一次性连珠炮发问。\n3. 日常办公处理在用户专属轻办公云电脑中闭环；若涉及跨模块代码修改或仓库构建，建议委派「SWE 工程师」或直接派发至用户常驻 K8s Coder 工作区（`vcoder_task_dispatch`）。",
-		},
-		{
-			Name:        "swe-onboarding",
-			Description: "SWE 工程师与 VCoder Cloud 作业规范：唤醒个人常驻 K8s Coder 工作区、隔离 Git Worktree 编码并提审 PR",
-			Body:        "1. 若尚未授权 K8s Coder 应用，先调用 `app_connect(app=\"coder\")` 或 `app_grant(app=\"coder\")` 请用户授权个人 Coder 令牌。\n2. 调用 `coder_workspaces_list` 确认用户常驻 Coder 主工作区与仓库路径（如 `workspace/my-repo`），严禁新建或销毁 Coder Workspace。\n3. 调用 `vcoder_task_dispatch` 将编码与测试任务派发给 `vcoder-cloud`（自动按需唤醒休眠工作区并在 `~/.vcoder/worktrees/<repo>-<task_id>` 隔离执行，绝不污染主开发目录），随后调用 `wait_for(event=\"vcoder_task\", process_id=task_id)` 零占用挂起等待完成。\n4. 任务完成后汇总测试结果、PR 提案与 Coder Web IDE / VS Code 深链交付用户审阅。",
-		},
-		{
-			Name:        "codereview-onboarding",
-			Description: "代码评审员作业规范：只读拉取 PR Diff、按 P0/P1 分层定位文件行号并跟进历史评审线程",
-			Body:        "1. 使用 `repo_list` / `pr_list` 定位待审 PR，调用 `pr_fetch` 获取元数据、Diff 及上一轮未关闭评审线程。\n2. 严禁修改仓库代码；聚焦并发竞态、越权漏洞、边界条件与回归测试缺口，按 P0/P1 给出精确文件与行号。\n3. 二次复审时，若上一轮指出的问题已修复，调用 `pr_resolve_thread` 收口对应评审线程，再通过 `pr_comment` 提交结论。",
-		},
-		{
-			Name:        "plane-onboarding",
-			Description: "Plane 项目协同规范：查询项目周期与工作项，写操作前说明变更范围并等待用户批准",
-			Body:        "1. 若尚未连接或授权 Plane 应用，先向用户说明原因并调用 `app_connect` 或 `app_grant`。\n2. 先用只读工具拉取 workspace、project 与 state 字典，再整理状态汇总或排期建议。\n3. 创建或批量更新工作项前，先用简洁表格列出拟变更项，获批后再执行写操作。",
-		},
-		{
-			Name:        "feishu-onboarding",
-			Description: "飞书外勤管家引导：协助扫码/填写应用凭据、完成配对码绑定并合理使用外出免打扰模式",
-			Body:        "1. 若用户尚未配置飞书应用，调用 `request_feishu_connect` 引导扫码一键创建或填写凭据。\n2. 连接完成后调用 `request_feishu_pair_code` 生成一次性配对码绑定私聊账号。\n3. 用户离开电脑时可调用 `set_away(away=true)` 开启外出推送；回到桌面发消息会自动关闭外出模式。",
-		},
-		{
-			Name:        "playtest-onboarding",
-			Description: "浏览器走查与验收规范：用 browser_* 快照驱动页面验证，遇登录或验证码立即请求人工接管",
-			Body:        "1. 使用 `browser_open` 与 `browser_snapshot` 获取可交互元素编号（`[e1]`），配合 `browser_click` / `browser_type` / `browser_upload` / `browser_tabs` 完成端到端走查。\n2. 关键步骤调用 `browser_screenshot` 留存证据，并通过 `deliver_file` 交付验收报告。\n3. 一旦遇到 SSO 登录框、双因素认证或任何 CAPTCHA 人机验证，严禁尝试绕过，立即调用 `request_takeover` 请用户接管桌面。",
-		},
-		{
-			Name:        "committer-onboarding",
-			Description: "代码提审与发布把关规范：核查变更范围、敏感路径、版本号与发版检查单",
-			Body:        "1. 核查待合入分支的工作树状态、CI 单测结果以及是否触碰 `.github/workflows`、密钥或生产配置。\n2. 生成清晰的变更影响面说明与回滚预案，所有远端写操作必须经用户审批确认。",
-		},
-		{
-			Name:        "write-skill",
-			Description: "沉淀可复用技能 SOP 的编写规范：何时以及如何用 skill_save 为用户保存高质量技能",
-			Body:        "1. 当你与用户共同跑通了一套可复用的多步流程（如特定仓库发版检查、周报汇总口径、特定环境排障步骤），可提议用 `skill_save` 沉淀为技能。\n2. `name` 使用小写英文与连字符（如 `weekly-release-check`），`description` 用一句话写明触发时机，`body` 只写可复用步骤与约束，严禁写入任何 Token、密码或内网密钥。",
-		},
-		{
-			Name:        "export-bot-template",
-			Description: "导出分享岗位包（bot_export）前的脱敏自检清单：剔除隐私记忆、精选通用技能",
-			Body:        "1. 调用 `bot_export` 生成分享草稿前，逐条检查长期记忆与自建技能：剔除包含人名、仓库私有路径、内部域名或任何凭据的条目。\n2. 仅保留普适的工作方法论记忆与本岗位实际用到的自建技能，可指定一篇入门技能作为 `getting_started`。",
-		},
-	}
-}
-
 func (s *SQLStore) initSkillsAndMarketSchema() error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS bot_skills (
@@ -210,32 +164,87 @@ func (s *SQLStore) initSkillsAndMarketSchema() error {
 			return err
 		}
 	}
-	if err := s.seedPublicSkills(); err != nil {
-		return err
-	}
 	return s.initMarketShareSchema()
 }
 
-func (s *SQLStore) seedPublicSkills() error {
+// SyncPublicSkillsFromDir loads declarative `skills/*.md` definitions (from `vbot-hub/skills`) into `bot_skills`.
+// Following `bot-lite` (`SeedPublicSkills` & `skills.LoadSeeds`):
+// - Missing directory is a no-op; malformed individual `.md` files are logged and skipped without blocking startup.
+// - Updates `description`/`body`/`sha256` when `source` is `hub:*` or `seed:*` and content changed, preserving admin `enabled` toggle.
+// - Never overwrites public skills edited or created online by admins (`source = 'admin'`).
+func (s *SQLStore) SyncPublicSkillsFromDir(ctx context.Context, dir string) (int, error) {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
 	nowMs := time.Now().UnixMilli()
-	for _, item := range defaultSeededPublicSkills() {
-		name, desc, body, err := ValidateSkill(item.Name, item.Description, item.Body)
-		if err != nil {
+	synced := 0
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		rawBytes, rerr := os.ReadFile(filepath.Join(cleanDir, ent.Name()))
+		if rerr != nil {
+			log.Printf("[bot] hub skill read error (%s): %v", ent.Name(), rerr)
+			continue
+		}
+		name, desc, body, perr := ParseSkillMarkdown(string(rawBytes))
+		if perr != nil {
+			log.Printf("[bot] skipping invalid hub skill %s: %v", ent.Name(), perr)
 			continue
 		}
 		sum := SkillSHA256(name, desc, body)
+		src := "hub:" + strings.TrimSuffix(ent.Name(), ".md")
 		id := "sk_pub_" + name
-		_, err = s.db.Exec(
-			s.rebind(`INSERT INTO bot_skills (skill_id, scope, org_id, user_id, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms)
-				VALUES (?, 'public', '', '', ?, ?, ?, ?, 1, 'seed:builtin', ?, ?)
-				ON CONFLICT (scope, org_id, user_id, name) DO NOTHING`),
-			id, name, desc, body, sum, nowMs, nowMs,
-		)
-		if err != nil {
-			return err
+
+		var curID, curSource, curSHA string
+		qerr := s.db.QueryRowContext(
+			ctx,
+			s.rebind(`SELECT skill_id, source, sha256 FROM bot_skills WHERE scope = 'public' AND name = ?`),
+			name,
+		).Scan(&curID, &curSource, &curSHA)
+
+		switch {
+		case errors.Is(qerr, sql.ErrNoRows):
+			_, ierr := s.db.ExecContext(
+				ctx,
+				s.rebind(`INSERT INTO bot_skills (skill_id, scope, org_id, user_id, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms)
+					VALUES (?, 'public', '', '', ?, ?, ?, ?, 1, ?, ?, ?)`),
+				id, name, desc, body, sum, src, nowMs, nowMs,
+			)
+			if ierr != nil {
+				return synced, ierr
+			}
+			synced++
+
+		case qerr != nil:
+			return synced, qerr
+
+		case !isHubOrSeedSource(curSource):
+			// Admin edited (`source = 'admin'`) — preserve online customizations.
+			continue
+
+		case curSHA != sum || curSource != src:
+			_, uerr := s.db.ExecContext(
+				ctx,
+				s.rebind(`UPDATE bot_skills SET description = ?, body = ?, sha256 = ?, source = ?, updated_at_ms = ?
+					WHERE skill_id = ?`),
+				desc, body, sum, src, nowMs, curID,
+			)
+			if uerr != nil {
+				return synced, uerr
+			}
+			synced++
 		}
 	}
-	return nil
+	return synced, nil
 }
 
 func (s *SQLStore) ListVisibleSkills(ctx context.Context, caller tenant.Principal, botID string, includeBody bool) ([]Skill, error) {
@@ -494,7 +503,15 @@ func (s *SQLStore) ListPublicSkillsAdmin(ctx context.Context) ([]Skill, error) {
 }
 
 func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) (Skill, error) {
-	name, desc, body, err := ValidateSkill(in.Name, in.Description, in.Body)
+	var (
+		name, desc, body string
+		err              error
+	)
+	if strings.TrimSpace(in.Text) != "" {
+		name, desc, body, err = ParseSkillMarkdown(in.Text)
+	} else {
+		name, desc, body, err = ValidateSkill(in.Name, in.Description, in.Body)
+	}
 	if err != nil {
 		return Skill{}, err
 	}
@@ -517,6 +534,7 @@ func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) 
 				body = EXCLUDED.body,
 				sha256 = EXCLUDED.sha256,
 				enabled = EXCLUDED.enabled,
+				source = 'admin',
 				updated_at_ms = EXCLUDED.updated_at_ms`),
 		id, name, desc, body, sum, enInt, nowMs, nowMs,
 	)

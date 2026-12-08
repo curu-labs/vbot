@@ -151,6 +151,7 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
 	cp.SetVault(ecosystem.NewVault("m5-test-vault-key"))
 	cp.AllowPrivateEndpoints = true
+	cp.HubDir = resolveTestHubDir(t)
 
 	srv := httptest.NewServer(cp.Handler())
 	defer srv.Close()

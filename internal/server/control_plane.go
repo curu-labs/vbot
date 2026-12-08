@@ -56,6 +56,7 @@ type ControlPlane struct {
 	VCoderCloudURL        string
 	VCoderServiceToken    string
 	TrustedCoderURL       string
+	HubDir                string
 	HubMCPDir             string
 	FeishuHTTPClient      *http.Client
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
@@ -66,6 +67,10 @@ type ControlPlane struct {
 	botsMu                sync.Mutex
 	appsMu                sync.Mutex
 	subsysMu              sync.Mutex
+	hubMu                 sync.Mutex
+	hubSyncedOnce         bool
+	hubLastDigest         string
+	hubStatus             HubSyncStatus
 	DevSSO                bool
 	AdminUsers            []string
 	AllowedOrigins        []string
@@ -604,6 +609,7 @@ func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 
 func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError) {
 	cp.bindSandboxStore()
+	cp.ensureHubSyncedOnce(ctx)
 	if apps := cp.ensureAppStore(); apps != nil && method != "auth.whoami" && apps.IsUserDisabled(ctx, caller) {
 		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "账号已被管理员禁用"}
 	}

@@ -244,6 +244,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	cp.SetVault(ecosystem.NewVault("unit-test-master-secret-2026"))
 	cp.AllowPrivateEndpoints = true // allow local httptest servers
 	cp.RunnerExec = runnerMock
+	cp.HubDir = resolveTestHubDir(t)
 
 	httpSrv := httptest.NewServer(cp.Handler())
 	defer httpSrv.Close()

@@ -89,7 +89,9 @@ func main() {
 	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788)")
 	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between bot-controld and vcoder-cloudd")
 	trustedCoderURL := flag.String("coder-url", "", "Trusted cluster K8s Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
-	hubMCPDir := flag.String("hub-mcp-dir", "", "Optional directory of declarative MCP/app JSON definitions (e.g. ../vbot-hub/mcp)")
+	hubDir := flag.String("hub-dir", "", "Optional external vbot-hub root directory containing bots/, skills/, mcp/ (hot-reloaded at runtime)")
+	hubMCPDir := flag.String("hub-mcp-dir", "", "Optional legacy directory override for declarative MCP/app JSON definitions")
+	hubSyncInterval := flag.Duration("hub-sync-interval", 30*time.Second, "Hot-reload polling interval for external vbot-hub directory changes (0 to disable polling)")
 	flag.Parse()
 
 	explicit := make(map[string]bool)
@@ -118,6 +120,20 @@ func main() {
 			if v == "1" || v == "true" || v == "yes" {
 				*dst = true
 				return
+			}
+		}
+	}
+
+	applyEnvDuration := func(flagName string, dst *time.Duration, keys ...string) {
+		if explicit[flagName] {
+			return
+		}
+		for _, k := range keys {
+			if raw := strings.TrimSpace(getenv(k)); raw != "" {
+				if d, err := time.ParseDuration(raw); err == nil {
+					*dst = d
+					return
+				}
 			}
 		}
 	}
@@ -168,7 +184,9 @@ func main() {
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
 	applyEnvString("vcoder-service-token", vcoderServiceToken, "VCODER_SERVICE_TOKEN")
 	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL", "VCODER_CODER_URL")
+	applyEnvString("hub-dir", hubDir, "VBOT_HUB_DIR")
 	applyEnvString("hub-mcp-dir", hubMCPDir, "VBOT_HUB_MCP_DIR")
+	applyEnvDuration("hub-sync-interval", hubSyncInterval, "VBOT_HUB_SYNC_INTERVAL")
 	applyEnvBool("allow-private-mcp", allowPrivateMCP, "VCODER_ALLOW_PRIVATE_MCP")
 
 	appCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -370,7 +388,9 @@ func main() {
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)
 	cp.TrustedCoderURL = strings.TrimSpace(*trustedCoderURL)
+	cp.HubDir = strings.TrimSpace(*hubDir)
 	cp.HubMCPDir = strings.TrimSpace(*hubMCPDir)
+	cp.StartHubSync(appCtx, *hubSyncInterval)
 	cp.StartScheduler(appCtx, 15*time.Second)
 
 	if *pgDSN == "" && *dbPath == ":memory:" {

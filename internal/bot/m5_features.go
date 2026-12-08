@@ -93,6 +93,7 @@ type BotSpecPackage struct {
 	Name           string           `json:"name"`
 	Avatar         string           `json:"avatar,omitempty"`
 	Role           string           `json:"role,omitempty"`
+	DefaultPrimary bool             `json:"default_primary,omitempty"`
 	Description    string           `json:"description"`
 	Instructions   string           `json:"instructions"`
 	GettingStarted string           `json:"getting_started,omitempty"`

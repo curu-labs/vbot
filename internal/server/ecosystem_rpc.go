@@ -42,9 +42,6 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 		return nil
 	}
 	s.SetTrustedCoderURL(cp.TrustedCoderURL)
-	if strings.TrimSpace(cp.HubMCPDir) != "" {
-		_, _ = s.SyncCatalogFromDir(cp.HubMCPDir)
-	}
 
 	cp.appsMu.Lock()
 	if cp.Apps == nil {

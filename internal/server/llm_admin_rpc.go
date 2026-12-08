@@ -158,7 +158,15 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			"catalog_apps":  catalog,
 			"public_skills": pubSkills,
 			"market":        market,
+			"hub_status":    cp.GetHubSyncStatus(),
 		}, nil, true
+
+	case "admin.hub.status":
+		return cp.GetHubSyncStatus(), nil, true
+
+	case "admin.hub.sync":
+		st, _ := cp.SyncHub(ctx, true)
+		return st, nil, true
 
 	case "admin.users.update":
 		if apps == nil {

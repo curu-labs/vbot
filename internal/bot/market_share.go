@@ -107,45 +107,6 @@ func (s *SQLStore) initMarketShareSchema() error {
 			return err
 		}
 	}
-	return s.seedBuiltinMarketTemplates()
-}
-
-func (s *SQLStore) seedBuiltinMarketTemplates() error {
-	nowMs := time.Now().UnixMilli()
-	for _, tpl := range OfficialTemplates() {
-		pkg := BotSpecPackage{
-			Format:         BotSpecFormatGrok1,
-			Name:           tpl.Name,
-			Avatar:         tpl.Avatar,
-			Role:           tpl.Role,
-			Description:    tpl.Tagline,
-			Instructions:   tpl.Instructions,
-			ToolsAllowlist: nonNilStrings(tpl.ToolsAllowlist),
-			RequireRules:   nonNilStrings(tpl.RequireRules),
-			AllowRules:     nonNilStrings(tpl.AllowRules),
-			Skills:         []BotSpecSkill{},
-			Routines:       []BotSpecRoutine{},
-			Plugins:        []any{},
-			Memories:       []string{},
-		}
-		if tpl.SuggestedSchedule != "" {
-			pkg.Routines = append(pkg.Routines, BotSpecRoutine{
-				Name:     "建议例行巡检",
-				CronExpr: tpl.SuggestedSchedule,
-				Prompt:   "请按岗位职责执行例行检查；若无异常调用 no_update 静默结束。",
-			})
-		}
-		raw, _ := json.Marshal(pkg)
-		_, err := s.db.Exec(
-			s.rebind(`INSERT INTO bot_market_templates (template_id, name, avatar, role, tagline, payload_json, source, enabled, created_by, updated_at_ms)
-				VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'system', ?)
-				ON CONFLICT (template_id) DO NOTHING`),
-			"builtin-"+tpl.TemplateID, tpl.Name, tpl.Avatar, tpl.Role, tpl.Tagline, string(raw), "seed:"+tpl.TemplateID, nowMs,
-		)
-		if err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -319,7 +280,7 @@ func (s *SQLStore) ListMarketTemplates(ctx context.Context, includeDisabled bool
 	if !includeDisabled {
 		q += ` WHERE enabled = 1`
 	}
-	q += ` ORDER BY CASE WHEN source LIKE 'seed:%' THEN 0 ELSE 1 END, updated_at_ms DESC`
+	q += ` ORDER BY CASE WHEN source LIKE 'hub:%' OR source LIKE 'seed:%' THEN 0 ELSE 1 END, template_id ASC, updated_at_ms DESC`
 
 	rows, err := s.db.QueryContext(ctx, s.rebind(q))
 	if err != nil {
@@ -346,6 +307,15 @@ func (s *SQLStore) ListMarketTemplates(ctx context.Context, includeDisabled bool
 }
 
 func (s *SQLStore) GetMarketTemplate(ctx context.Context, templateID string) (MarketTemplate, error) {
+	cleanID := strings.TrimSpace(templateID)
+	item, err := s.getMarketTemplateExact(ctx, cleanID)
+	if errors.Is(err, ErrMarketTemplateNotFound) && cleanID != "" && !strings.HasPrefix(cleanID, "builtin-") {
+		return s.getMarketTemplateExact(ctx, "builtin-"+cleanID)
+	}
+	return item, err
+}
+
+func (s *SQLStore) getMarketTemplateExact(ctx context.Context, templateID string) (MarketTemplate, error) {
 	var item MarketTemplate
 	var payload string
 	var enInt int
@@ -353,7 +323,7 @@ func (s *SQLStore) GetMarketTemplate(ctx context.Context, templateID string) (Ma
 		ctx,
 		s.rebind(`SELECT template_id, name, avatar, role, tagline, payload_json, source, enabled, created_by, updated_at_ms
 			FROM bot_market_templates WHERE template_id = ?`),
-		strings.TrimSpace(templateID),
+		templateID,
 	).Scan(
 		&item.TemplateID, &item.Name, &item.Avatar, &item.Role, &item.Tagline,
 		&payload, &item.Source, &enInt, &item.CreatedBy, &item.UpdatedAtMs,
@@ -402,6 +372,7 @@ func (s *SQLStore) SaveMarketTemplateAdmin(ctx context.Context, templateID, tagl
 				role = EXCLUDED.role,
 				tagline = EXCLUDED.tagline,
 				payload_json = EXCLUDED.payload_json,
+				source = 'admin',
 				enabled = EXCLUDED.enabled,
 				updated_at_ms = EXCLUDED.updated_at_ms`),
 		id, validPkg.Name, validPkg.Avatar, validPkg.Role, tl, string(normalizedRaw), enInt, createdBy, nowMs,

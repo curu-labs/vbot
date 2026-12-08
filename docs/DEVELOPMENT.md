@@ -17,7 +17,7 @@
 | **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 通过 `pnpm sync:ui` 同步 `VCoder` 共享 UI，通过 `pnpm sync:runner` 同步 `vcoder-cloud` 权威 Runner |
 | **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面与云电脑伴生守护**：`bot-controld`、`provisionerd`、`vm-browserd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），不内嵌静态前端资产 |
 | **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面与权威执行引擎**：`vcoder-cloudd` + `crates/vcoder-*` | Go + Rust | 唤醒用户常驻 K8s Coder Workspace，锁定独立 Git Worktree 执行编译单测与受控提 PR |
-| **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 控制面镜像通过 `VBOT_HUB_MCP_DIR` 同步声明式 MCP 应用目录，桌面端与门户按需拉取 |
+| **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；通过外部挂载 `VBOT_HUB_DIR` 运行时动态同步与热更新入库 |
 | **`curu-labs/vbot-deploy`** | **镜像与集群编排**：多阶段 Dockerfiles、Docker Compose、K8s 清单与 Coder Terraform 自启动模块 | Docker / K8s YAML / HCL | 统一编排双层云工作区与沙箱 `NetworkPolicy` |
 | **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 权威共享对话 UI 底座（`@vcoder/shared`、`@vcoder/ui`） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
 
@@ -140,12 +140,12 @@ go build -o bin/bot-controld ./cmd/bot-controld
 go build -o bin/provisionerd ./cmd/provisionerd
 go build -o bin/vm-browserd ./cmd/vm-browserd
 
-# 3. 本地单机启动办公控制面（自动同步相邻 vbot-hub 声明式 MCP 目录）
+# 3. 本地单机启动办公控制面（外部挂载相邻 vbot-hub 声明式 bots/skills/mcp 目录并自动热更新）
 mkdir -p data
 ./bin/bot-controld \
   -addr 127.0.0.1:8787 \
   -db ./data/controld.sqlite \
-  -hub-mcp-dir ../vbot-hub/mcp \
+  -hub-dir ../vbot-hub \
   -sandbox-driver local \
   -dev-sso
 ```
