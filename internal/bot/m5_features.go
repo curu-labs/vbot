@@ -432,6 +432,7 @@ func (s *SQLStore) ExportBotSpec(ctx context.Context, caller tenant.Principal, b
 		Role:           b.Role,
 		Description:    desc,
 		Instructions:   b.Instructions,
+		GettingStarted: strings.TrimSpace(b.FirstSkill),
 		ToolsAllowlist: nonNilStrings(b.ToolsAllowlist),
 		RequireRules:   nonNilStrings(b.RequireRules),
 		AllowRules:     nonNilStrings(b.AllowRules),
@@ -485,6 +486,15 @@ func ParseBotSpecPackage(raw []byte) (BotSpecPackage, error) {
 	if err := json.Unmarshal(raw, &pkg); err != nil {
 		return BotSpecPackage{}, fmt.Errorf("invalid BotSpec JSON: %w", err)
 	}
+	if strings.TrimSpace(pkg.GettingStarted) == "" {
+		var alias struct {
+			FirstSkill string `json:"first_skill"`
+		}
+		if json.Unmarshal(raw, &alias) == nil && strings.TrimSpace(alias.FirstSkill) != "" {
+			pkg.GettingStarted = strings.TrimSpace(alias.FirstSkill)
+		}
+	}
+	pkg.GettingStarted = strings.TrimSpace(pkg.GettingStarted)
 	pkg.Name = strings.TrimSpace(pkg.Name)
 	if err := ValidateBotName(pkg.Name); err != nil {
 		return BotSpecPackage{}, err

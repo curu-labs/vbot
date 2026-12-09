@@ -104,6 +104,10 @@ func (e *Engine) SetBotHooks(h BotHooks) {
 	e.mu.Unlock()
 }
 
+func (e *Engine) DefaultProvider() llm.Provider {
+	return e.provider
+}
+
 func (e *Engine) getBotHooks() BotHooks {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -166,6 +170,44 @@ func (e *Engine) Submit(ctx context.Context, params protocol.TurnSubmitParams) (
 		})
 		return protocol.TurnSubmitResult{TurnID: turnID}, nil
 	}
+}
+
+// SubmitBootstrap launches a one-time hidden onboarding turn (`subtype = "bootstrap"`, `hidden = true`, `quiet = true`)
+// on an idle, empty session (`bot-lite` `StartBootstrap` / `StartFirstRun` parity).
+// It never enqueues onto an active turn and never runs if the user has already started chatting in the session.
+func (e *Engine) SubmitBootstrap(ctx context.Context, sessionID, hiddenPrompt string) (protocol.TurnSubmitResult, error) {
+	meta, err := e.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return protocol.TurnSubmitResult{}, err
+	}
+	if meta.TurnStatus != session.TurnIdle {
+		return protocol.TurnSubmitResult{}, session.ErrTurnNotActive
+	}
+	entries, err := e.store.ProjectActiveChain(ctx, sessionID)
+	if err != nil {
+		return protocol.TurnSubmitResult{}, err
+	}
+	if len(entries) > 0 {
+		return protocol.TurnSubmitResult{}, session.ErrTurnNotActive
+	}
+	releaseSlot, err := e.limiter.AcquireTurnSlot(tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID})
+	if err != nil {
+		return protocol.TurnSubmitResult{}, err
+	}
+	turnID := "turn_" + uuid.NewString()
+	acquired, err := e.store.TryStartTurn(ctx, sessionID, turnID)
+	if err != nil {
+		releaseSlot()
+		return protocol.TurnSubmitResult{}, err
+	}
+	if !acquired {
+		releaseSlot()
+		return protocol.TurnSubmitResult{}, session.ErrTurnNotActive
+	}
+	e.launchTurn(meta.SessionID, turnID, releaseSlot, func(turnCtx context.Context) {
+		e.startBootstrapTurn(turnCtx, meta.SessionID, turnID, hiddenPrompt)
+	})
+	return protocol.TurnSubmitResult{TurnID: turnID}, nil
 }
 
 func (e *Engine) Cancel(ctx context.Context, sessionID string) bool {
@@ -428,6 +470,40 @@ func (e *Engine) startFreshTurn(ctx context.Context, sessionID, turnID, requeste
 		EventSeq:  evt.Seq,
 		Role:      session.RoleUser,
 		Blocks:    []session.ContentBlock{{Type: "text", Text: initialPrompt}},
+	}); err != nil {
+		e.finishTurn(sessionID, turnID, session.TurnFailed, err)
+		return
+	}
+
+	e.runTurnFromIteration(ctx, sessionID, turnID, 0)
+}
+
+func (e *Engine) startBootstrapTurn(ctx context.Context, sessionID, turnID, hiddenPrompt string) {
+	rt := e.getRuntime(sessionID)
+	rt.mu.Lock()
+	rt.originPrompt = hiddenPrompt
+	rt.quietTurn = true
+	rt.concludeTurn = false
+	rt.taintedTurn = false
+	rt.mu.Unlock()
+
+	bg := context.Background()
+	entryID := "msg_boot_" + uuid.NewString()
+	evt, _ := e.store.AppendEvent(bg, sessionID, turnID, "turn_started", map[string]any{
+		"entry_id":   entryID,
+		"message_id": entryID,
+		"hidden":     true,
+		"origin":     "bootstrap",
+	})
+
+	if _, err := e.store.AppendEntry(bg, session.Entry{
+		ID:        entryID,
+		SessionID: sessionID,
+		TurnID:    turnID,
+		EventSeq:  evt.Seq,
+		Role:      session.RoleUser,
+		Subtype:   "bootstrap",
+		Blocks:    []session.ContentBlock{{Type: "text", Text: hiddenPrompt}},
 	}); err != nil {
 		e.finishTurn(sessionID, turnID, session.TurnFailed, err)
 		return

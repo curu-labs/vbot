@@ -389,8 +389,10 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 				bootIn.Name = "首席助理"
 				bootIn.Avatar = "👑"
 				bootIn.Role = "chief"
+				bootIn.FirstSkill = "assistant-getting-started"
 			}
 			if seeded, serr := cp.createBotWithPrimarySession(ctx, caller, bootIn); serr == nil {
+				_, _, _ = cp.startBotOnboarding(ctx, caller, &seeded, true, false)
 				list = []bot.Bot{seeded}
 			}
 		}
@@ -424,7 +426,42 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
 		return created, nil, true
+
+	case "bot.onboarding.start":
+		if st == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		}
+		var p struct {
+			BotID string `json:"bot_id"`
+			Skill string `json:"skill"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.BotID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
+		}
+		target, err := st.GetBot(ctx, caller, p.BotID)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		candidateSkill := strings.TrimSpace(p.Skill)
+		if candidateSkill == "" && strings.TrimSpace(target.FirstSkill) == "" {
+			candidateSkill = defaultOnboardingSkillForRole(target.Role)
+		}
+		if candidateSkill != "" {
+			if savedName, _ := st.SetFirstSkill(ctx, caller, target.BotID, candidateSkill); savedName != "" {
+				target.FirstSkill = savedName
+			}
+		}
+		started, turnID, err := cp.startBotOnboarding(ctx, caller, &target, true, true)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return map[string]any{
+			"started": started,
+			"turn_id": turnID,
+			"bot":     target,
+		}, nil, true
 
 	case "bot.update":
 		if st == nil {

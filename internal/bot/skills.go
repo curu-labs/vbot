@@ -56,6 +56,7 @@ type Skill struct {
 	Enabled     bool   `json:"enabled"`
 	Source      string `json:"source"`
 	UsedByBot   bool   `json:"used_by_bot,omitempty"`
+	UsedByCount int    `json:"used_by_count,omitempty"`
 	CreatedAtMs int64  `json:"created_at_ms"`
 	UpdatedAtMs int64  `json:"updated_at_ms"`
 }
@@ -482,8 +483,9 @@ func (s *SQLStore) DeleteUserSkill(ctx context.Context, caller tenant.Principal,
 func (s *SQLStore) ListPublicSkillsAdmin(ctx context.Context) ([]Skill, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT skill_id, scope, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms
-			FROM bot_skills WHERE scope = 'public' ORDER BY name ASC`),
+		s.rebind(`SELECT s.skill_id, s.scope, s.name, s.description, s.body, s.sha256, s.enabled, s.source, s.created_at_ms, s.updated_at_ms,
+			COALESCE((SELECT COUNT(*) FROM bot_skill_uses u WHERE u.skill_id = s.skill_id), 0) AS used_by_count
+			FROM bot_skills s WHERE s.scope = 'public' ORDER BY s.name ASC`),
 	)
 	if err != nil {
 		return nil, err
@@ -493,7 +495,7 @@ func (s *SQLStore) ListPublicSkillsAdmin(ctx context.Context) ([]Skill, error) {
 	for rows.Next() {
 		var sk Skill
 		var enInt int
-		if err := rows.Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &enInt, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs); err != nil {
+		if err := rows.Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &enInt, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs, &sk.UsedByCount); err != nil {
 			return nil, err
 		}
 		sk.Enabled = enInt != 0
@@ -547,6 +549,37 @@ func (s *SQLStore) SavePublicSkillAdmin(ctx context.Context, in SaveSkillInput) 
 		ctx,
 		s.rebind(`SELECT skill_id, scope, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms FROM bot_skills WHERE scope = 'public' AND name = ?`),
 		name,
+	).Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &gotEn, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs)
+	sk.Enabled = gotEn != 0
+	return sk, err
+}
+
+func (s *SQLStore) TogglePublicSkillAdmin(ctx context.Context, skillIDOrName string, enabled bool) (Skill, error) {
+	clean := strings.TrimSpace(skillIDOrName)
+	if clean == "" {
+		return Skill{}, ErrSkillNotFound
+	}
+	enInt := 0
+	if enabled {
+		enInt = 1
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bot_skills SET enabled = ?, updated_at_ms = ? WHERE scope = 'public' AND (skill_id = ? OR name = ?)`),
+		enInt, time.Now().UnixMilli(), clean, clean,
+	)
+	if err != nil {
+		return Skill{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Skill{}, ErrSkillNotFound
+	}
+	var sk Skill
+	var gotEn int
+	err = s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT skill_id, scope, name, description, body, sha256, enabled, source, created_at_ms, updated_at_ms FROM bot_skills WHERE scope = 'public' AND (skill_id = ? OR name = ?) LIMIT 1`),
+		clean, clean,
 	).Scan(&sk.SkillID, &sk.Scope, &sk.Name, &sk.Description, &sk.Body, &sk.SHA256, &gotEn, &sk.Source, &sk.CreatedAtMs, &sk.UpdatedAtMs)
 	sk.Enabled = gotEn != 0
 	return sk, err

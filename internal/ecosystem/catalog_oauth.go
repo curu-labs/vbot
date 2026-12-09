@@ -51,6 +51,7 @@ type CatalogApp struct {
 	SupportsDeviceFlow bool              `json:"supports_device_flow,omitempty"`
 	Source             string            `json:"source,omitempty"`
 	Enabled            bool              `json:"enabled"`
+	ConnectionCount    int               `json:"connection_count,omitempty"`
 	UpdatedAtMs        int64             `json:"updated_at_ms"`
 	Connected          *AppConnection    `json:"connected,omitempty"`
 
@@ -406,7 +407,27 @@ func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]Cat
 		}
 		out = append(out, app)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if includeDisabled && len(out) > 0 {
+		cRows, cerr := s.db.QueryContext(ctx, `SELECT LOWER(slug), COUNT(*) FROM app_connections GROUP BY LOWER(slug)`)
+		if cerr == nil {
+			counts := make(map[string]int)
+			for cRows.Next() {
+				var sl string
+				var cnt int
+				if cRows.Scan(&sl, &cnt) == nil {
+					counts[sl] = cnt
+				}
+			}
+			cRows.Close()
+			for i := range out {
+				out[i].ConnectionCount = counts[strings.ToLower(out[i].Slug)]
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogApp, error) {
@@ -575,6 +596,25 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		}
 	}
 	return s.GetCatalogApp(ctx, slug)
+}
+
+func (s *AppStore) ToggleCatalogAppAdmin(ctx context.Context, idOrSlug string, enabled bool) (CatalogApp, error) {
+	cur, err := s.GetCatalogApp(ctx, idOrSlug)
+	if err != nil {
+		return CatalogApp{}, err
+	}
+	enInt := 0
+	if enabled {
+		enInt = 1
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE app_catalog SET enabled = ?, updated_at_ms = ? WHERE app_id = ?`),
+		enInt, time.Now().UnixMilli(), cur.AppID,
+	); err != nil {
+		return CatalogApp{}, err
+	}
+	return s.GetCatalogApp(ctx, cur.Slug)
 }
 
 func (s *AppStore) DeleteCatalogAppAdmin(ctx context.Context, idOrSlug string) error {

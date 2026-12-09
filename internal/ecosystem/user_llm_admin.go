@@ -46,6 +46,7 @@ type AdminUserSummary struct {
 	OrgID        string `json:"org_id"`
 	UserID       string `json:"user_id"`
 	BotCount     int    `json:"bot_count"`
+	SessionCount int    `json:"session_count"`
 	Disabled     bool   `json:"disabled"`
 	IsAdmin      bool   `json:"is_admin"`
 	HasBYOK      bool   `json:"has_byok"`
@@ -351,6 +352,7 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 		ctx,
 		s.rebind(`SELECT u.org_id, u.user_id,
 			COALESCE((SELECT COUNT(*) FROM bots b WHERE b.org_id = u.org_id AND b.user_id = u.user_id), 0) AS bot_count,
+			COALESCE((SELECT COUNT(*) FROM sessions se WHERE se.org_id = u.org_id AND se.user_id = u.user_id AND se.is_sidechain = 0), 0) AS session_count,
 			COALESCE(ac.disabled, 0),
 			COALESCE(ac.is_admin, 0),
 			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END,
@@ -359,6 +361,8 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 		FROM (
 			SELECT org_id, user_id, MAX(updated_at_ms) AS GREATEST_TS FROM (
 				SELECT org_id, user_id, updated_at_ms FROM bots
+				UNION ALL
+				SELECT org_id, user_id, created_at_ms AS updated_at_ms FROM sessions
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM user_llm_configs
 				UNION ALL
@@ -379,7 +383,7 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 		var item AdminUserSummary
 		var disInt, admInt, byokInt int
 		if err := rows.Scan(
-			&item.OrgID, &item.UserID, &item.BotCount,
+			&item.OrgID, &item.UserID, &item.BotCount, &item.SessionCount,
 			&disInt, &admInt, &byokInt, &item.DefaultModel, &item.UpdatedAtMs,
 		); err != nil {
 			return nil, err
@@ -390,4 +394,23 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (s *AppStore) DeleteTenantUserData(ctx context.Context, orgID, userID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`DELETE FROM bot_app_grants WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM app_connections WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM user_llm_configs WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM user_admin_controls WHERE org_id = ? AND user_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, s.rebind(q), orgID, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

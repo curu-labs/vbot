@@ -80,6 +80,12 @@ type Provider interface {
 	StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error)
 }
 
+// ConfiguredProvider is implemented by real HTTP LLM providers so control-plane onboarding
+// can detect whether a platform gateway credential is configured before firing a bootstrap turn.
+type ConfiguredProvider interface {
+	IsConfigured() bool
+}
+
 // ── Anthropic Messages SSE Streaming Provider ────────────────────────────────
 
 type AnthropicProvider struct {
@@ -105,6 +111,10 @@ func NewAnthropicProvider(baseURL, apiKey string) *AnthropicProvider {
 		APIKey:  apiKey,
 		Client:  http.DefaultClient,
 	}
+}
+
+func (p *AnthropicProvider) IsConfigured() bool {
+	return p != nil && strings.TrimSpace(p.APIKey) != ""
 }
 
 // SanitizeEntriesForModel repairs any dangling `tool_use` blocks left behind by a mid-turn crash,
@@ -434,6 +444,10 @@ func NewOpenAICompatibleProvider(baseURL, apiKey string) *OpenAICompatibleProvid
 		APIKey:  apiKey,
 		Client:  http.DefaultClient,
 	}
+}
+
+func (p *OpenAICompatibleProvider) IsConfigured() bool {
+	return p != nil && strings.TrimSpace(p.APIKey) != ""
 }
 
 func (p *OpenAICompatibleProvider) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCallbacks) (StreamResult, error) {

@@ -27,6 +27,7 @@ type BotTemplate struct {
 	RequireRules      []string `json:"require_rules"`
 	AllowRules        []string `json:"allow_rules"`
 	DefaultPrimary    bool     `json:"default_primary"`
+	GettingStarted    string   `json:"getting_started,omitempty"`
 	SuggestedSchedule string   `json:"suggested_schedule,omitempty"`
 }
 
@@ -58,6 +59,7 @@ func MarketTemplateToBotTemplate(item MarketTemplate) BotTemplate {
 		RequireRules:      item.Package.RequireRules,
 		AllowRules:        item.Package.AllowRules,
 		DefaultPrimary:    item.Package.DefaultPrimary || id == "chief-assistant",
+		GettingStarted:    strings.TrimSpace(item.Package.GettingStarted),
 		SuggestedSchedule: sched,
 	}
 }

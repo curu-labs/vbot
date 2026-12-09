@@ -54,6 +54,11 @@ func (cp *ControlPlane) importBotPackage(
 			st.RecordSkillUse(ctx, created.BotID, savedSk.SkillID)
 		}
 	}
+	if gs := strings.TrimSpace(pkg.GettingStarted); gs != "" {
+		if savedGS, _ := st.SetFirstSkill(ctx, caller, created.BotID, gs); savedGS != "" {
+			created.FirstSkill = savedGS
+		}
+	}
 	disabled := false
 	for _, r := range pkg.Routines {
 		if strings.TrimSpace(r.Prompt) == "" {
@@ -68,6 +73,7 @@ func (cp *ControlPlane) importBotPackage(
 			Enabled:         &disabled,
 		}, time.Now())
 	}
+	_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
 	return created, nil
 }
 
@@ -222,6 +228,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 		if cerr != nil {
 			return true, "", true, false, false, cerr
 		}
+		_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
 		_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "bot_created", map[string]any{
 			"bot_id": created.BotID,
 			"name":   created.Name,

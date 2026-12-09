@@ -383,6 +383,25 @@ func (s *SQLStore) SaveMarketTemplateAdmin(ctx context.Context, templateID, tagl
 	return s.GetMarketTemplate(ctx, id)
 }
 
+func (s *SQLStore) ToggleMarketTemplateAdmin(ctx context.Context, templateID string, enabled bool) (MarketTemplate, error) {
+	cur, err := s.GetMarketTemplate(ctx, templateID)
+	if err != nil {
+		return MarketTemplate{}, err
+	}
+	enInt := 0
+	if enabled {
+		enInt = 1
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bot_market_templates SET enabled = ?, updated_at_ms = ? WHERE template_id = ?`),
+		enInt, time.Now().UnixMilli(), cur.TemplateID,
+	); err != nil {
+		return MarketTemplate{}, err
+	}
+	return s.GetMarketTemplate(ctx, cur.TemplateID)
+}
+
 func (s *SQLStore) DeleteMarketTemplateAdmin(ctx context.Context, templateID string) error {
 	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM bot_market_templates WHERE template_id = ?`), strings.TrimSpace(templateID))
 	return err

@@ -62,6 +62,7 @@ type ControlPlane struct {
 	BrowserExecutor       func(ctx context.Context, runnerID, op string, rawArgs json.RawMessage) (string, error)
 	RunnerExec            gitforge.RunnerToolExecutor
 	AllowPrivateEndpoints bool
+	EnableAutoOnboarding  bool
 	vault                 *ecosystem.Vault
 	vaultMu               sync.RWMutex
 	botsMu                sync.Mutex
@@ -949,6 +950,9 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		}
 		if fb := cp.ensureFeishuBridge(); fb != nil {
 			fb.ClearAwayIfActive(ctx, caller)
+		}
+		if bots := cp.ensureBotStore(); bots != nil {
+			_ = bots.ClearFirstSkillBySession(ctx, p.SessionID)
 		}
 		res, err := cp.Engine.Submit(ctx, p)
 		if err != nil {

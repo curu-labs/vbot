@@ -42,6 +42,7 @@ type Bot struct {
 	Name            string   `json:"name"`
 	Avatar          string   `json:"avatar"`
 	Role            string   `json:"role"`
+	FirstSkill      string   `json:"first_skill,omitempty"`
 	Instructions    string   `json:"instructions"`
 	Model           string   `json:"model"`
 	RunnerID        string   `json:"runner_id"`
@@ -67,6 +68,7 @@ type CreateBotInput struct {
 	Name           string   `json:"name"`
 	Avatar         string   `json:"avatar"`
 	Role           string   `json:"role"`
+	FirstSkill     string   `json:"first_skill,omitempty"`
 	Instructions   string   `json:"instructions"`
 	Model          string   `json:"model"`
 	RunnerID       string   `json:"runner_id"`
@@ -179,6 +181,7 @@ func (s *SQLStore) initSchema() error {
 			name TEXT NOT NULL,
 			avatar TEXT NOT NULL DEFAULT '🤖',
 			role TEXT NOT NULL DEFAULT 'general',
+			first_skill TEXT NOT NULL DEFAULT '',
 			instructions TEXT NOT NULL DEFAULT '',
 			model TEXT NOT NULL DEFAULT '',
 			runner_id TEXT NOT NULL DEFAULT '',
@@ -256,6 +259,7 @@ func (s *SQLStore) initSchema() error {
 	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE bots ADD COLUMN first_skill TEXT NOT NULL DEFAULT ''`)
 	return s.initM5Schema()
 }
 
@@ -300,6 +304,9 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 			if !in.IsPrimary && tpl.DefaultPrimary {
 				in.IsPrimary = true
 			}
+			if strings.TrimSpace(in.FirstSkill) == "" && strings.TrimSpace(tpl.GettingStarted) != "" {
+				in.FirstSkill = strings.TrimSpace(tpl.GettingStarted)
+			}
 		}
 	}
 
@@ -313,6 +320,12 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 	role := strings.TrimSpace(in.Role)
 	if role == "" {
 		role = "general"
+	}
+	firstSkill := strings.TrimSpace(in.FirstSkill)
+	if firstSkill != "" {
+		if _, serr := s.GetVisibleSkillByName(ctx, caller, firstSkill); serr != nil {
+			firstSkill = ""
+		}
 	}
 
 	nowMs := time.Now().UnixMilli()
@@ -344,10 +357,10 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 
 	_, err = tx.ExecContext(
 		ctx,
-		s.rebind(`INSERT INTO bots (bot_id, org_id, user_id, session_id, name, avatar, role, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
+		s.rebind(`INSERT INTO bots (bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`),
 		botID, caller.OrgID, caller.UserID, sessionID,
-		strings.TrimSpace(in.Name), avatar, role, strings.TrimSpace(in.Instructions),
+		strings.TrimSpace(in.Name), avatar, role, firstSkill, strings.TrimSpace(in.Instructions),
 		strings.TrimSpace(in.Model), strings.TrimSpace(in.RunnerID),
 		string(toolsJSON), string(reqJSON), string(allowJSON), primInt,
 		nowMs, nowMs,
@@ -367,6 +380,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 		Name:           strings.TrimSpace(in.Name),
 		Avatar:         avatar,
 		Role:           role,
+		FirstSkill:     firstSkill,
 		Instructions:   strings.TrimSpace(in.Instructions),
 		Model:          strings.TrimSpace(in.Model),
 		RunnerID:       strings.TrimSpace(in.RunnerID),
@@ -382,7 +396,7 @@ func (s *SQLStore) CreateBot(ctx context.Context, caller tenant.Principal, sessi
 func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID string) (Bot, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE bot_id = ?`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE bot_id = ?`),
 		botID,
 	)
 	b, err := scanBotRow(row)
@@ -401,7 +415,7 @@ func (s *SQLStore) GetBot(ctx context.Context, caller tenant.Principal, botID st
 func (s *SQLStore) GetBotBySession(ctx context.Context, sessionID string) (Bot, bool, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE session_id = ?`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE session_id = ?`),
 		sessionID,
 	)
 	b, err := scanBotRow(row)
@@ -424,10 +438,70 @@ func (s *SQLStore) UpdateBotModelBySession(ctx context.Context, caller tenant.Pr
 	return err
 }
 
+// SetFirstSkill sets `first_skill` on a newly imported Bot if the target skill is visible to `caller`.
+func (s *SQLStore) SetFirstSkill(ctx context.Context, caller tenant.Principal, botID, skillName string) (string, error) {
+	clean := strings.TrimSpace(skillName)
+	if clean == "" {
+		return "", nil
+	}
+	if _, err := s.GetVisibleSkillByName(ctx, caller, clean); err != nil {
+		return "", nil
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bots SET first_skill = ? WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
+		clean, strings.TrimSpace(botID), caller.OrgID, caller.UserID,
+	)
+	if err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+// ClaimFirstSkill atomically claims and clears `bots.first_skill` so a Bot's onboarding skill
+// fires at most once (`bot-lite` `Store.ClaimFirstSkill` parity).
+func (s *SQLStore) ClaimFirstSkill(ctx context.Context, botID string) (string, error) {
+	var name string
+	if err := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT first_skill FROM bots WHERE bot_id = ?`),
+		strings.TrimSpace(botID),
+	).Scan(&name); err != nil || strings.TrimSpace(name) == "" {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bots SET first_skill = '' WHERE bot_id = ? AND first_skill = ?`),
+		strings.TrimSpace(botID), name,
+	)
+	if err != nil {
+		return "", err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(name), nil
+}
+
+// ClearFirstSkillBySession drops any pending unclaimed `first_skill` once the user starts
+// chatting directly in the session so deferred `resumePendingOnboarding` never interrupts them later.
+func (s *SQLStore) ClearFirstSkillBySession(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE bots SET first_skill = '' WHERE session_id = ? AND first_skill <> ''`),
+		strings.TrimSpace(sessionID),
+	)
+	return err
+}
+
 func (s *SQLStore) ListBots(ctx context.Context, caller tenant.Principal) ([]Bot, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE org_id = ? AND user_id = ? ORDER BY is_primary DESC, created_at_ms ASC`),
+		s.rebind(`SELECT bot_id, org_id, user_id, session_id, name, avatar, role, first_skill, instructions, model, runner_id, tools_json, require_rules_json, allow_rules_json, is_primary, last_finished_seq, last_quiet_seq, created_at_ms, updated_at_ms FROM bots WHERE org_id = ? AND user_id = ? ORDER BY is_primary DESC, created_at_ms ASC`),
 		caller.OrgID, caller.UserID,
 	)
 	if err != nil {
@@ -554,6 +628,59 @@ func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID
 		return "", err
 	}
 	return b.SessionID, nil
+}
+
+func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID string) ([]string, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind(`SELECT bot_id, session_id FROM bots WHERE org_id = ? AND user_id = ?`),
+		orgID, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var botIDs, sessionIDs []string
+	for rows.Next() {
+		var bid, sid string
+		if rows.Scan(&bid, &sid) == nil {
+			botIDs = append(botIDs, bid)
+			if sid != "" {
+				sessionIDs = append(sessionIDs, sid)
+			}
+		}
+	}
+	rows.Close()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, bid := range botIDs {
+		_, _ = tx.ExecContext(ctx, s.rebind(`DELETE FROM bot_skill_uses WHERE bot_id = ?`), bid)
+	}
+	for _, q := range []string{
+		`DELETE FROM bot_memories WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_schedules WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_wakeups WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_deliverables WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_budgets WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_usage_daily WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_export_drafts WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_shares WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_skills WHERE scope = 'user' AND org_id = ? AND user_id = ?`,
+		`DELETE FROM user_facts WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bots WHERE org_id = ? AND user_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, s.rebind(q), orgID, userID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return sessionIDs, nil
 }
 
 func (s *SQLStore) MarkTurnFinished(ctx context.Context, sessionID string, seq uint64, quiet bool) error {
@@ -765,7 +892,7 @@ func scanBotRow(r rowScanner) (Bot, error) {
 	var primInt int
 	err := r.Scan(
 		&b.BotID, &b.OrgID, &b.UserID, &b.SessionID,
-		&b.Name, &b.Avatar, &b.Role, &b.Instructions,
+		&b.Name, &b.Avatar, &b.Role, &b.FirstSkill, &b.Instructions,
 		&b.Model, &b.RunnerID,
 		&toolsRaw, &reqRaw, &allowRaw, &primInt,
 		&b.LastFinishedSeq, &b.LastQuietSeq,

@@ -77,6 +77,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
+		cp.resumePendingOnboarding(ctx, caller)
 		return cfg, nil, true
 
 	case "user.llm.probe_models":
@@ -126,6 +127,7 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		enriched := make([]adminUserWithMachine, 0, len(users))
 		for _, u := range users {
 			p := tenant.Principal{OrgID: u.OrgID, UserID: u.UserID}
+			u.IsAdmin = u.IsAdmin || cp.isAdminPrincipal(ctx, p)
 			mid := sandboxpool.UserMachineID(p)
 			mStatus := "absent"
 			if cp.Sandboxes != nil {
@@ -154,6 +156,8 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			market, _ = bots.ListMarketTemplates(ctx, true)
 		}
 		return map[string]any{
+			"self_org_id":   caller.OrgID,
+			"self_user_id":  caller.UserID,
 			"users":         enriched,
 			"catalog_apps":  catalog,
 			"public_skills": pubSkills,
@@ -187,6 +191,9 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if p.Disabled != nil && *p.Disabled && p.OrgID == caller.OrgID && p.UserID == caller.UserID {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能禁用当前管理员自身账号"}, true
 		}
+		if p.IsAdmin != nil && !*p.IsAdmin && p.OrgID == caller.OrgID && p.UserID == caller.UserID {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能取消当前管理员自身的管理员权限"}, true
+		}
 		if err := apps.SetUserAdminControl(ctx, p.OrgID, p.UserID, p.Disabled, p.IsAdmin); err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -195,6 +202,50 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			_ = cp.Sandboxes.Hibernate(ctx, mid)
 		}
 		return map[string]any{"ok": true}, nil, true
+
+	case "admin.users.delete":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var p struct {
+			OrgID  string `json:"org_id"`
+			UserID string `json:"user_id"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.UserID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "user_id is required"}, true
+		}
+		if p.OrgID == "" {
+			p.OrgID = caller.OrgID
+		}
+		target := tenant.Principal{OrgID: p.OrgID, UserID: strings.TrimSpace(p.UserID)}
+		if target.OrgID == caller.OrgID && target.UserID == caller.UserID {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能删除当前管理员自身账号"}, true
+		}
+		if !apps.IsUserDisabled(ctx, target) {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "请先禁用该用户账号后再执行永久删除"}, true
+		}
+		if cp.Sandboxes != nil {
+			for _, inst := range cp.Sandboxes.ListForUser(target) {
+				_ = cp.Sandboxes.Release(ctx, target, inst.SandboxID)
+			}
+		}
+		if bots != nil {
+			sids, _ := bots.DeleteAllUserDataAdmin(ctx, target.OrgID, target.UserID)
+			for _, sid := range sids {
+				_ = cp.Store.DeleteSession(ctx, target, sid)
+			}
+		}
+		if cp.Store != nil {
+			if summaries, serr := cp.Store.ListSessions(ctx, target, 200); serr == nil {
+				for _, s := range summaries {
+					_ = cp.Store.DeleteSession(ctx, target, s.SessionID)
+				}
+			}
+		}
+		if err := apps.DeleteTenantUserData(ctx, target.OrgID, target.UserID); err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return map[string]any{"deleted": true}, nil, true
 
 	case "admin.machines.control":
 		if cp.Sandboxes == nil {
@@ -268,6 +319,23 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		}
 		return sk, nil, true
 
+	case "admin.skills.toggle":
+		if bots == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		}
+		var p struct {
+			SkillID string `json:"skill_id"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SkillID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "skill_id is required"}, true
+		}
+		sk, err := bots.TogglePublicSkillAdmin(ctx, p.SkillID, p.Enabled)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return sk, nil, true
+
 	case "admin.skills.delete":
 		if bots == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
@@ -300,6 +368,23 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
 		saved, err := apps.SaveCatalogAppAdmin(ctx, in)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return saved, nil, true
+
+	case "admin.mcp.catalog.toggle":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var p struct {
+			AppID   string `json:"app_id"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.AppID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "app_id is required"}, true
+		}
+		saved, err := apps.ToggleCatalogAppAdmin(ctx, p.AppID, p.Enabled)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -361,6 +446,89 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			return nil, mapDomainError(err), true
 		}
 		return saved, nil, true
+
+	case "admin.market.toggle":
+		if bots == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		}
+		var p struct {
+			TemplateID string `json:"template_id"`
+			Enabled    bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.TemplateID) == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "template_id is required"}, true
+		}
+		saved, err := bots.ToggleMarketTemplateAdmin(ctx, p.TemplateID, p.Enabled)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return saved, nil, true
+
+	case "admin.market.import_batch":
+		if bots == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		}
+		var p struct {
+			Files []struct {
+				File       string `json:"file"`
+				TemplateID string `json:"template_id"`
+				RawJSON    string `json:"raw_json"`
+			} `json:"files"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || len(p.Files) == 0 {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "files array is required"}, true
+		}
+		type batchItemResult struct {
+			File       string `json:"file"`
+			OK         bool   `json:"ok"`
+			TemplateID string `json:"template_id,omitempty"`
+			Name       string `json:"name,omitempty"`
+			Error      string `json:"error,omitempty"`
+		}
+		results := make([]batchItemResult, 0, len(p.Files))
+		imported := 0
+		for _, f := range p.Files {
+			pkg, perr := bot.ParseBotSpecPackage([]byte(f.RawJSON))
+			if perr != nil {
+				results = append(results, batchItemResult{File: f.File, OK: false, Error: perr.Error()})
+				continue
+			}
+			tplID := strings.TrimSpace(f.TemplateID)
+			if tplID == "" {
+				base := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(f.File)), ".json")
+				if idx := strings.LastIndexAny(base, "/\\"); idx >= 0 {
+					base = base[idx+1:]
+				}
+				var slugBuf strings.Builder
+				for _, ch := range base {
+					if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+						slugBuf.WriteRune(ch)
+					} else if slugBuf.Len() > 0 && !strings.HasSuffix(slugBuf.String(), "-") {
+						slugBuf.WriteByte('-')
+					}
+				}
+				cleanSlug := strings.Trim(slugBuf.String(), "-")
+				if cleanSlug != "" {
+					tplID = "mkt-" + cleanSlug
+				}
+			}
+			saved, serr := bots.SaveMarketTemplateAdmin(ctx, tplID, pkg.Description, true, caller.UserID, pkg)
+			if serr != nil {
+				results = append(results, batchItemResult{File: f.File, OK: false, Error: serr.Error()})
+				continue
+			}
+			imported++
+			results = append(results, batchItemResult{
+				File:       f.File,
+				OK:         true,
+				TemplateID: saved.TemplateID,
+				Name:       saved.Name,
+			})
+		}
+		return map[string]any{
+			"imported": imported,
+			"results":  results,
+		}, nil, true
 
 	case "admin.market.delete":
 		if bots == nil {
