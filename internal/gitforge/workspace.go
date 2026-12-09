@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/google/uuid"
 )
 
 type RunnerToolExecutor interface {

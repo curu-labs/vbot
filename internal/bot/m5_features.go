@@ -17,8 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/google/uuid"
 )
 
 const (

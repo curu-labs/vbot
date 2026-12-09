@@ -15,15 +15,15 @@ import (
 )
 
 type KubernetesDriverConfig struct {
-	APIServerURL      string
-	Namespace         string
-	BearerToken       string
-	CACertPath        string
-	RuntimeClassName  string // e.g. "kata" or "gvisor" for hardware/kernel VM isolation
-	GitInitImage      string
-	OfficePVCSize     string // default "5Gi" for persistent lightweight Office VM `/workspace`
-	StorageClassName  string
-	HTTPClient        *http.Client
+	APIServerURL     string
+	Namespace        string
+	BearerToken      string
+	CACertPath       string
+	RuntimeClassName string // e.g. "kata" or "gvisor" for hardware/kernel VM isolation
+	GitInitImage     string
+	OfficePVCSize    string // default "5Gi" for persistent lightweight Office VM `/workspace`
+	StorageClassName string
+	HTTPClient       *http.Client
 }
 
 // KubernetesDriver provisions isolated K8s Sandbox Pods (`vcoder-runner --mode vm`) via CoreV1 REST API
@@ -206,9 +206,9 @@ func (d *KubernetesDriver) BuildPodManifest(spec SandboxSpec) map[string]any {
 			"labels": map[string]string{
 				"app.kubernetes.io/name":       "vcoder-sandbox-vm",
 				"app.kubernetes.io/managed-by": "agent-cored",
-				"vbot.dev/runner-id": spec.SandboxID,
-				"vbot.dev/org":       sanitizeK8sLabel(spec.OrgID),
-				"vbot.dev/owner":     sanitizeK8sLabel(spec.OwnerUserID),
+				"vbot.dev/runner-id":           spec.SandboxID,
+				"vbot.dev/org":                 sanitizeK8sLabel(spec.OrgID),
+				"vbot.dev/owner":               sanitizeK8sLabel(spec.OwnerUserID),
 			},
 		},
 		"spec": podSpec,

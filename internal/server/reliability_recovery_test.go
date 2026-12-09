@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/queue"
 	"github.com/curu-labs/vbot-controld/internal/session"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/gorilla/websocket"
 )
 
 func TestStartupCrashRecoveryDanglingToolRepairAndQueueDrain(t *testing.T) {

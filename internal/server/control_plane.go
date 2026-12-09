@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/channel"
 	"github.com/curu-labs/vbot-controld/internal/delegate"
@@ -28,6 +27,7 @@ import (
 	"github.com/curu-labs/vbot-controld/internal/takeover"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/internal/vcodercloud"
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -39,9 +39,9 @@ const (
 // ControlPlane exposes `/ws/runner`, `/ws/client`, `/rpc`, `/internal/runner-rpc`, `/auth/*`, `/healthz`,
 // dynamic Cloud Sandbox VM provisioning, and optional static Web Bot SPA hosting (`WebDistDir`).
 type ControlPlane struct {
-	Store          session.Store
-	Runners        *runner.Hub
-	Engine         *loop.Engine
+	Store                 session.Store
+	Runners               *runner.Hub
+	Engine                *loop.Engine
 	Authn                 *tenant.Authenticator
 	OIDC                  *tenant.OIDCProvider
 	SSO                   tenant.SSOProvider

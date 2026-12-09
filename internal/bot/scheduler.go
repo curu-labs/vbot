@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/google/uuid"
 )
 
 type SaveScheduleInput struct {
@@ -329,10 +329,10 @@ func (s *SQLStore) DispatchDue(ctx context.Context, now time.Time, submit TurnTr
 }
 
 // DispatchDueWithProbe implements multi-pod two-phase SQL claim-and-commit delivery for schedules and wakeups:
-// - Missed multiple cron/interval ticks while offline catch up at most once (`NextCronTick(expr, now)`).
-// - Transient `submit` failures (quota contention, waking VM) preserve one-shot and recurring schedules
-//   with bounded exponential backoff instead of silently dropping the run.
-// - Optional `probe` wakes `process_exit` waiters as soon as the background task finishes.
+//   - Missed multiple cron/interval ticks while offline catch up at most once (`NextCronTick(expr, now)`).
+//   - Transient `submit` failures (quota contention, waking VM) preserve one-shot and recurring schedules
+//     with bounded exponential backoff instead of silently dropping the run.
+//   - Optional `probe` wakes `process_exit` waiters as soon as the background task finishes.
 func (s *SQLStore) DispatchDueWithProbe(ctx context.Context, now time.Time, probe ProcessExitProbeFunc, submit TurnTriggerFunc) int {
 	if s == nil || submit == nil {
 		return 0

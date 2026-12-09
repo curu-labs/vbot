@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/browser"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -28,6 +27,7 @@ import (
 	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/session"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/gorilla/websocket"
 )
 
 // scriptedProvider drives deterministic multi-step tool-use Turns in M6 parity tests.

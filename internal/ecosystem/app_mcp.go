@@ -18,9 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/google/uuid"
 )
 
 const (
@@ -93,22 +93,22 @@ type ProbeResult struct {
 // AppConnection represents a tenant user's encrypted credential & endpoint binding
 // (`mcp_http`, `github`, or `gitea`) stored strictly inside the Control Plane.
 type AppConnection struct {
-	ConnectionID   string            `json:"connection_id"`
-	OrgID          string            `json:"org_id"`
-	UserID         string            `json:"user_id"`
-	Name           string            `json:"name"`
-	Slug           string            `json:"slug"`
-	Kind           string            `json:"kind"` // mcp_http | github | gitea
-	EndpointURL    string            `json:"endpoint_url"`
-	AuthHeader     string            `json:"auth_header"`
-	AuthPrefix     string            `json:"auth_prefix"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	HasSecret      bool              `json:"has_secret"`
-	SecretMask     string            `json:"secret_mask,omitempty"`
-	Status         string            `json:"status"` // ok | expired | error
-	CreatedAtMs    int64             `json:"created_at_ms"`
-	UpdatedAtMs    int64             `json:"updated_at_ms"`
-	secretCipher   string
+	ConnectionID string            `json:"connection_id"`
+	OrgID        string            `json:"org_id"`
+	UserID       string            `json:"user_id"`
+	Name         string            `json:"name"`
+	Slug         string            `json:"slug"`
+	Kind         string            `json:"kind"` // mcp_http | github | gitea
+	EndpointURL  string            `json:"endpoint_url"`
+	AuthHeader   string            `json:"auth_header"`
+	AuthPrefix   string            `json:"auth_prefix"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	HasSecret    bool              `json:"has_secret"`
+	SecretMask   string            `json:"secret_mask,omitempty"`
+	Status       string            `json:"status"` // ok | expired | error
+	CreatedAtMs  int64             `json:"created_at_ms"`
+	UpdatedAtMs  int64             `json:"updated_at_ms"`
+	secretCipher string
 }
 
 type SaveConnectionInput struct {

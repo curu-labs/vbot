@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/curu-labs/vbot-controld/internal/cluster"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/llm"
@@ -26,6 +25,7 @@ import (
 	"github.com/curu-labs/vbot-controld/internal/server"
 	"github.com/curu-labs/vbot-controld/internal/session"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/gorilla/websocket"
 )
 
 // chanListener feeds both OS pipe connections (from child `vcoder-runner`) and `net.Pipe()`

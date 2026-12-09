@@ -241,7 +241,7 @@ func TestReliableScheduleRetryMissedCatchupOnceAndEarlyProcessExit(t *testing.T)
 			return nil
 		},
 	)
-		if fired != 1 || !strings.Contains(wakeMsg, "退出码：0") || !strings.Contains(wakeMsg, "运行全量集成测试") {
+	if fired != 1 || !strings.Contains(wakeMsg, "退出码：0") || !strings.Contains(wakeMsg, "运行全量集成测试") {
 		t.Fatalf("expected early process_exit wakeup with exit code & origin prompt, got fired=%d msg=%q", fired, wakeMsg)
 	}
 }

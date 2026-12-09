@@ -29,13 +29,13 @@ import (
 // 3. Strictly isolated by `(org_id, user_id)` so users never see or share each other's Cursor sessions.
 
 const (
-	DefaultCursorAPIBase       = "https://api2.cursor.sh"
-	DefaultCursorLoginPage     = "https://cursor.com/loginDeepControl"
-	DefaultCursorCLIClientID   = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
-	DefaultXAIBase             = "https://x.ai"
-	cursorImportDetailsPath    = "/aiserver.v1.GrokBotService/GetGrokBotTemplateImportDetails"
-	CursorSignInWindow         = 10 * time.Minute
-	cursorMaxResponseBytes     = 4 << 20
+	DefaultCursorAPIBase     = "https://api2.cursor.sh"
+	DefaultCursorLoginPage   = "https://cursor.com/loginDeepControl"
+	DefaultCursorCLIClientID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
+	DefaultXAIBase           = "https://x.ai"
+	cursorImportDetailsPath  = "/aiserver.v1.GrokBotService/GetGrokBotTemplateImportDetails"
+	CursorSignInWindow       = 10 * time.Minute
+	cursorMaxResponseBytes   = 4 << 20
 )
 
 var (

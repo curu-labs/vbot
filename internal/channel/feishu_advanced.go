@@ -129,12 +129,12 @@ func (b *FeishuBridge) StartQRScan(ctx context.Context, caller tenant.Principal)
 	defer resp.Body.Close()
 
 	var beginResp struct {
-		DeviceCode string `json:"device_code"`
-		QRURL      string `json:"qr_url"`
+		DeviceCode      string `json:"device_code"`
+		QRURL           string `json:"qr_url"`
 		VerificationURI string `json:"verification_uri_complete"`
-		ExpiresIn  int    `json:"expires_in"`
-		Interval   int    `json:"interval"`
-		Error      string `json:"error_description"`
+		ExpiresIn       int    `json:"expires_in"`
+		Interval        int    `json:"interval"`
+		Error           string `json:"error_description"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&beginResp); err != nil {
 		return FeishuQRScanStatus{}, err

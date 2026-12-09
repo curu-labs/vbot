@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/google/uuid"
 )
 
 const (

@@ -774,13 +774,13 @@ func (cp *ControlPlane) handleMemoryGovRPC(ctx context.Context, caller tenant.Pr
 				return nil, mapMemoryError(err), true
 			}
 			return map[string]any{
-				"memory_id":    updated.MemoryID,
-				"bot_id":       updated.BotID,
-				"scope":        updated.Scope,
-				"content":      updated.Content,
-				"tier":         updated.Tier,
+				"memory_id":     updated.MemoryID,
+				"bot_id":        updated.BotID,
+				"scope":         updated.Scope,
+				"content":       updated.Content,
+				"tier":          updated.Tier,
 				"created_at_ms": updated.CreatedAtMs,
-				"demoted":      demoted,
+				"demoted":       demoted,
 			}, nil, true
 		}
 		saved, demoted, dup, err := st.SaveScopedMemory(ctx, caller, bot.SaveScopedMemoryInput{
