@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/google/uuid"
 )
 

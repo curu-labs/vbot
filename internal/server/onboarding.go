@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func defaultOnboardingSkillForRole(role string) string {

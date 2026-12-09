@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/delegate"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) ensureDelegateStore() *delegate.Store {

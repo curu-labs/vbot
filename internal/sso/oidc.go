@@ -1,4 +1,4 @@
-package tenant
+package sso
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/agent-core/tenant"
 	"hash"
 	"io"
 	"math/big"
@@ -51,9 +52,12 @@ type OIDCConfig struct {
 	SkipIssuerCheck    bool
 	CACertPath         string
 	InsecureSkipVerify bool
-	StateSecret        string
-	SessionTTL         time.Duration
-	HTTPClient         *http.Client
+	// StateSecret seeds the HMAC key for stateless cross-pod OIDC state. Callers
+	// should pass the cluster-shared JWT secret so every pod derives the same key;
+	// when empty it falls back to ClientSecret, then to a per-process random key.
+	StateSecret string
+	SessionTTL  time.Duration
+	HTTPClient  *http.Client
 }
 
 // SSOProvider abstracts external browser/token SSO providers mounted on ControlPlane.
@@ -61,8 +65,8 @@ type SSOProvider interface {
 	Enabled() bool
 	ProviderName() string
 	BeginAuthFlow(ctx context.Context, returnOrigin string) (redirectURL string, state string, err error)
-	HandleCallback(ctx context.Context, state, code string) (prin Principal, signedJWT string, returnOrigin string, err error)
-	VerifyExternalIDToken(ctx context.Context, rawIDToken string) (prin Principal, signedJWT string, err error)
+	HandleCallback(ctx context.Context, state, code string) (prin tenant.Principal, signedJWT string, returnOrigin string, err error)
+	VerifyExternalIDToken(ctx context.Context, rawIDToken string) (prin tenant.Principal, signedJWT string, err error)
 }
 
 type oidcDiscoveryDoc struct {
@@ -116,7 +120,7 @@ type parsedJWKSet struct {
 //   - Automatic `/userinfo` enrichment when ID tokens only carry `sub` or when OAuth2-style IdPs omit `id_token`
 type OIDCProvider struct {
 	cfg      OIDCConfig
-	authn    *Authenticator
+	authn    *tenant.Authenticator
 	hc       *http.Client
 	stateKey [32]byte
 
@@ -132,7 +136,7 @@ type OIDCProvider struct {
 	dbPostgres bool
 }
 
-func NewOIDCProvider(cfg OIDCConfig, authn *Authenticator) *OIDCProvider {
+func NewOIDCProvider(cfg OIDCConfig, authn *tenant.Authenticator) *OIDCProvider {
 	if cfg.ProviderName == "" {
 		cfg.ProviderName = "Enterprise SSO"
 	}
@@ -149,7 +153,7 @@ func NewOIDCProvider(cfg OIDCConfig, authn *Authenticator) *OIDCProvider {
 	if hc == nil {
 		hc = buildOIDCHTTPClient(cfg.CACertPath, cfg.InsecureSkipVerify)
 	}
-	stateKey := deriveOIDCStateKey(cfg.StateSecret, authn, cfg.ClientSecret)
+	stateKey := deriveOIDCStateKey(cfg.StateSecret, cfg.ClientSecret)
 	return &OIDCProvider{
 		cfg:      cfg,
 		authn:    authn,
@@ -186,13 +190,11 @@ func buildOIDCHTTPClient(caCertPath string, insecureSkipVerify bool) *http.Clien
 	}
 }
 
-func deriveOIDCStateKey(explicitSecret string, authn *Authenticator, clientSecret string) [32]byte {
+func deriveOIDCStateKey(explicitSecret, clientSecret string) [32]byte {
 	var seed []byte
 	switch {
 	case strings.TrimSpace(explicitSecret) != "":
 		seed = []byte(strings.TrimSpace(explicitSecret))
-	case authn != nil && len(authn.secret) > 0:
-		seed = authn.secret
 	case strings.TrimSpace(clientSecret) != "":
 		seed = []byte(strings.TrimSpace(clientSecret))
 	default:
@@ -436,11 +438,11 @@ func (p *OIDCProvider) sealStateTicket(st pendingAuthState) (string, error) {
 func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState string) (pendingAuthState, error) {
 	trimmed := strings.TrimSpace(rawState)
 	if !strings.HasPrefix(trimmed, "v1.") {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(trimmed, "v1."))
 	if err != nil {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	block, err := aes.NewCipher(p.stateKey[:])
 	if err != nil {
@@ -452,19 +454,19 @@ func (p *OIDCProvider) openAndConsumeStateTicket(ctx context.Context, rawState s
 	}
 	ns := gcm.NonceSize()
 	if len(blob) <= ns {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	plain, err := gcm.Open(nil, blob[:ns], blob[ns:], []byte("vbot-oidc-state-v1"))
 	if err != nil {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	var st pendingAuthState
 	if err := json.Unmarshal(plain, &st); err != nil || st.Nonce == "" {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	now := time.Now()
 	if now.UnixMilli() > st.ExpiresAtMs {
-		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return pendingAuthState{}, fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 
 	if err := p.markStateConsumed(ctx, st.Nonce, time.UnixMilli(st.ExpiresAtMs)); err != nil {
@@ -485,12 +487,12 @@ func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expi
 		if pg {
 			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_consumed_states WHERE expires_at_ms < $1`, now.UnixMilli())
 			if _, err := db.ExecContext(ctx, `INSERT INTO oidc_consumed_states (nonce, expires_at_ms) VALUES ($1, $2)`, nonce, expiresAt.UnixMilli()); err != nil {
-				return fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+				return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 			}
 		} else {
 			_, _ = db.ExecContext(ctx, `DELETE FROM oidc_consumed_states WHERE expires_at_ms < ?`, now.UnixMilli())
 			if _, err := db.ExecContext(ctx, `INSERT INTO oidc_consumed_states (nonce, expires_at_ms) VALUES (?, ?)`, nonce, expiresAt.UnixMilli()); err != nil {
-				return fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+				return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 			}
 		}
 		return nil
@@ -504,7 +506,7 @@ func (p *OIDCProvider) markStateConsumed(ctx context.Context, nonce string, expi
 		}
 	}
 	if _, used := p.consumed[nonce]; used {
-		return fmt.Errorf("%w: invalid or expired OIDC state", ErrUnauthorized)
+		return fmt.Errorf("%w: invalid or expired OIDC state", tenant.ErrUnauthorized)
 	}
 	p.consumed[nonce] = expiresAt
 	return nil
@@ -518,22 +520,22 @@ type tokenEndpointResponse struct {
 
 // HandleCallback exchanges the OAuth authorization code, verifies the OIDC ID token
 // (and/or queries `/userinfo` when needed), and mints a signed VBot session JWT.
-func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (Principal, string, string, error) {
+func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (tenant.Principal, string, string, error) {
 	if state == "" || code == "" {
-		return Principal{}, "", "", fmt.Errorf("%w: missing state or code", ErrUnauthorized)
+		return tenant.Principal{}, "", "", fmt.Errorf("%w: missing state or code", tenant.ErrUnauthorized)
 	}
 
 	st, err := p.openAndConsumeStateTicket(ctx, state)
 	if err != nil {
-		return Principal{}, "", "", err
+		return tenant.Principal{}, "", "", err
 	}
 
 	doc, err := p.ensureDiscovery(ctx)
 	if err != nil {
-		return Principal{}, "", "", err
+		return tenant.Principal{}, "", "", err
 	}
 	if strings.TrimSpace(doc.TokenEndpoint) == "" {
-		return Principal{}, "", "", errors.New("oidc token_endpoint is empty")
+		return tenant.Principal{}, "", "", errors.New("oidc token_endpoint is empty")
 	}
 
 	redirectURI := strings.TrimSpace(st.RedirectURI)
@@ -543,21 +545,21 @@ func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (
 
 	tokResp, err := p.exchangeCode(ctx, doc, code, redirectURI, st.CodeVerifier)
 	if err != nil {
-		return Principal{}, "", "", err
+		return tenant.Principal{}, "", "", err
 	}
 
 	var claims map[string]any
 	if strings.TrimSpace(tokResp.IDToken) != "" {
 		claims, err = p.verifyIDTokenClaims(ctx, doc, tokResp.IDToken)
 		if err != nil {
-			return Principal{}, "", "", err
+			return tenant.Principal{}, "", "", err
 		}
 		if p.needsUserinfoEnrichment(claims) && strings.TrimSpace(tokResp.AccessToken) != "" && strings.TrimSpace(doc.UserinfoEndpoint) != "" {
 			if uiClaims, uiErr := p.fetchUserInfo(ctx, doc.UserinfoEndpoint, tokResp.AccessToken); uiErr == nil {
 				idSub := firstStringClaim(claims, "sub")
 				uiSub := firstStringClaim(uiClaims, "sub")
 				if idSub != "" && uiSub != "" && idSub != uiSub {
-					return Principal{}, "", "", fmt.Errorf("%w: userinfo sub mismatch", ErrUnauthorized)
+					return tenant.Principal{}, "", "", fmt.Errorf("%w: userinfo sub mismatch", tenant.ErrUnauthorized)
 				}
 				for k, v := range uiClaims {
 					if k == "iss" || k == "aud" || k == "exp" || k == "sub" {
@@ -572,15 +574,15 @@ func (p *OIDCProvider) HandleCallback(ctx context.Context, state, code string) (
 	} else if strings.TrimSpace(tokResp.AccessToken) != "" && strings.TrimSpace(doc.UserinfoEndpoint) != "" {
 		claims, err = p.fetchUserInfo(ctx, doc.UserinfoEndpoint, tokResp.AccessToken)
 		if err != nil {
-			return Principal{}, "", "", err
+			return tenant.Principal{}, "", "", err
 		}
 	} else {
-		return Principal{}, "", "", fmt.Errorf("%w: missing id_token in OIDC response", ErrUnauthorized)
+		return tenant.Principal{}, "", "", fmt.Errorf("%w: missing id_token in OIDC response", tenant.ErrUnauthorized)
 	}
 
 	prin, vcoderJWT, err := p.mintPrincipalAndToken(claims)
 	if err != nil {
-		return Principal{}, "", "", err
+		return tenant.Principal{}, "", "", err
 	}
 	return prin, vcoderJWT, st.ReturnOrigin, nil
 }
@@ -701,7 +703,7 @@ func (p *OIDCProvider) doTokenExchangeRequest(ctx context.Context, tokenEndpoint
 	}
 	rawBody := strings.TrimSpace(string(bodyBytes))
 	if resp.StatusCode != http.StatusOK {
-		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: token endpoint returned %d", ErrUnauthorized, resp.StatusCode)
+		return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: token endpoint returned %d", tenant.ErrUnauthorized, resp.StatusCode)
 	}
 
 	var tokResp tokenEndpointResponse
@@ -711,7 +713,7 @@ func (p *OIDCProvider) doTokenExchangeRequest(ctx context.Context, tokenEndpoint
 			tokResp.IDToken = vals.Get("id_token")
 			tokResp.TokenType = vals.Get("token_type")
 		} else if err != nil {
-			return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: malformed OIDC token response", ErrUnauthorized)
+			return tokenEndpointResponse{}, resp.StatusCode, rawBody, fmt.Errorf("%w: malformed OIDC token response", tenant.ErrUnauthorized)
 		}
 	}
 	return tokResp, resp.StatusCode, rawBody, nil
@@ -746,30 +748,30 @@ func (p *OIDCProvider) fetchUserInfo(ctx context.Context, userinfoURL, accessTok
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: userinfo endpoint returned %d", ErrUnauthorized, resp.StatusCode)
+		return nil, fmt.Errorf("%w: userinfo endpoint returned %d", tenant.ErrUnauthorized, resp.StatusCode)
 	}
 	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
 	dec.UseNumber()
 	var claims map[string]any
 	if err := dec.Decode(&claims); err != nil {
-		return nil, fmt.Errorf("%w: invalid userinfo response", ErrUnauthorized)
+		return nil, fmt.Errorf("%w: invalid userinfo response", tenant.ErrUnauthorized)
 	}
 	return claims, nil
 }
 
 // VerifyExternalIDToken validates an OIDC ID token (RS*/PS*/ES* against JWKS, or HS* with ClientSecret)
 // and issues a signed VBot session JWT.
-func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (Principal, string, error) {
+func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken string) (tenant.Principal, string, error) {
 	if !p.Enabled() {
-		return Principal{}, "", errors.New("OIDC SSO is not configured")
+		return tenant.Principal{}, "", errors.New("OIDC SSO is not configured")
 	}
 	doc, err := p.ensureDiscovery(ctx)
 	if err != nil {
-		return Principal{}, "", err
+		return tenant.Principal{}, "", err
 	}
 	claims, err := p.verifyIDTokenClaims(ctx, doc, rawIDToken)
 	if err != nil {
-		return Principal{}, "", err
+		return tenant.Principal{}, "", err
 	}
 	return p.mintPrincipalAndToken(claims)
 }
@@ -777,24 +779,24 @@ func (p *OIDCProvider) VerifyExternalIDToken(ctx context.Context, rawIDToken str
 func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscoveryDoc, rawIDToken string) (map[string]any, error) {
 	segs := strings.Split(strings.TrimSpace(rawIDToken), ".")
 	if len(segs) != 3 {
-		return nil, fmt.Errorf("%w: malformed id_token", ErrUnauthorized)
+		return nil, fmt.Errorf("%w: malformed id_token", tenant.ErrUnauthorized)
 	}
 
 	hdrBytes, err := base64.RawURLEncoding.DecodeString(segs[0])
 	if err != nil {
-		return nil, ErrUnauthorized
+		return nil, tenant.ErrUnauthorized
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil || strings.TrimSpace(hdr.Alg) == "" {
-		return nil, fmt.Errorf("%w: malformed id_token header", ErrUnauthorized)
+		return nil, fmt.Errorf("%w: malformed id_token header", tenant.ErrUnauthorized)
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(segs[2])
 	if err != nil {
-		return nil, ErrUnauthorized
+		return nil, tenant.ErrUnauthorized
 	}
 	signingInput := []byte(segs[0] + "." + segs[1])
 	if err := p.verifyJWSSignature(ctx, doc.JWKSURI, hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
@@ -803,13 +805,13 @@ func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscover
 
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(segs[1])
 	if err != nil {
-		return nil, ErrUnauthorized
+		return nil, tenant.ErrUnauthorized
 	}
 	dec := json.NewDecoder(strings.NewReader(string(payloadBytes)))
 	dec.UseNumber()
 	var claims map[string]any
 	if err := dec.Decode(&claims); err != nil {
-		return nil, ErrUnauthorized
+		return nil, tenant.ErrUnauthorized
 	}
 
 	if !p.cfg.SkipIssuerCheck {
@@ -822,19 +824,19 @@ func (p *OIDCProvider) verifyIDTokenClaims(ctx context.Context, doc oidcDiscover
 			// Also permit matching the configured IssuerURL directly when split-horizon discovery returned an internal URL.
 			cfgIss := strings.TrimRight(strings.TrimSpace(p.cfg.IssuerURL), "/")
 			if cfgIss == "" || strings.TrimRight(iss, "/") != cfgIss {
-				return nil, fmt.Errorf("%w: issuer mismatch (%q != %q)", ErrUnauthorized, iss, expectedIss)
+				return nil, fmt.Errorf("%w: issuer mismatch (%q != %q)", tenant.ErrUnauthorized, iss, expectedIss)
 			}
 		}
 	}
 	if !audienceMatches(claims["aud"], p.cfg.ClientID) {
-		return nil, fmt.Errorf("%w: audience mismatch", ErrUnauthorized)
+		return nil, fmt.Errorf("%w: audience mismatch", tenant.ErrUnauthorized)
 	}
 	expUnix, hasExp := extractUnixTimestamp(claims["exp"])
 	if !hasExp {
-		return nil, fmt.Errorf("%w: id_token missing exp claim", ErrUnauthorized)
+		return nil, fmt.Errorf("%w: id_token missing exp claim", tenant.ErrUnauthorized)
 	}
 	if time.Now().Unix() > expUnix+30 {
-		return nil, fmt.Errorf("%w: id_token expired", ErrUnauthorized)
+		return nil, fmt.Errorf("%w: id_token expired", tenant.ErrUnauthorized)
 	}
 	return claims, nil
 }
@@ -848,12 +850,12 @@ func (p *OIDCProvider) verifyJWSSignature(ctx context.Context, jwksURI, alg, kid
 	switch family {
 	case "hmac":
 		if p.cfg.ClientSecret == "" {
-			return fmt.Errorf("%w: %s id_token requires client_secret", ErrUnauthorized, alg)
+			return fmt.Errorf("%w: %s id_token requires client_secret", tenant.ErrUnauthorized, alg)
 		}
 		mac := hmac.New(func() hash.Hash { return hashOpt.New() }, []byte(p.cfg.ClientSecret))
 		mac.Write(signingInput)
 		if !hmac.Equal(sigBytes, mac.Sum(nil)) {
-			return fmt.Errorf("%w: invalid id_token signature", ErrUnauthorized)
+			return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
 		}
 		return nil
 
@@ -869,19 +871,19 @@ func (p *OIDCProvider) verifyJWSSignature(ctx context.Context, jwksURI, alg, kid
 			if err := rsa.VerifyPSS(pubKey, hashOpt, digest, sigBytes, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
 				// Retry with auto salt length for IdPs using non-hash-length PSS salt.
 				if err2 := rsa.VerifyPSS(pubKey, hashOpt, digest, sigBytes, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto}); err2 != nil {
-					return fmt.Errorf("%w: invalid id_token signature", ErrUnauthorized)
+					return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
 				}
 			}
 			return nil
 		}
 		if err := rsa.VerifyPKCS1v15(pubKey, hashOpt, digest, sigBytes); err != nil {
-			return fmt.Errorf("%w: invalid id_token signature", ErrUnauthorized)
+			return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
 		}
 		return nil
 
 	case "ecdsa":
 		if len(sigBytes) != 2*ecKeySize {
-			return fmt.Errorf("%w: invalid %s signature length %d", ErrUnauthorized, alg, len(sigBytes))
+			return fmt.Errorf("%w: invalid %s signature length %d", tenant.ErrUnauthorized, alg, len(sigBytes))
 		}
 		pubKey, err := p.lookupECPublicKey(ctx, jwksURI, kid)
 		if err != nil {
@@ -893,11 +895,11 @@ func (p *OIDCProvider) verifyJWSSignature(ctx context.Context, jwksURI, alg, kid
 		rInt := new(big.Int).SetBytes(sigBytes[:ecKeySize])
 		sInt := new(big.Int).SetBytes(sigBytes[ecKeySize:])
 		if !ecdsa.Verify(pubKey, digest, rInt, sInt) {
-			return fmt.Errorf("%w: invalid id_token signature", ErrUnauthorized)
+			return fmt.Errorf("%w: invalid id_token signature", tenant.ErrUnauthorized)
 		}
 		return nil
 	}
-	return fmt.Errorf("%w: unsupported id_token alg %q", ErrUnauthorized, alg)
+	return fmt.Errorf("%w: unsupported id_token alg %q", tenant.ErrUnauthorized, alg)
 }
 
 func classifyJWSAlgorithm(alg string) (crypto.Hash, string, int, error) {
@@ -929,11 +931,11 @@ func classifyJWSAlgorithm(alg string) (crypto.Hash, string, int, error) {
 	default:
 		// Ensure sha512 package hashes are linked into crypto.Hash table.
 		_ = sha512.New
-		return 0, "", 0, fmt.Errorf("%w: unsupported id_token alg %q", ErrUnauthorized, alg)
+		return 0, "", 0, fmt.Errorf("%w: unsupported id_token alg %q", tenant.ErrUnauthorized, alg)
 	}
 }
 
-func (p *OIDCProvider) mintPrincipalAndToken(claims map[string]any) (Principal, string, error) {
+func (p *OIDCProvider) mintPrincipalAndToken(claims map[string]any) (tenant.Principal, string, error) {
 	orgKeys := []string{"org_id", "tenant_id", "hd"}
 	if customOrg := strings.TrimSpace(p.cfg.OrgClaim); customOrg != "" {
 		orgKeys = append([]string{customOrg}, orgKeys...)
@@ -949,10 +951,10 @@ func (p *OIDCProvider) mintPrincipalAndToken(claims map[string]any) (Principal, 
 	}
 	userID := firstStringClaim(claims, userKeys...)
 	if userID == "" {
-		return Principal{}, "", fmt.Errorf("%w: OIDC claims contain no user identifier", ErrUnauthorized)
+		return tenant.Principal{}, "", fmt.Errorf("%w: OIDC claims contain no user identifier", tenant.ErrUnauthorized)
 	}
 
-	prin := Principal{
+	prin := tenant.Principal{
 		OrgID:       sanitizeSlug(orgID),
 		UserID:      userID,
 		Email:       firstStringClaim(claims, "email"),
@@ -965,7 +967,7 @@ func (p *OIDCProvider) mintPrincipalAndToken(claims map[string]any) (Principal, 
 	if p.authn != nil && p.authn.Enabled() {
 		signed, err = p.authn.SignToken(prin)
 		if err != nil {
-			return Principal{}, "", err
+			return tenant.Principal{}, "", err
 		}
 	} else {
 		signed = prin.OrgID + ":" + prin.UserID
@@ -989,7 +991,7 @@ func (p *OIDCProvider) lookupRSAPublicKey(ctx context.Context, jwksURI, kid stri
 	if (kid == "" || len(set.rsaByKid) == 1) && set.firstRSA != nil {
 		return set.firstRSA, nil
 	}
-	return nil, fmt.Errorf("%w: RSA signing key %q not found in JWKS", ErrUnauthorized, kid)
+	return nil, fmt.Errorf("%w: RSA signing key %q not found in JWKS", tenant.ErrUnauthorized, kid)
 }
 
 func (p *OIDCProvider) lookupECPublicKey(ctx context.Context, jwksURI, kid string) (*ecdsa.PublicKey, error) {
@@ -1008,12 +1010,12 @@ func (p *OIDCProvider) lookupECPublicKey(ctx context.Context, jwksURI, kid strin
 	if (kid == "" || len(set.ecByKid) == 1) && set.firstEC != nil {
 		return set.firstEC, nil
 	}
-	return nil, fmt.Errorf("%w: EC signing key %q not found in JWKS", ErrUnauthorized, kid)
+	return nil, fmt.Errorf("%w: EC signing key %q not found in JWKS", tenant.ErrUnauthorized, kid)
 }
 
 func (p *OIDCProvider) loadJWKSet(ctx context.Context, jwksURI string, match func(parsedJWKSet) bool) (parsedJWKSet, error) {
 	if strings.TrimSpace(jwksURI) == "" {
-		return parsedJWKSet{}, fmt.Errorf("%w: jwks_uri is not configured", ErrUnauthorized)
+		return parsedJWKSet{}, fmt.Errorf("%w: jwks_uri is not configured", tenant.ErrUnauthorized)
 	}
 	p.mu.Lock()
 	cached := p.jwks
@@ -1249,26 +1251,26 @@ func SanitizeAllowedReturnOrigin(origin string, allowedOrigins []string, enforce
 		return "/", nil
 	}
 	if strings.ContainsAny(trimmed, "\r\n\t\\") {
-		return "", fmt.Errorf("%w: invalid return origin", ErrForbidden)
+		return "", fmt.Errorf("%w: invalid return origin", tenant.ErrForbidden)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: malformed return origin", ErrForbidden)
+		return "", fmt.Errorf("%w: malformed return origin", tenant.ErrForbidden)
 	}
 	if u.User != nil {
-		return "", fmt.Errorf("%w: userinfo not allowed in return origin", ErrForbidden)
+		return "", fmt.Errorf("%w: userinfo not allowed in return origin", tenant.ErrForbidden)
 	}
 	if u.Scheme == "" {
 		if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
 			return trimmed, nil
 		}
-		return "", fmt.Errorf("%w: invalid relative return origin", ErrForbidden)
+		return "", fmt.Errorf("%w: invalid relative return origin", tenant.ErrForbidden)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("%w: unsupported return origin scheme %q", ErrForbidden, u.Scheme)
+		return "", fmt.Errorf("%w: unsupported return origin scheme %q", tenant.ErrForbidden, u.Scheme)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("%w: missing return origin host", ErrForbidden)
+		return "", fmt.Errorf("%w: missing return origin host", tenant.ErrForbidden)
 	}
 
 	normalizedOrigin := strings.ToLower(u.Scheme + "://" + u.Host)
@@ -1292,7 +1294,7 @@ func SanitizeAllowedReturnOrigin(origin string, allowedOrigins []string, enforce
 			}
 		}
 		if !matched {
-			return "", fmt.Errorf("%w: return origin %q is not in allowed origins", ErrForbidden, normalizedOrigin)
+			return "", fmt.Errorf("%w: return origin %q is not in allowed origins", tenant.ErrForbidden, normalizedOrigin)
 		}
 	}
 	return cleanTarget, nil

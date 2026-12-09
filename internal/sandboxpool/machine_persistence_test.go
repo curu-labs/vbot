@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/agent-core/tenant"
 	_ "modernc.org/sqlite"
 )
 

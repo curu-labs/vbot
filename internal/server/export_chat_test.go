@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {

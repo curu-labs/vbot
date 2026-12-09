@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/policy"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) prepareSkillsTool(

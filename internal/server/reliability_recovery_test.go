@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/queue"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/queue"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/gorilla/websocket"
 )
 

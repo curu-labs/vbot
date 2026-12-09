@@ -4,17 +4,12 @@ Thank you for your interest in contributing to **VBot**! This document outlines 
 
 ## Prerequisites
 
-- **Go** `>= 1.26.2` (see [`cloud/go.mod`](cloud/go.mod))
-- **Rust** stable (`cargo`, `rustfmt`, `clippy`; matching the CI toolchain)
-- **Node.js** `>= 20.19` (or `>= 22.12`) and **pnpm** `10.x`
-- Platform dependencies for Tauri 2 (only needed when compiling the native desktop shell `vcoder-desktop` with `--features tauri-shell`):
-  - **macOS**: Xcode Command Line Tools
-  - **Linux (Debian/Ubuntu)**: `libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev`
-  - **Windows**: Microsoft C++ Build Tools + WebView2
+- **Go** `>= 1.26.2` (see [`go.mod`](go.mod))
+- **Rust** stable, only if you want to run the real-runner e2e tests (the runner is built from [`agent-core`](https://github.com/curu-labs/agent-core))
 
 ## Local Development Setup
 
-Follow the [source setup in the README](README.md#从源码本地运行) to build the workbench, load local configuration, start the control plane, sign in, and configure a model. The same section includes the optional Tauri desktop command; install the platform dependencies above before using it.
+Follow the [local build section in the README](README.md#本地构建与启动) to build and start `bot-controld`, then connect the [`vbot-app`](https://github.com/curu-labs/vbot-app) desktop workbench.
 
 Use the checks below to validate your changes before submitting a pull request.
 
@@ -22,27 +17,25 @@ Use the checks below to validate your changes before submitting a pull request.
 
 Before submitting changes, make sure your code respects VBot's core boundaries (see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for full details):
 
-1. **Zero-Secret Sandbox**: Never pass plaintext LLM API keys, GitHub/Gitea PATs, or MCP tokens into `vcoder-runner` environments or tool outputs. All secrets must stay encrypted inside the `cloud/` control plane (`ecosystem.Vault`).
+1. **Zero-Secret Sandbox**: Never pass plaintext LLM API keys, GitHub/Gitea PATs, or MCP tokens into `vcoder-runner` environments or tool outputs. All secrets must stay encrypted inside the control plane (`internal/ecosystem.Vault`).
 2. **Stateless Multi-Pod Control Plane**: Do not store cross-request coordination state solely in process memory inside `bot-controld`; persist checkpoints, delegations, and schedules in SQL / Redis so horizontal scaling works out of the box.
-3. **Contract-First RPC**: Any change to JSON-RPC frames or event payloads between Client, Control Plane, and Runner must update [`specs/agent-rpc/`](specs/agent-rpc/README.md) and maintain backward compatibility.
-4. **Shared UI Mirror Integrity**: `packages/` is guarded by `pnpm check:ui-sync`. Put VBot-specific views, modals, and cloud bridge logic under `apps/desktop-web/`.
+3. **Agent core lives in `agent-core`**: The Agent Loop, model gateway, prompts, approval policy, runner hub, session store and the `agent-rpc` contract come from [`github.com/curu-labs/agent-core`](https://github.com/curu-labs/agent-core). Do not copy or patch them here; change agent-core, release, then bump the version in `go.mod`.
+4. **Contract-First RPC**: Any change to JSON-RPC frames or event payloads between Client, Control Plane, and Runner must update `specs/agent-rpc/` in agent-core (Go and Rust sides in the same PR) and maintain backward compatibility.
 
 ## Pre-Submission Checklist
 
 Please run the following checks locally before opening a Pull Request:
 
 ```bash
-pnpm check:ui-sync
-pnpm typecheck
-pnpm build
-cargo test --locked --workspace --manifest-path crates/Cargo.toml
-go -C cloud test -count=1 -race ./...
+gofmt -l .
+go vet ./...
+go test -count=1 -race ./...   # set VCODER_RUNNER_BIN to also run the real-runner e2e tests
 git diff --check
 ```
 
 ## Commit & Pull Request Style
 
-- Use Conventional Commits (`feat(cloud): ...`, `fix(runner): ...`, `docs: ...`, `test: ...`).
+- Use Conventional Commits (`feat: ...`, `fix(server): ...`, `docs: ...`, `test: ...`).
 - Keep PRs focused and include unit or end-to-end `-race` tests for behavioral changes.
 - Never commit `.env` files, API keys, SQLite databases, or compiled binaries.
 

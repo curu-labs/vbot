@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	_ "modernc.org/sqlite"
 )
 

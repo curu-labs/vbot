@@ -1,8 +1,8 @@
 # VBot Control Plane (`vbot-controld`) 架构与开发指南
 
-维护日期：2026-12-08。本文汇总自 [《VBot 办公化重构与 K8s Coder × VCoder 协同架构方案》](reports/vbot-office-and-coder-vcoder-architecture.md)、[《VCoder × bot-lite 融合与 vbot 架构设计方案》](reports/vcoder-bot-lite-unification-design.md) 与 [《OpenHands 与 Grok Bot 架构演进及社区实战启示》](reports/openhands-and-grok-bot-analysis.md)，统一维护 `vbot-controld` 的北极星目标、多仓职责切分、模块边界、历史迁移台账与门禁标准。
+维护日期：2026-12-09。本文汇总自 [《VBot 办公化重构与 K8s Coder × VCoder 协同架构方案》](reports/vbot-office-and-coder-vcoder-architecture.md)、[《VCoder × bot-lite 融合与 vbot 架构设计方案》](reports/vcoder-bot-lite-unification-design.md) 与 [《OpenHands 与 Grok Bot 架构演进及社区实战启示》](reports/openhands-and-grok-bot-analysis.md)，统一维护 `vbot-controld` 的北极星目标、多仓职责切分、模块边界、历史迁移台账与门禁标准。
 
-> **北极星目标**：在 **1～2 人长期维护整条产品线** 且支撑 **1000+ 并发云端用户** 的约束下，将产品线按运行时与职责清晰拆分为 **`vbot-app`（纯 Tauri 2 桌面客户端 + 内嵌本地 Rust Runner）**、**`vbot-controld`（100% 纯 Go 7×24 轻办公 AI 同事控制面 + 持久办公容器池守护）**、**`vcoder-cloud`（运行于用户既有 K8s `Coder` 常驻主力工作区的云端 SWE 编程控制面 + 权威 Rust `vcoder-runner`）**、**`vbot-hub`（声明式岗位包 / Skills / MCP JSON 目录）** 与 **`vbot-deploy`（Docker / K8s / Coder Terraform 编排）**，配合本地 `vcoder`（CLI + VSCode），实现各司其职与单源复用。
+> **北极星目标**：在 **1～2 人长期维护整条产品线** 且支撑 **1000+ 并发云端用户** 的约束下，将产品线按运行时与职责清晰拆分为 **`vbot-app`（纯 Tauri 2 桌面客户端 + 内嵌本地 Rust Runner）**、**`vbot-controld`（100% 纯 Go 7×24 轻办公 AI 同事控制面 + 持久办公容器池守护）**、**`vcoder-cloud`（运行于用户既有 K8s `Coder` 常驻主力工作区的云端 SWE 编程控制面）**、**`agent-core`（两套云端控制面共用的 Go Agent 内核 + Rust `vcoder-runner` 执行器 + `agent-rpc` 协议）**、**`vbot-hub`（声明式岗位包 / Skills / MCP JSON 目录）** 与 **`vbot-deploy`（Docker / K8s / Coder Terraform 编排）**，配合本地 `vcoder`（CLI + VSCode），实现各司其职与单源复用。
 
 ---
 
@@ -14,9 +14,10 @@
 
 | 仓库 | 定位与覆盖范围 | 技术栈 | 演进策略 |
 | :--- | :--- | :--- | :--- |
-| **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 通过 `pnpm sync:runner` 同步 `vcoder-cloud` 权威 Runner；`packages/{core-contracts,shared,ui}`（`@vbot/*`）已收归本仓自主维护，不再同步 `VCoder` |
+| **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 按版本（Cargo `git + tag`）引用 `agent-core` 的 `vcoder-runner`；`packages/{core-contracts,shared,ui}`（`@vbot/*`）已收归本仓自主维护，不再同步 `VCoder` |
 | **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面与云电脑伴生守护**：`bot-controld`、`provisionerd`、`vm-browserd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），不内嵌静态前端资产 |
-| **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面与权威执行引擎**：`vcoder-cloudd` + `crates/vcoder-*` | Go + Rust | 唤醒用户常驻 K8s Coder Workspace，锁定独立 Git Worktree 执行编译单测与受控提 PR |
+| **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面**：`vcoder-cloudd` | 100% Go | 唤醒用户常驻 K8s Coder Workspace，锁定独立 Git Worktree 执行编译单测与受控提 PR |
+| **`curu-labs/agent-core`** | **共享 Agent 内核**：Go Agent Loop / 模型网关 / 提示词 / 审批策略 / Runner Hub / 会话存储，Rust `vcoder-runner` 执行器，`specs/agent-rpc` 协议 | Go + Rust | 唯一可修改源；一个 tag 同时发布 Go module 与 Rust crate，下游按版本引用 |
 | **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；通过外部挂载 `VBOT_HUB_DIR` 运行时动态同步与热更新入库 |
 | **`curu-labs/vbot-deploy`** | **镜像与集群编排**：多阶段 Dockerfiles、Docker Compose、K8s 清单与 Coder Terraform 自启动模块 | Docker / K8s YAML / HCL | 统一编排双层云工作区与沙箱 `NetworkPolicy` |
 | **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 自用对话 UI（`@vcoder/shared`、`@vcoder/ui`，与 `vbot-app` 的 `@vbot/*` 各自独立演进） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
@@ -34,17 +35,18 @@
    - 云端执行环境采用 **一人一机持久 Machine**（空闲 30 分钟 `Stop` 休眠保留 `/workspace` 磁盘卷，有任务或连接时自动 `Start` 唤醒，辅以少量预热池消除首次冷启动）。
 4. **办公（`vbot`）与云端重度研发（`vcoder-cloud` × K8s `Coder`）双仓协同**：
    - **日常办公去 SWE 化（`vbot`）**：常驻 Bot 会话默认采用办公系统提示词（`BuildOfficeBotSystemPrompt`）与精简办公工具集（`OfficeBotToolSpecs`），运行在 `VBot` 独立的轻量办公/浏览器容器池（`1~2C / 2Gi` + `5Gi` 持久办公 PVC，空闲 30 分钟删计算 Pod 保卷）。
-   - **重度研发独立成 `vcoder-cloud` 并复用 K8s Coder**：新建独立仓库 `curu-labs/vcoder-cloud`，直接复用成熟的 Go SWE Agent Core 与权威 Rust `vcoder-runner`（由 Coder 模板 `coder_script` `run_on_start = true` 在用户常驻主力 Coder Workspace Pod 内自启动反向连接）；`VBot` 遇到编程需求时派单给 `vcoder-cloud`，按需唤醒用户的 Coder Workspace 并在 `WorkspaceGuard` 硬锁定的 `~/.vcoder/worktrees/<repo>-<task_id>` 独立 Git Worktree 内完成编译测试、受控提 PR 及一键跳转 Coder Web IDE / VS Code Remote 现场接手（详见 [双核分仓架构方案](reports/vbot-office-and-coder-vcoder-architecture.md)）。
+   - **重度研发独立成 `vcoder-cloud` 并复用 K8s Coder**：新建独立仓库 `curu-labs/vcoder-cloud`，与本仓共用 `agent-core` 的 Go Agent 内核与 Rust `vcoder-runner`（由 Coder 模板 `coder_script` `run_on_start = true` 在用户常驻主力 Coder Workspace Pod 内自启动反向连接）；`VBot` 遇到编程需求时派单给 `vcoder-cloud`，按需唤醒用户的 Coder Workspace 并在 `WorkspaceGuard` 硬锁定的 `~/.vcoder/worktrees/<repo>-<task_id>` 独立 Git Worktree 内完成编译测试、受控提 PR 及一键跳转 Coder Web IDE / VS Code Remote 现场接手（详见 [双核分仓架构方案](reports/vbot-office-and-coder-vcoder-architecture.md)）。
 5. **协作模型克制务实**：
    - 坚持 **单 Bot 唯一主会话**（不做同角色多并行会话）与 **双层记忆**（用户维护的 `user_facts` + Bot 维护的 `bot_memories`）。
    - 跨岗位协同采用 **前台 1-on-1（首席/专职 Bot）+ 后台 `send_message / handoff` 持久化防环委派 + 一键 Handoff Fork**；一期不做端内原生多 Bot 群聊界面（原因见 [OpenHands 与 Grok Bot 调研报告](reports/openhands-and-grok-bot-analysis.md)）。
 
-### 1.3 与 `vcoder-cloud` 的代码边界（各自维护）
+### 1.3 与 `agent-core`、`vcoder-cloud` 的代码边界
 
-- **源码归属**：`internal/{protocol,ecosystem,tenant,cluster,llm,runner}` 与 `specs/agent-rpc` 最初复制自 `vcoder-cloud`，现已**完全归本仓所有**并独立演进；两仓之间不存在源码同步、Go module 依赖或 CI 依赖，也不承诺保持一致。对端的修复如需引入，按普通变更在本仓重新实现并评审。
-- **协议兼容**：与 `vcoder-runner` 之间的线上协议以本仓 [`specs/agent-rpc/golden_vectors.json`](../specs/agent-rpc/golden_vectors.json) 为准，由 `internal/protocol` 契约测试无条件守护；修改协议帧须同步更新样本并通知 Runner 维护方。
-- **运行时交互**：仅保留服务间调用——`internal/vcodercloud` 通过 HTTP 向 `vcoder-cloudd` 派发编程任务（未配置 `VBOT_VCODER_CLOUD_URL` 时不启用），Runner 通过 WSS 反向连接控制面。
-- **真实 Runner E2E**：`e2e/` 不再从任何相邻仓库源码编译 Runner；仅当显式设置 `VCODER_RUNNER_BIN` 时运行，否则自动跳过（CI 默认跳过）。
+- **Agent 内核来自 `agent-core`**：`loop`、`llm`、`prompt`、`policy`、`queue`、`runner`、`protocol`、`session`、`cluster`、`tenant`（鉴权原语）与 `ecosystem`（MCP / WebSearch / Hook / 审计）由 [`github.com/curu-labs/agent-core`](https://github.com/curu-labs/agent-core) 提供，版本以 `go.mod` 为准。本仓不保留副本；内核修改先提交到 agent-core 并发版，再在本仓升级版本。本仓通过 `loop.BotHooks` 接入业务，Bot 使用 `Scenario = office`（办公提示词、办公工具集、办公压缩提示词）。
+- **本仓自有**：`internal/ecosystem`（Vault、SSRF 防护、App/MCP 连接、BYOK、本地账号等业务部分）与 `internal/sso`（OIDC 登录）。它们与 agent-core 的同名/相关包同时使用时，以 import 别名区分（例如 `coreeco`）。
+- **协议兼容**：与 `vcoder-runner` 之间的线上协议以 agent-core 的 `specs/agent-rpc/golden_vectors.json` 为准，Go 与 Rust 两侧契约测试在 agent-core 内同提交校验。
+- **与 `vcoder-cloud` 的关系**：仅保留运行时服务调用——`internal/vcodercloud` 通过 HTTP 向 `vcoder-cloudd` 派发编程任务（未配置 `VBOT_VCODER_CLOUD_URL` 时不启用）。两仓之间不存在源码同步、Go module 依赖或 CI 依赖。
+- **真实 Runner E2E**：`e2e/` 需要 `VCODER_RUNNER_BIN`，本地未设置时自动跳过；CI 按 `go.mod` 中的 agent-core 版本检出并编译 Runner，始终运行 E2E。只依赖内核的 Runner 场景测试位于 agent-core 的 `e2e/`。
 
 ---
 
@@ -52,14 +54,14 @@
 
 | 目录 | 职责边界 | 禁止事项 |
 | :--- | :--- | :--- |
-| [`specs/agent-rpc`](../specs/agent-rpc/README.md) | 跨边界 JSON-RPC / 事件流契约、错误码、黄金测试样本 | 禁止放有状态业务实现或特定平台私有依赖 |
 | [`cmd/bot-controld`](../cmd/bot-controld/main.go) | 无状态办公协同控制面入口：装配 OIDC/JWT、Vault、SQLite/PG、Redis Streams、声明式 `vbot-hub/mcp` 同步与飞书/Coder 桥接 | 禁止在 `ControlPlane` 上导出明文主密钥字段；禁止托管前端静态网页 |
 | [`cmd/provisionerd`](../cmd/provisionerd/main.go) | 持久 Office Machine 容器/微虚拟机供给守护（`Create / Start / Stop / Destroy / Status`） | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
 | [`cmd/vm-browserd`](../cmd/vm-browserd/main.go) | 云端 Office Machine 内伴生守护：CDP 可访问性树浏览器工具与 Xvnc 反向隧道接管 | 本地桌面端不打包该守护，仅随云端 Machine 镜像按需启动 |
 | [`internal/server`](../internal/server/) | 按业务域拆分的 JSON-RPC 与 HTTP 处理器（`bot_rpc`、`delegation_rpc`、`feishu_rpc`、`takeover_browser_rpc`、`skills_rpc`、`market_share_rpc`、`app_oauth_rpc`、`workspace_files_rpc`、`llm_admin_rpc`） | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
 | [`internal/ecosystem`](../internal/ecosystem/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲）、防 DNS 重绑定 Streamable HTTP MCP、声明式目录同步与 BYOK 模型网关 | 禁止将明文凭据拼入工具返回值或日志 |
-| [`internal/coder`](../internal/coder/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
-| [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（可选：仅在设置 `VCODER_RUNNER_BIN` 时运行，否则跳过） | 禁止依赖公网外部服务；禁止从相邻仓库源码构建依赖 |
+| [`internal/sso`](../internal/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 agent-core `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
+| [`internal/vcodercloud`](../internal/vcodercloud/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
+| [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（需 `VCODER_RUNNER_BIN`；CI 按 agent-core 版本编译 Runner 后始终运行） | 禁止依赖公网外部服务 |
 
 ---
 
@@ -138,8 +140,11 @@
 
 ```sh
 # 1. 运行全量 Go 单元测试与真 vcoder-runner 端到端竞态测试
-#    （e2e 自动读取 VCODER_RUNNER_BIN，或从相邻 ../vcoder-cloud/crates、../vbot-app/crates 编译）
-go test -count=1 -race ./...
+#    Runner 从 go.mod 中锁定的 agent-core 版本编译（未设置 VCODER_RUNNER_BIN 时 e2e 自动跳过）
+v=$(go list -m -f '{{.Version}}' github.com/curu-labs/agent-core)
+git clone -q --depth 1 --branch "$v" https://github.com/curu-labs/agent-core /tmp/agent-core-$v
+cargo build --locked --manifest-path /tmp/agent-core-$v/crates/Cargo.toml -p vcoder-runner
+VCODER_RUNNER_BIN=/tmp/agent-core-$v/crates/target/debug/vcoder-runner go test -count=1 -race ./...
 
 # 2. 编译三大纯 Go 服务端守护进程
 go build -o bin/bot-controld ./cmd/bot-controld

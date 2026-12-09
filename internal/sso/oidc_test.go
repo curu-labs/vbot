@@ -1,4 +1,4 @@
-package tenant
+package sso
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"github.com/curu-labs/agent-core/tenant"
 	"io"
 	"math/big"
 	"net/http"
@@ -115,7 +116,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 		})
 	})
 
-	authn := NewAuthenticator("super-secret-enterprise-hmac")
+	authn := tenant.NewAuthenticator("super-secret-enterprise-hmac")
 	oidc := NewOIDCProvider(OIDCConfig{
 		ProviderName: "Enterprise SSO",
 		IssuerURL:    issuer,
@@ -145,7 +146,7 @@ func TestOIDCAuthorizationCodePKCEAndJWKSValidation(t *testing.T) {
 		t.Fatalf("unexpected return origin: %q", returnOrigin)
 	}
 
-	// Verify issued VCoder JWT passes Authenticator.VerifyBearer
+	// Verify issued VCoder JWT passes tenant.Authenticator.VerifyBearer
 	verified, err := authn.VerifyBearer(vcoderJWT)
 	if err != nil || verified.UserID != "alice.wang" || verified.OrgID != "org_acme_rd" {
 		t.Fatalf("VerifyBearer failed: %v (%+v)", err, verified)
@@ -293,7 +294,7 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		})
 	})
 
-	authn := NewAuthenticator("shared-cluster-jwt-secret")
+	authn := tenant.NewAuthenticator("shared-cluster-jwt-secret")
 	hc := &http.Client{Transport: handlerRoundTripper{handler: mux}}
 	cfg := OIDCConfig{
 		ProviderName: "Corp IAM",
@@ -305,6 +306,7 @@ func TestOIDCEnterpriseES256BasicAuthAndUserinfoEnrichment(t *testing.T) {
 		OrgClaim:     "dept_id",
 		Scopes:       []string{"openid", "profile", "email", "emp_info"},
 		HTTPClient:   hc,
+		StateSecret:  "shared-cluster-jwt-secret",
 	}
 
 	// Simulate stateless cross-Pod login: Pod A starts auth flow, Pod B handles callback without shared memory.
@@ -398,7 +400,7 @@ func TestOIDCHS256PostFallbackAndDiscoveryLessOAuth2Mode(t *testing.T) {
 		})
 	})
 
-	authn := NewAuthenticator("vbot-jwt-secret")
+	authn := tenant.NewAuthenticator("vbot-jwt-secret")
 	oidc := NewOIDCProvider(OIDCConfig{
 		IssuerURL:        issuer,
 		ClientID:         clientID,

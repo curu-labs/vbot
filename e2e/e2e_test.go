@@ -15,16 +15,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/cluster"
-	"github.com/curu-labs/vbot-controld/internal/ecosystem"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/policy"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/agent-core/cluster"
+	"github.com/curu-labs/agent-core/ecosystem"
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/server"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -94,11 +94,10 @@ func bridgeSubprocessStdio(r io.ReadCloser, w io.WriteCloser) net.Conn {
 	return srvConn
 }
 
-// requireRunnerBin returns the path of a prebuilt `vcoder-runner` binary supplied
-// via VCODER_RUNNER_BIN. The runner is maintained in a separate repository and is
-// not built from source here; real-runner E2E tests are opt-in and are skipped when
-// no binary is provided. Wire compatibility is covered unconditionally by the
-// golden-vector contract tests in internal/protocol.
+// requireRunnerBin returns the path of a `vcoder-runner` binary supplied via
+// VCODER_RUNNER_BIN. The runner lives in github.com/curu-labs/agent-core; CI builds
+// it from the agent-core version pinned in go.mod. Locally the tests are skipped
+// when the variable is unset. Core-only runner scenarios are tested in agent-core/e2e.
 func requireRunnerBin(t *testing.T) string {
 	t.Helper()
 	bin := strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))

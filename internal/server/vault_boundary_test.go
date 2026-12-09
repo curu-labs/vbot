@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testing.T) {

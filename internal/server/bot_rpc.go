@@ -7,13 +7,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 type PendingInboxItem struct {

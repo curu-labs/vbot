@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/google/uuid"
 )
 

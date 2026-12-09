@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/cluster"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/policy"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/queue"
-	"github.com/curu-labs/vbot-controld/internal/runner"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/agent-core/cluster"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/queue"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/gorilla/websocket"
 )
 

@@ -15,16 +15,18 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/cluster"
+	"github.com/curu-labs/agent-core/cluster"
+	coreeco "github.com/curu-labs/agent-core/ecosystem"
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/policy"
-	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
 	"github.com/curu-labs/vbot-controld/internal/server"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/internal/sso"
 )
 
 func main() {
@@ -274,7 +276,7 @@ func main() {
 	}
 
 	authn := tenant.NewAuthenticator(*jwtSecret)
-	var oidcProv *tenant.OIDCProvider
+	var oidcProv *sso.OIDCProvider
 	if *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != "")) {
 		var parsedScopes []string
 		for _, sc := range strings.FieldsFunc(*oidcScopes, func(r rune) bool {
@@ -284,7 +286,7 @@ func main() {
 				parsedScopes = append(parsedScopes, trimmed)
 			}
 		}
-		oidcProv = tenant.NewOIDCProvider(tenant.OIDCConfig{
+		oidcProv = sso.NewOIDCProvider(sso.OIDCConfig{
 			ProviderName:       *oidcProviderName,
 			IssuerURL:          *oidcIssuer,
 			ClientID:           *oidcClientID,
@@ -304,6 +306,8 @@ func main() {
 			SkipIssuerCheck:    *oidcSkipIssuerCheck,
 			CACertPath:         *oidcCACert,
 			InsecureSkipVerify: *oidcInsecureTLS,
+			// Same seed as before the sso/tenant split: the cluster-shared JWT secret.
+			StateSecret: *jwtSecret,
 		}, authn)
 		db, pg := store.Database()
 		oidcProv.AttachSQLStore(db, pg)
@@ -363,7 +367,7 @@ func main() {
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 
-	webSearchMgr := ecosystem.NewWebSearchFromEnv(
+	webSearchMgr := coreeco.NewWebSearchFromEnv(
 		*webSearchBackend,
 		*webSearchBaseURL,
 		*webSearchModel,

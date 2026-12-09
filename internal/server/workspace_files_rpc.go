@@ -12,9 +12,9 @@ import (
 	"path"
 	"strings"
 
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 const (

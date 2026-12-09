@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 var ErrNotConfigured = errors.New("vcoder-cloud service endpoint is not configured (set -vcoder-cloud-url / VBOT_VCODER_CLOUD_URL)")

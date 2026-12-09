@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/browser"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/takeover"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/google/uuid"
 )
 

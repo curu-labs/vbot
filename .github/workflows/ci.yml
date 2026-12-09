@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   go-control-plane:
-    name: Go Control Plane (-race)
+    name: Go Control Plane (-race, real runner e2e)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout vbot-controld
@@ -30,8 +30,36 @@ jobs:
           go-version-file: vbot-controld/go.mod
           cache-dependency-path: vbot-controld/go.sum
 
-      # Real vcoder-runner E2E tests are opt-in (set VCODER_RUNNER_BIN) and are skipped here;
-      # wire compatibility is enforced by the golden-vector contract tests in internal/protocol.
+      # Build vcoder-runner from exactly the agent-core version pinned in go.mod, so the
+      # e2e tests always exercise the Go brain and the Rust executor from the same release.
+      - name: Resolve agent-core version
+        id: core
+        working-directory: vbot-controld
+        run: echo "ref=$(go list -m -f '{{.Version}}' github.com/curu-labs/agent-core)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout agent-core ${{ steps.core.outputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: curu-labs/agent-core
+          ref: ${{ steps.core.outputs.ref }}
+          path: agent-core
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent-core/crates
+
+      - name: Build vcoder-runner
+        run: cargo build --locked --manifest-path agent-core/crates/Cargo.toml -p vcoder-runner
+
+      - name: gofmt
+        working-directory: vbot-controld
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: go vet
+        working-directory: vbot-controld
+        run: go vet ./...
+
       - name: Run Go race test suite
         working-directory: vbot-controld
-        run: go test -count=1 -race ./...
+        run: VCODER_RUNNER_BIN="$GITHUB_WORKSPACE/agent-core/crates/target/debug/vcoder-runner" go test -count=1 -race ./...

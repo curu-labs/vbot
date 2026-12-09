@@ -14,18 +14,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/channel"
 	"github.com/curu-labs/vbot-controld/internal/delegate"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/gitforge"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
-	"github.com/curu-labs/vbot-controld/internal/session"
+	"github.com/curu-labs/vbot-controld/internal/sso"
 	"github.com/curu-labs/vbot-controld/internal/takeover"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/internal/vcodercloud"
 	"github.com/gorilla/websocket"
 )
@@ -43,8 +44,8 @@ type ControlPlane struct {
 	Runners               *runner.Hub
 	Engine                *loop.Engine
 	Authn                 *tenant.Authenticator
-	OIDC                  *tenant.OIDCProvider
-	SSO                   tenant.SSOProvider
+	OIDC                  *sso.OIDCProvider
+	SSO                   sso.SSOProvider
 	Sandboxes             *sandboxpool.Manager
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
@@ -275,7 +276,7 @@ func (cp *ControlPlane) bindOIDCStore() {
 	}
 }
 
-func (cp *ControlPlane) activeSSO() tenant.SSOProvider {
+func (cp *ControlPlane) activeSSO() sso.SSOProvider {
 	cp.bindOIDCStore()
 	if cp.SSO != nil && cp.SSO.Enabled() {
 		return cp.SSO
@@ -314,11 +315,11 @@ func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	sso := cp.activeSSO()
-	oidcOn := sso != nil
+	provider := cp.activeSSO()
+	oidcOn := provider != nil
 	provName := "Enterprise SSO"
 	if oidcOn {
-		provName = sso.ProviderName()
+		provName = provider.ProviderName()
 	} else if cp.DevSSO {
 		provName = "Dev Enterprise SSO"
 	}
@@ -338,7 +339,7 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if origin == "" {
 		origin = "/"
 	}
-	if sso := cp.activeSSO(); sso != nil {
+	if provider := cp.activeSSO(); provider != nil {
 		var (
 			redirectURL string
 			err         error
@@ -348,12 +349,12 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 		if reqOrigin != "" {
 			fallbackRedirect = reqOrigin + "/auth/callback"
 		}
-		if reqAware, ok := sso.(interface {
+		if reqAware, ok := provider.(interface {
 			BeginAuthFlowForRequest(ctx context.Context, returnOrigin, fallbackRedirectURI, requestOrigin string) (string, string, error)
 		}); ok {
 			redirectURL, _, err = reqAware.BeginAuthFlowForRequest(r.Context(), origin, fallbackRedirect, reqOrigin)
 		} else {
-			redirectURL, _, err = sso.BeginAuthFlow(r.Context(), origin)
+			redirectURL, _, err = provider.BeginAuthFlow(r.Context(), origin)
 		}
 		if err != nil {
 			status := http.StatusInternalServerError
@@ -367,7 +368,7 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cp.DevSSO {
-		safeOrigin, originErr := tenant.SanitizeAllowedReturnOrigin(origin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0)
+		safeOrigin, originErr := sso.SanitizeAllowedReturnOrigin(origin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0)
 		if originErr != nil {
 			http.Error(w, originErr.Error(), http.StatusBadRequest)
 			return
@@ -405,8 +406,8 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request) {
-	sso := cp.activeSSO()
-	if sso == nil {
+	provider := cp.activeSSO()
+	if provider == nil {
 		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
 		return
 	}
@@ -414,7 +415,7 @@ func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request
 		http.Error(w, "IdP returned error: "+errParam, http.StatusUnauthorized)
 		return
 	}
-	prin, vcoderJWT, returnOrigin, err := sso.HandleCallback(
+	prin, vcoderJWT, returnOrigin, err := provider.HandleCallback(
 		r.Context(),
 		r.URL.Query().Get("state"),
 		r.URL.Query().Get("code"),
@@ -436,8 +437,8 @@ func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Re
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sso := cp.activeSSO()
-	if sso == nil {
+	provider := cp.activeSSO()
+	if provider == nil {
 		http.Error(w, "OIDC is not enabled", http.StatusNotFound)
 		return
 	}
@@ -448,7 +449,7 @@ func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Re
 		http.Error(w, "missing id_token", http.StatusBadRequest)
 		return
 	}
-	prin, vcoderJWT, err := sso.VerifyExternalIDToken(r.Context(), req.IDToken)
+	prin, vcoderJWT, err := provider.VerifyExternalIDToken(r.Context(), req.IDToken)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return

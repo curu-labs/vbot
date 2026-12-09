@@ -17,16 +17,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/browser"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/policy"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/runner"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -124,7 +124,16 @@ func waitForSessionIdleOrGateAfter(t *testing.T, h *m6Harness, sessionID string,
 		}
 		meta, merr := h.store.GetSession(ctx, sessionID)
 		entries, _ := h.store.ProjectActiveChain(ctx, sessionID)
-		if merr == nil && meta.TurnStatus != session.TurnRunning && len(entries) >= minEntries && entries[len(entries)-1].Role == session.RoleAssistant {
+		// A gate may be persisted between the ActiveCheckpoint read above and the
+		// meta read: an awaiting_* status means "gate pending", so keep polling, and
+		// re-check the checkpoint before reporting an idle session.
+		if merr == nil && meta.TurnStatus != session.TurnRunning &&
+			meta.TurnStatus != session.TurnAwaitingApproval && meta.TurnStatus != session.TurnAwaitingQuestion &&
+			len(entries) >= minEntries && entries[len(entries)-1].Role == session.RoleAssistant {
+			if cpState, _ = h.store.ActiveCheckpoint(ctx, sessionID); cpState != nil {
+				entries, _ = h.store.ProjectActiveChain(ctx, sessionID)
+				return cpState, entries
+			}
 			return nil, entries
 		}
 		time.Sleep(25 * time.Millisecond)

@@ -7,6 +7,8 @@
 
 `vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
+Agent 内核（Agent Loop、模型网关、提示词、审批策略、Runner Hub、会话存储）与 `vcoder-runner` 执行器来自共享库 **[`agent-core`](https://github.com/curu-labs/agent-core)**，本仓通过 `loop.BotHooks` 接入办公业务。
+
 ## 二进制入口（`cmd/`）
 
 | 二进制 | 职责 | 部署位置 |
@@ -17,7 +19,7 @@
 
 ## 本地构建与启动
 
-需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制（由 Runner 维护方提供，本仓不包含其源码）。
+需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 `go.mod` 中 agent-core 版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
 
 ```bash
 go build -o bin/bot-controld ./cmd/bot-controld
@@ -37,14 +39,15 @@ mkdir -p data
 ```bash
 go test -count=1 -race ./...
 
-# （可选）连同真实 Rust Runner 的端到端测试；未设置时 e2e 用例自动跳过
+# （可选）连同真实 Rust Runner 的端到端测试；未设置时 e2e 用例自动跳过（CI 始终运行）
 VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/...
 ```
 
 ## 关联仓库
 
 - **[`vbot-app`](https://github.com/curu-labs/vbot-app)**：Tauri 2 原生桌面工作台客户端与内嵌本地执行器
-- **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**：K8s Coder 云端编程控制面与权威 Rust `vcoder-runner`
+- **[`agent-core`](https://github.com/curu-labs/agent-core)**：共享 Go Agent 内核、Rust `vcoder-runner` 执行器与 `agent-rpc` 协议
+- **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**：K8s Coder 云端编程控制面
 - **[`vbot-hub`](https://github.com/curu-labs/vbot-hub)**：声明式岗位包（`bots/`）、技能（`skills/`）与 MCP 应用目录（`mcp/*.json`）
 - **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块
 

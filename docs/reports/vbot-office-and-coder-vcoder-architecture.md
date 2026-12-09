@@ -3,6 +3,8 @@
 - **更新日期**：2026-12-07
 - **关联基线**：[VBot 架构与开发指南](../DEVELOPMENT.md) · [VCoder × bot-lite 早期融合方案](vcoder-bot-lite-unification-design.md) · [OpenHands & Grok Bot 调研](openhands-and-grok-bot-analysis.md)
 
+> **2026-12-09 更新**：Go Agent 内核、Rust `vcoder-runner` 执行器与 `specs/agent-rpc` 已从 `vbot-controld` / `vcoder-cloud` 抽出到共享仓库 [`curu-labs/agent-core`](https://github.com/curu-labs/agent-core)，两套控制面与 `vbot-app` 均按版本引用。下文中“`vcoder-cloud` 为权威 Rust 执行器源”“`sync-runner.mjs` SHA-256 单向镜像”等描述已被取代，现以 [架构与开发指南 §1.3](../DEVELOPMENT.md) 为准。
+
 ---
 
 ## 1. 架构演进与分仓决策

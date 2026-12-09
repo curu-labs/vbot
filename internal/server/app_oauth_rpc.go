@@ -8,13 +8,14 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/gitforge"
-	"github.com/curu-labs/vbot-controld/internal/loop"
-	"github.com/curu-labs/vbot-controld/internal/policy"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/session"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/internal/sso"
 )
 
 func (cp *ControlPlane) autoResolvePendingToolGate(ctx context.Context, caller tenant.Principal, toolName, appSlug string) {
@@ -294,7 +295,7 @@ func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(w http.ResponseWriter, r *http
 		return
 	}
 	if strings.TrimSpace(returnOrigin) != "" {
-		if safeOrigin, oerr := tenant.SanitizeAllowedReturnOrigin(returnOrigin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0); oerr == nil && safeOrigin != "" {
+		if safeOrigin, oerr := sso.SanitizeAllowedReturnOrigin(returnOrigin, cp.AllowedOrigins, len(cp.AllowedOrigins) > 0); oerr == nil && safeOrigin != "" {
 			http.Redirect(w, r, safeOrigin, http.StatusFound)
 			return
 		}
