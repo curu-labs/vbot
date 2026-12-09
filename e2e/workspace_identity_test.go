@@ -20,7 +20,7 @@ import (
 )
 
 func TestOldSessionCannotWriteNewDesktopWorkspace(t *testing.T) {
-	bin := buildRustRunner(t)
+	bin := requireRunnerBin(t)
 	workspaceA, workspaceB := t.TempDir(), t.TempDir()
 	identity := func(root string) string { return fmt.Sprintf("desktop::workspace::%x", sha256.Sum256([]byte(root))) }
 	idA, idB := identity(workspaceA), identity(workspaceB)

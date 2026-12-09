@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -96,73 +94,29 @@ func bridgeSubprocessStdio(r io.ReadCloser, w io.WriteCloser) net.Conn {
 	return srvConn
 }
 
-var (
-	buildRunnerOnce sync.Once
-	cachedRunnerBin string
-	cachedRunnerErr error
-)
-
-func buildRustRunner(t *testing.T) string {
+// requireRunnerBin returns the path of a prebuilt `vcoder-runner` binary supplied
+// via VCODER_RUNNER_BIN. The runner is maintained in a separate repository and is
+// not built from source here; real-runner E2E tests are opt-in and are skipped when
+// no binary is provided. Wire compatibility is covered unconditionally by the
+// golden-vector contract tests in internal/protocol.
+func requireRunnerBin(t *testing.T) string {
 	t.Helper()
-	if prebuilt := strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN")); prebuilt != "" {
-		if st, err := os.Stat(prebuilt); err == nil && !st.IsDir() {
-			return prebuilt
-		}
+	bin := strings.TrimSpace(os.Getenv("VCODER_RUNNER_BIN"))
+	if bin == "" {
+		t.Skip("VCODER_RUNNER_BIN not set; skipping real vcoder-runner E2E test")
 	}
-
-	buildRunnerOnce.Do(func() {
-		repoRoot, err := filepath.Abs("..")
-		if err != nil {
-			cachedRunnerErr = fmt.Errorf("resolve repo root: %w", err)
-			return
-		}
-		ext := ""
-		if runtime.GOOS == "windows" {
-			ext = ".exe"
-		}
-		candidates := []string{
-			filepath.Join(repoRoot, "crates"),
-			filepath.Join(repoRoot, "..", "vcoder-cloud", "crates"),
-			filepath.Join(repoRoot, "..", "vbot-app", "crates"),
-		}
-		var cratesDir string
-		for _, c := range candidates {
-			if _, serr := os.Stat(filepath.Join(c, "Cargo.toml")); serr == nil {
-				cratesDir = c
-				break
-			}
-		}
-		if cratesDir == "" {
-			cachedRunnerErr = fmt.Errorf("vcoder-runner crates workspace not found (set VCODER_RUNNER_BIN or check out ../vcoder-cloud)")
-			return
-		}
-		binPath := filepath.Join(cratesDir, "target", "debug", "vcoder-runner"+ext)
-		manifestPath := filepath.Join(cratesDir, "Cargo.toml")
-
-		// Prefer --offline when local Cargo cache is warm (e.g. sandboxed dev); fall back to online --locked on cold CI runners.
-		offlineCmd := exec.Command("cargo", "build", "--offline", "--locked", "-p", "vcoder-runner", "--manifest-path", manifestPath)
-		if _, err := offlineCmd.CombinedOutput(); err == nil {
-			cachedRunnerBin = binPath
-			return
-		}
-
-		cmd := exec.Command("cargo", "build", "--locked", "-p", "vcoder-runner", "--manifest-path", manifestPath)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			cachedRunnerErr = fmt.Errorf("build rust vcoder-runner failed: %w\n%s", err, string(out))
-			return
-		}
-		cachedRunnerBin = binPath
-	})
-
-	if cachedRunnerErr != nil {
-		t.Fatal(cachedRunnerErr)
+	st, err := os.Stat(bin)
+	if err != nil {
+		t.Fatalf("VCODER_RUNNER_BIN=%q is not accessible: %v", bin, err)
 	}
-	return cachedRunnerBin
+	if st.IsDir() {
+		t.Fatalf("VCODER_RUNNER_BIN=%q is a directory, expected an executable", bin)
+	}
+	return bin
 }
 
 func TestCloudGoBrainWithRustRunnerEndToEnd(t *testing.T) {
-	runnerBin := buildRustRunner(t)
+	runnerBin := requireRunnerBin(t)
 
 	// 1. Prepare an isolated target workspace with VCODER.md, a skill, and curly-quote source file.
 	wsDir := t.TempDir()
@@ -487,7 +441,7 @@ func TestCloudGoBrainWithRustRunnerEndToEnd(t *testing.T) {
 }
 
 func TestTurnCancellationAndZeroTrustBoundaryE2E(t *testing.T) {
-	runnerBin := buildRustRunner(t)
+	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
 
 	scriptedLLM := llm.NewScriptedProvider(
@@ -615,7 +569,7 @@ waitCancelled:
 }
 
 func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T) {
-	runnerBin := buildRustRunner(t)
+	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
 	svcFile := filepath.Join(wsDir, "service.go")
 	if err := os.WriteFile(svcFile, []byte("package svc\n\nfunc Version() string {\n\treturn \"v1\"\n}\n"), 0o644); err != nil {
@@ -979,7 +933,7 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 }
 
 func TestPhaseP3P4RewindBackgroundTaskHooksAndMcpE2E(t *testing.T) {
-	runnerBin := buildRustRunner(t)
+	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
 	cfgPath := filepath.Join(wsDir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("env: staging\n"), 0o644); err != nil {

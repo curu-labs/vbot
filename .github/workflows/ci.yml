@@ -19,33 +19,19 @@ jobs:
         with:
           path: vbot-controld
 
-      - name: Checkout vcoder-cloud (authoritative Rust vcoder-runner for E2E)
-        uses: actions/checkout@v4
-        with:
-          repository: curu-labs/vcoder-cloud
-          path: vcoder-cloud
-
       - name: Checkout vbot-hub (external declarative bots, skills, and MCP catalog)
         uses: actions/checkout@v4
         with:
           repository: curu-labs/vbot-hub
           path: vbot-hub
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: vcoder-cloud/crates
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: vbot-controld/go.mod
           cache-dependency-path: vbot-controld/go.sum
 
-      - name: Build vcoder-runner for E2E tests
-        run: cargo build --locked --manifest-path vcoder-cloud/crates/Cargo.toml -p vcoder-runner
-
+      # Real vcoder-runner E2E tests are opt-in (set VCODER_RUNNER_BIN) and are skipped here;
+      # wire compatibility is enforced by the golden-vector contract tests in internal/protocol.
       - name: Run Go race test suite
         working-directory: vbot-controld
-        env:
-          VCODER_RUNNER_BIN: ${{ github.workspace }}/vcoder-cloud/crates/target/debug/vcoder-runner
         run: go test -count=1 -race ./...

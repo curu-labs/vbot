@@ -14,12 +14,12 @@
 
 | 仓库 | 定位与覆盖范围 | 技术栈 | 演进策略 |
 | :--- | :--- | :--- | :--- |
-| **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 通过 `pnpm sync:ui` 同步 `VCoder` 共享 UI，通过 `pnpm sync:runner` 同步 `vcoder-cloud` 权威 Runner |
+| **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 通过 `pnpm sync:runner` 同步 `vcoder-cloud` 权威 Runner；`packages/{core-contracts,shared,ui}`（`@vbot/*`）已收归本仓自主维护，不再同步 `VCoder` |
 | **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面与云电脑伴生守护**：`bot-controld`、`provisionerd`、`vm-browserd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），不内嵌静态前端资产 |
 | **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面与权威执行引擎**：`vcoder-cloudd` + `crates/vcoder-*` | Go + Rust | 唤醒用户常驻 K8s Coder Workspace，锁定独立 Git Worktree 执行编译单测与受控提 PR |
 | **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；通过外部挂载 `VBOT_HUB_DIR` 运行时动态同步与热更新入库 |
 | **`curu-labs/vbot-deploy`** | **镜像与集群编排**：多阶段 Dockerfiles、Docker Compose、K8s 清单与 Coder Terraform 自启动模块 | Docker / K8s YAML / HCL | 统一编排双层云工作区与沙箱 `NetworkPolicy` |
-| **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 权威共享对话 UI 底座（`@vcoder/shared`、`@vcoder/ui`） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
+| **`VCoder`（原仓）** | 开发者本地轻量编码工具：**CLI + VSCode 插件** + 自用对话 UI（`@vcoder/shared`、`@vcoder/ui`，与 `vbot-app` 的 `@vbot/*` 各自独立演进） | 100% TypeScript（Node / Bun） | 专注本地进程内实时结对编码体验 |
 
 ### 1.2 已确认的架构基线
 
@@ -27,9 +27,8 @@
    - 桌面端由 `crates/vcoder-desktop` 驱动窗口、托盘、安全凭据持久化与本机内嵌 `vcoder-runner`，前端为 `apps/desktop-web`。
    - **不保留兼容 Electron 壳，不打包本地 Node/TS `agent-core`**。
    - 用户在桌面端可自由选择执行目标：**本地工作区 Runner**（直接读写本机打开的项目目录与终端）或 **云端持久 Machine Runner**（合上电脑仍 7×24 运行）；两者的模型推理与 Agent Loop 均统一由云端 `bot-controld` 驱动。
-2. **与 `VCoder` 低摩擦共享 `@vcoder/ui`**：
-   - **职责切分**：在 `VCoder` 中先将 `RuntimeEvent` 等纯类型/常量下沉至 `@vcoder/shared`（解除对 `@vcoder/agent-core` 的反向依赖），并将 VSCode 插件不使用的 `cloudBotBridge.ts` 移交至 `vbot/apps/desktop-web`。
-   - **单向镜像复用**：`vbot/packages/{shared,ui}` 作为 `VCoder` 上游源码的只读镜像目录，通过 `pnpm sync:ui` 按稳定 Commit 单向同步并由 CI 守卫只读，免除内部 npm 私服与跨仓构建鉴权负担，同时配合 Tailwind v4 `@source` 与 Vite `resolve.dedupe` 保证零构建怪癖。
+2. **桌面端前端底座自主维护**：
+   - `vbot-app/packages/{core-contracts,shared,ui}` 最初从 `VCoder` 单向镜像而来；自 2026-12 起已移除 `pnpm sync:ui` 与 `check:ui-sync`，包名改为 `@vbot/*`，由 `vbot-app` 独立演进，不再与 `VCoder` 保持源码同步。
 3. **1000+ 并发无状态控制面 + 每用户持久云电脑**：
    - 控制面（`bot-controld`）基于 Go + PostgreSQL + Redis Streams 水平扩展；等待人工审批、提问或桌面接管时，将 `TurnCheckpoint` 与统一 `pending_actions` 落盘并**立即释放 Goroutine**。
    - 云端执行环境采用 **一人一机持久 Machine**（空闲 30 分钟 `Stop` 休眠保留 `/workspace` 磁盘卷，有任务或连接时自动 `Start` 唤醒，辅以少量预热池消除首次冷启动）。
@@ -39,6 +38,13 @@
 5. **协作模型克制务实**：
    - 坚持 **单 Bot 唯一主会话**（不做同角色多并行会话）与 **双层记忆**（用户维护的 `user_facts` + Bot 维护的 `bot_memories`）。
    - 跨岗位协同采用 **前台 1-on-1（首席/专职 Bot）+ 后台 `send_message / handoff` 持久化防环委派 + 一键 Handoff Fork**；一期不做端内原生多 Bot 群聊界面（原因见 [OpenHands 与 Grok Bot 调研报告](reports/openhands-and-grok-bot-analysis.md)）。
+
+### 1.3 与 `vcoder-cloud` 的代码边界（各自维护）
+
+- **源码归属**：`internal/{protocol,ecosystem,tenant,cluster,llm,runner}` 与 `specs/agent-rpc` 最初复制自 `vcoder-cloud`，现已**完全归本仓所有**并独立演进；两仓之间不存在源码同步、Go module 依赖或 CI 依赖，也不承诺保持一致。对端的修复如需引入，按普通变更在本仓重新实现并评审。
+- **协议兼容**：与 `vcoder-runner` 之间的线上协议以本仓 [`specs/agent-rpc/golden_vectors.json`](../specs/agent-rpc/golden_vectors.json) 为准，由 `internal/protocol` 契约测试无条件守护；修改协议帧须同步更新样本并通知 Runner 维护方。
+- **运行时交互**：仅保留服务间调用——`internal/vcodercloud` 通过 HTTP 向 `vcoder-cloudd` 派发编程任务（未配置 `VBOT_VCODER_CLOUD_URL` 时不启用），Runner 通过 WSS 反向连接控制面。
+- **真实 Runner E2E**：`e2e/` 不再从任何相邻仓库源码编译 Runner；仅当显式设置 `VCODER_RUNNER_BIN` 时运行，否则自动跳过（CI 默认跳过）。
 
 ---
 
@@ -53,7 +59,7 @@
 | [`internal/server`](../internal/server/) | 按业务域拆分的 JSON-RPC 与 HTTP 处理器（`bot_rpc`、`delegation_rpc`、`feishu_rpc`、`takeover_browser_rpc`、`skills_rpc`、`market_share_rpc`、`app_oauth_rpc`、`workspace_files_rpc`、`llm_admin_rpc`） | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
 | [`internal/ecosystem`](../internal/ecosystem/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲）、防 DNS 重绑定 Streamable HTTP MCP、声明式目录同步与 BYOK 模型网关 | 禁止将明文凭据拼入工具返回值或日志 |
 | [`internal/coder`](../internal/coder/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
-| [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（自动探测 `VCODER_RUNNER_BIN` 或相邻 `../vcoder-cloud/crates`） | 禁止依赖公网外部服务 |
+| [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（可选：仅在设置 `VCODER_RUNNER_BIN` 时运行，否则跳过） | 禁止依赖公网外部服务；禁止从相邻仓库源码构建依赖 |
 
 ---
 
@@ -67,7 +73,7 @@
 | :--- | :--- | :--- | :--- |
 | `specs/agent-rpc/*` | `specs/agent-rpc/` | 迁入基础协议规范与 `golden_vectors.json`，后续按需扩展 Bot / Pending / Takeover 契约 | 已完成（M1） |
 | `crates/vcoder-*`（全部 7 个 crate） | `crates/` | 原样迁入 Cargo Workspace，保持无 WebView 环境下 `cargo test --workspace` 可直接运行 | 已完成（M1） |
-| `packages/{shared,ui}`（剥离 `cloudBotBridge` 与 Node 专属入口后） | `packages/{core-contracts,shared,ui}` | 已落地 `pnpm sync:ui` 单向同步脚本与 `pnpm check:ui-sync` SHA-256 只读守卫 | 已完成（M1） |
+| `packages/{shared,ui}`（剥离 `cloudBotBridge` 与 Node 专属入口后） | `packages/{core-contracts,shared,ui}` | 已落地 `pnpm sync:ui` 单向同步脚本与 `pnpm check:ui-sync` SHA-256 只读守卫（2026-12 已移除，收归 `@vbot/*` 自主维护） | 已完成（M1） |
 | `apps/desktop-shell/webview` + `packages/ui/src/cloudBotBridge.ts` | `apps/desktop-web/` | 收敛桌面壳桥接与云端 Bot 专属视图，配置 Tailwind v4 `@source` 与 React/Zustand `dedupe` | 已完成（M1） |
 | `services/agent-core/*` | `cloud/` | 作为 `bot-controld` 底座迁入，并补齐滑动窗口 `StuckDetector` 与陈旧 `Observation` 掩码 | 已完成（M1） |
 

@@ -17,7 +17,7 @@
 
 ## 本地构建与启动
 
-需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需从 [`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud) 或 [`vbot-app`](https://github.com/curu-labs/vbot-app) 构建 `vcoder-runner`。
+需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制（由 Runner 维护方提供，本仓不包含其源码）。
 
 ```bash
 go build -o bin/bot-controld ./cmd/bot-controld
@@ -36,6 +36,9 @@ mkdir -p data
 
 ```bash
 go test -count=1 -race ./...
+
+# （可选）连同真实 Rust Runner 的端到端测试；未设置时 e2e 用例自动跳过
+VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/...
 ```
 
 ## 关联仓库
