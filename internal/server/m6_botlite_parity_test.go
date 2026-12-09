@@ -867,6 +867,8 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 		Mode:          protocol.RunnerModeCloudVM,
 		WorkspaceRoot: "/workspace",
 		AuthToken:     devTok,
+		// The hub only sends a runner operations it advertised (agent-rpc 1.1).
+		Capabilities: []string{"fs.read", "fs.write", "bash.exec"},
 	}, &regOut); err != nil {
 		t.Fatalf("runner.register failed: %v", err)
 	}
