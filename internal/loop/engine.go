@@ -46,6 +46,7 @@ type Config struct {
 	MaxIterations       int
 	MaxSubagentSteps    int
 	AutoCompactTokenCap int
+	MaxCompactFailures  int
 	MaxToolResultChars  int
 	Limiter             *tenant.Limiter
 	MCP                 *ecosystem.McpManager
@@ -54,6 +55,8 @@ type Config struct {
 	Audit               *ecosystem.AuditSink
 	Bots                BotHooks
 }
+
+const DefaultMaxCompactFailures = 3
 
 // Engine drives multi-tenant, checkpoint-resumable Cloud Agent Turns across stateless worker pods.
 type Engine struct {
@@ -65,8 +68,9 @@ type Engine struct {
 	cfg      Config
 	botHooks BotHooks
 
-	mu       sync.Mutex
-	sessions map[string]*sessionRuntime
+	mu           sync.Mutex
+	sessions     map[string]*sessionRuntime
+	compactFails map[string]int
 }
 
 func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker, provider llm.Provider, cfg Config) *Engine {
@@ -79,6 +83,9 @@ func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker,
 	if cfg.AutoCompactTokenCap <= 0 {
 		cfg.AutoCompactTokenCap = 120_000
 	}
+	if cfg.MaxCompactFailures <= 0 {
+		cfg.MaxCompactFailures = DefaultMaxCompactFailures
+	}
 	if cfg.MaxToolResultChars <= 0 {
 		cfg.MaxToolResultChars = 32_000
 	}
@@ -87,14 +94,15 @@ func NewEngine(store session.Store, runners RunnerClient, broker *policy.Broker,
 		lim = tenant.NewLimiter(tenant.QuotaConfig{})
 	}
 	return &Engine{
-		store:    store,
-		runners:  runners,
-		policy:   broker,
-		provider: provider,
-		limiter:  lim,
-		cfg:      cfg,
-		botHooks: cfg.Bots,
-		sessions: make(map[string]*sessionRuntime),
+		store:        store,
+		runners:      runners,
+		policy:       broker,
+		provider:     provider,
+		limiter:      lim,
+		cfg:          cfg,
+		botHooks:     cfg.Bots,
+		sessions:     make(map[string]*sessionRuntime),
+		compactFails: make(map[string]int),
 	}
 }
 
@@ -789,7 +797,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			streamRes.Usage.InputTokens+streamRes.Usage.OutputTokens,
 		)
 		if isBotSession && hooks != nil {
-			hooks.RecordBotUsage(bg, sessionID, streamRes.Usage.InputTokens, streamRes.Usage.OutputTokens)
+			hooks.RecordBotUsage(bg, sessionID, activeModel, streamRes.Usage)
 		}
 
 		var assistantBlocks []session.ContentBlock
@@ -839,7 +847,7 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 		}
 
 		if len(streamRes.ToolCalls) == 0 {
-			if streamRes.Usage.InputTokens >= e.cfg.AutoCompactTokenCap {
+			if (streamRes.Usage.InputTokens >= e.cfg.AutoCompactTokenCap || estimateEntriesTokens(chain) >= e.cfg.AutoCompactTokenCap) && !e.isCompactStopped(turnID) {
 				e.runLLMAutoCompact(ctx, meta, turnID, sysPrompt, streamRes.Usage.InputTokens, isBotSession)
 			}
 			if !e.finishTurn(sessionID, turnID, session.TurnCompleted, nil) {
@@ -930,17 +938,70 @@ func (e *Engine) runTurnFromIteration(ctx context.Context, sessionID, turnID str
 			e.finishTurn(sessionID, turnID, session.TurnFailed, errors.New(assess.Message))
 			return
 		}
+
+		estAfterStep := estimateEntriesTokens(chain) + estimateBlocksTokens(assistantBlocks) + estimateBlocksTokens(toolResults)
+		if (streamRes.Usage.InputTokens >= e.cfg.AutoCompactTokenCap || estAfterStep >= e.cfg.AutoCompactTokenCap) && !e.isCompactStopped(turnID) {
+			e.runLLMAutoCompact(ctx, meta, turnID, sysPrompt, streamRes.Usage.InputTokens, isBotSession)
+		}
 	}
 
 	e.finishTurn(sessionID, turnID, session.TurnFailed, errors.New("exceeded maximum agent loop iterations"))
 }
 
+func estimateBlocksTokens(blocks []session.ContentBlock) int {
+	bytesCount := 0
+	for _, b := range blocks {
+		bytesCount += len(b.Text) + len(b.Content) + len(b.ToolName) + len(b.Input)
+	}
+	return bytesCount / 3
+}
+
+func estimateEntriesTokens(entries []session.Entry) int {
+	total := 0
+	for _, ent := range entries {
+		total += estimateBlocksTokens(ent.Blocks)
+	}
+	return total
+}
+
+func (e *Engine) isCompactStopped(turnID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.compactFails[turnID] >= e.cfg.MaxCompactFailures
+}
+
+func (e *Engine) recordCompactOutcome(sessionID, turnID string, succeeded bool) {
+	e.mu.Lock()
+	if succeeded {
+		delete(e.compactFails, turnID)
+		e.mu.Unlock()
+		return
+	}
+	e.compactFails[turnID]++
+	fails := e.compactFails[turnID]
+	maxFails := e.cfg.MaxCompactFailures
+	e.mu.Unlock()
+
+	if fails == maxFails {
+		_, _ = e.store.AppendEvent(context.Background(), sessionID, turnID, "compact_stopped", map[string]any{
+			"fails":                fails,
+			"consecutive_failures": fails,
+			"message":              fmt.Sprintf("对话较长，自动压缩连续失败 %d 次，本次任务已停止重试压缩。", fails),
+		})
+	}
+}
+
 // runLLMAutoCompact invokes the LLM with VCoder's verbatim `NO_TOOLS_PREAMBLE + BASE_COMPACT_PROMPT`,
 // strips `<analysis>` via `FormatCompactSummary`, and writes a `compact_boundary` entry.
+// Tracks consecutive failures per Turn (`VBOT-5`): trips circuit breaker and emits `compact_stopped` on 3rd consecutive failure; resets counter on success.
 func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta, turnID, sysPrompt string, inputTokens int, isBotSession bool) {
+	if e.isCompactStopped(turnID) {
+		return
+	}
 	bg := context.Background()
 	chain, err := e.store.ProjectActiveChain(bg, meta.SessionID)
 	if err != nil || len(chain) == 0 {
+		e.recordCompactOutcome(meta.SessionID, turnID, false)
 		return
 	}
 	compactInstruction := prompt.GetCompactPrompt("")
@@ -962,15 +1023,40 @@ func (e *Engine) runLLMAutoCompact(ctx context.Context, meta session.SessionMeta
 		Tools:        nil, // strictly no tools during compaction turn
 	}, llm.StreamCallbacks{})
 
+	if err == nil {
+		if sumRes.Usage.InputTokens > 0 || sumRes.Usage.OutputTokens > 0 {
+			e.limiter.RecordTokens(
+				tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID},
+				sumRes.Usage.InputTokens+sumRes.Usage.OutputTokens,
+			)
+		}
+		if isBotSession {
+			if hooks := e.getBotHooks(); hooks != nil {
+				hooks.RecordBotUsage(bg, meta.SessionID, activeModel, sumRes.Usage)
+			}
+		}
+	}
+
 	if err != nil || sumRes.IncompleteStream || len(sumRes.ToolCalls) > 0 {
+		e.recordCompactOutcome(meta.SessionID, turnID, false)
 		return
 	}
 	summaryBody := strings.TrimSpace(sumRes.Text)
 	if strings.TrimSpace(prompt.FormatCompactSummary(summaryBody)) == "" {
+		e.recordCompactOutcome(meta.SessionID, turnID, false)
 		return
 	}
 	persistedSummary := prompt.GetCompactUserSummaryMessage(summaryBody, true, true)
-	_, _ = e.store.CompactSession(bg, meta.SessionID, persistedSummary, 4)
+	if _, cerr := e.store.CompactSession(bg, meta.SessionID, persistedSummary, 4); cerr != nil {
+		e.recordCompactOutcome(meta.SessionID, turnID, false)
+		return
+	}
+	if postChain, perr := e.store.ProjectActiveChain(bg, meta.SessionID); perr == nil && estimateEntriesTokens(postChain) >= e.cfg.AutoCompactTokenCap {
+		// Preserved recent tail alone still exceeds token cap — count as compaction failure so we don't spin on every step.
+		e.recordCompactOutcome(meta.SessionID, turnID, false)
+		return
+	}
+	e.recordCompactOutcome(meta.SessionID, turnID, true)
 	_, _ = e.store.AppendEvent(bg, meta.SessionID, turnID, "session_compacted", map[string]any{
 		"input_tokens": inputTokens,
 		"summary":      persistedSummary,
@@ -1222,42 +1308,61 @@ func (e *Engine) runOrCheckpointSingleTool(
 		}, false
 	}
 
-	// 0c. Handle persistent Bot intrinsic tools (`memory_save`, `memory_forget`, `wait_for`, `no_update`)
+	// 0c. Handle persistent Bot intrinsic tools (`memory_save`, `memory_forget`, `memory_list`, `memory_recall`, `wait_for`, `no_update`)
 	if isBotSession && hooks != nil {
 		caller := tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}
 		switch tc.Name {
-		case ToolMemorySave:
-			var p struct {
-				Content string `json:"content"`
+		case ToolMemorySave, ToolMemoryForget, ToolMemoryList, ToolMemoryRecall:
+			if scopedHooks, ok := hooks.(ScopedMemoryHooks); ok {
+				out, err := scopedHooks.ExecuteScopedMemoryTool(ctx, caller, meta.SessionID, turnID, botProf, tc.Name, tc.Arguments)
+				if err != nil {
+					return errBlock(callID, err.Error()), false
+				}
+				return session.ContentBlock{
+					Type:       "tool_result",
+					ToolCallID: callID,
+					Content:    out,
+				}, false
 			}
-			if err := json.Unmarshal(tc.Arguments, &p); err != nil {
-				return errBlock(callID, "invalid memory_save arguments: "+err.Error()), false
+			if tc.Name == ToolMemorySave {
+				var p struct {
+					Content string `json:"content"`
+				}
+				if err := json.Unmarshal(tc.Arguments, &p); err != nil {
+					return errBlock(callID, "invalid memory_save arguments: "+err.Error()), false
+				}
+				memID, err := hooks.SaveMemory(ctx, caller, botProf.BotID, p.Content)
+				if err != nil {
+					return errBlock(callID, err.Error()), false
+				}
+				return session.ContentBlock{
+					Type:       "tool_result",
+					ToolCallID: callID,
+					Content:    fmt.Sprintf("Saved to long-term memory (%s).", memID),
+				}, false
 			}
-			memID, err := hooks.SaveMemory(ctx, caller, botProf.BotID, p.Content)
-			if err != nil {
-				return errBlock(callID, err.Error()), false
+			if tc.Name == ToolMemoryForget {
+				var p struct {
+					MemoryID string `json:"memory_id"`
+					ID       string `json:"id"`
+				}
+				if err := json.Unmarshal(tc.Arguments, &p); err != nil {
+					return errBlock(callID, "invalid memory_forget arguments: "+err.Error()), false
+				}
+				mid := strings.TrimSpace(p.MemoryID)
+				if mid == "" {
+					mid = strings.TrimSpace(p.ID)
+				}
+				if err := hooks.ForgetMemory(ctx, caller, botProf.BotID, mid); err != nil {
+					return errBlock(callID, err.Error()), false
+				}
+				return session.ContentBlock{
+					Type:       "tool_result",
+					ToolCallID: callID,
+					Content:    fmt.Sprintf("Forgot memory %s.", mid),
+				}, false
 			}
-			return session.ContentBlock{
-				Type:       "tool_result",
-				ToolCallID: callID,
-				Content:    fmt.Sprintf("Saved to long-term memory (%s).", memID),
-			}, false
-
-		case ToolMemoryForget:
-			var p struct {
-				MemoryID string `json:"memory_id"`
-			}
-			if err := json.Unmarshal(tc.Arguments, &p); err != nil {
-				return errBlock(callID, "invalid memory_forget arguments: "+err.Error()), false
-			}
-			if err := hooks.ForgetMemory(ctx, caller, botProf.BotID, p.MemoryID); err != nil {
-				return errBlock(callID, err.Error()), false
-			}
-			return session.ContentBlock{
-				Type:       "tool_result",
-				ToolCallID: callID,
-				Content:    fmt.Sprintf("Forgot memory %s.", p.MemoryID),
-			}, false
+			return errBlock(callID, tc.Name+" is unavailable"), false
 
 		case ToolWaitFor:
 			var p struct {
@@ -1844,6 +1949,9 @@ func (e *Engine) finishTurn(sessionID, turnID string, status session.TurnStatus,
 		rt.cancelTurn = nil
 	}
 	rt.mu.Unlock()
+	e.mu.Lock()
+	delete(e.compactFails, turnID)
+	e.mu.Unlock()
 	if err != nil || !updated {
 		return false
 	}

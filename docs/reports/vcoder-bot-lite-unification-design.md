@@ -1,6 +1,6 @@
 # VCoder × bot-lite 融合与 vbot 架构设计方案
 
-- **整理日期**：2026-12-01（2026-12-02 同步更新 M1–M4 实现状态与 M5/M6 收口规划）
+- **整理日期**：2026-12-01（2026-12-02 同步更新 M1–M4 实现状态与 M5/M6 收口规划；2026-12-09 补充 `VBOT-27` / `VBOT-29` / `VBOT-30` 群聊、飞书路由与分层记忆对齐评估结论）
 - **前置调研**：[OpenHands 与 Grok Bot 架构演进及社区实战启示](openhands-and-grok-bot-analysis.md)
 - **关联基线**：[vbot 架构与开发指南](../DEVELOPMENT.md)、[Cloud 控制面说明](../../cloud/README.md)、[Native & Runner 说明](../../crates/README.md)、[Shared UI 说明](../../packages/README.md)、[Agent RPC 规范](../../specs/agent-rpc/README.md)
 - **对照来源仓**：原 `VCoder` 仓（分布式控制底座、同构 Rust Runner、共享对话 UI）与原 `bot-lite` 仓（`docs/proposals/0001`～`0011` 持久 AI 同事领域模型）
@@ -98,7 +98,7 @@ flowchart TD
 | 核心机制 | 设计规范与吸收要点 | 实现落点与演进状态 |
 | :--- | :--- | :--- |
 | **1. Bot 实体与单主会话模型** | `bots` 表维护身份、头像、角色、`instructions`、工具白名单、叠加正则审批规则与单首席置顶约束；**严格坚持单 Bot 唯一主会话**，消除跨会话记忆撕裂。 | 已完成（`cloud/internal/bot/store.go`） |
-| **2. 双层记忆与容量守卫** | `user_facts`（仅用户可维护，全 Bot 只读共享）+ `bot_memories`（所属 Bot 通过 `memory_save / memory_forget` 维护，单条 ≤ 500B，注入上限 50 条 / 4KB，超出部分显式附加省略提示）。 | 已完成（`cloud/internal/bot/store.go`） |
+| **2. 分层记忆、归档与自动整理** | `user_facts`（用户画像，全 Bot 只读）+ `bot_memories` 双作用域（`bot` 个人记忆 50 条 / 4KB + `team` 团队共享记忆 40 条 / 3KB，全员可读、仅首席 Bot 可写）；超量自动移入 `cold` 归档不丢数据，配套 `memory_save(scope, replace_id)` / `memory_forget` / `memory_list` / `memory_recall`、密钥口令硬拦截、`bot_memory_journal` 可撤销流水与私聊空闲 45s 防抖自动整理。 | 已完成（`internal/bot/memory_gov.go`、`internal/server/memory_rpc.go`，对齐 `VBOT-1..4` & `VBOT-30`） |
 | **3. 统一待办中心（Pending Hub）** | 统一汇聚 `approval`、`question`（`AskUserQuestion`）、`takeover`（远程桌面/终端接管），与 `TurnCheckpoint` 绑定实现**等待期零 Goroutine 占用**；支持 `allow_with_patch` 在线改参放行；桌面端与飞书共用 `ClaimCheckpoint` 事务级原子消解。 | 核心已完成；**24h 过期自动清理与飞书提问卡列入 M5** |
 | **4. 定时与事件自唤醒闭环** | 支持 `cron`、`interval_minutes`、`once_at_ms`（最小间隔 ≥ 3 分钟，停机漏跑只补一次）、`wait_for(process_exit \| timer, minutes, note)` 自唤醒、`no_update` 静默结束不标红点，以及多 Pod 安全抢占调度。 | 核心已完成（`cloud/internal/bot/scheduler.go`）；**渐进式一键提炼 Routine + Dry Run 列入 M5** |
 | **5. 紧急插话与前台转后台** | 支持 `now > next > later` 优先级队列；收到 `now` 级紧急插话时立即切断当前未完流式模型输出（发 `step_cut` 保留已生成内容），并在 1s 宽限期后将阻塞的前台 `Bash` 平滑摘入后台任务池返回 `process_id`。 | 轮次间隙插话已完成；**流式实时切断 + 1s 前台命令摘后台列入 M5** |
@@ -113,11 +113,29 @@ flowchart TD
    - Rust `vcoder-runner` 统一承接全部文件读写、LCS Diff、`/rewind`、有状态 PTY、搜索与 Git Worktree；
    - `vm-browserd`（基于纯 CDP 可访问性树快照 `[e1]` 元素引用的浏览器工具 `browser_*` 与 Xvnc 远程桌面）仅封装在云端持久 Machine 镜像（`deploy/machine.Dockerfile`）内按需使用；遇到登录或 CAPTCHA 人机验证时严禁绕过，主动提示调用 `request_takeover` 挂起交由用户手动完成。
 
-### 3.4 跨同事结构化协作与群聊克制策略
+### 3.4 跨同事结构化协作、飞书路由与分层记忆评估决议（`VBOT-27` / `VBOT-29` / `VBOT-30`）
 
-1. **聚焦 B2 结构化协作，不做端内原生多 Bot 群聊**：
-   - 吸取 Grok Bot 下架多 Bot 群聊的教训，一期不引入端内多 Bot 群聊室，完整保住单会话 KV Cache 命中率、单调 `seq` 与清晰审批归属；
-   - 提供 SQL 持久化账本（`bot_delegations`，深度上限 `<= 3` + 跨链传递互等死锁检测）支撑的 `send_message(bot, message)`（同步问询）与 `handoff(bot, task)`（携带上下文摘要移交并收尾当前回合），辅以桌面端顶栏一键 `bot.handoff_fork` 转交单聊（**将 `send_message` 等待期进一步升级为零协程 `TurnCheckpoint` 异步恢复列入 M5**）。
+1. **多 Bot 群聊评估结论（`VBOT-27`）：明确不做端内原生多 Bot 自由群聊，坚持结构化协作**：
+   - **产品与工程依据**：
+     - **缓存失效率与成本放大**：在自由群聊房间内，多位 Bot 交替发言会频繁改写对话历史角色视角，导致各 Bot 的 Prompt KV Cache 命中率大幅劣化，且 $N$ 个群成员每轮交叉读取上下文带来 $O(N^2)$ Token 消耗放大；这也是 Grok Bot 于 2026-11-30 正式下架群聊的核心原因。
+     - **死循环与审批责任模糊**：`bot-lite` 虽引入协同步数上限与自动暂停机制缓解群内互答死循环，但在实际使用中仍易出现无效附和发言，且多 Bot 在同一房间并发触发工具审批或追问时责任边界不如 1-on-1 主会话清晰。
+     - **多 Pod 无状态架构契合度与 ROI**：`bot-lite` 群状态机强依赖单进程内存锁 `groupMu`；若完整迁移至 `vbot`（含 4 张群数据表、跨 Pod 分布式群锁与唤醒、群到飞书事件回推、`vbot-app` 群聊视图）约需 12～15 人日且引入长期状态同步复杂度。相比之下，现有基于 SQL `bot_delegations`（最大深度 `<= 3` + 跨链传递死锁检测）与零协程 `TurnCheckpoint` 的 `send_message(bot, message)` / `handoff(bot, task)`、桌面端 `bot.handoff_fork` 转交单聊、以及 `scope='team'` 团队共享记忆，已低成本完整覆盖跨岗位协同诉求。
+   - **收口动作**：确立方案 1（不做群聊），`vbot-hub` 中的飞书管家模板（`VBOT-21` `feishu-concierge`）已同步移除 `read_group_chat` / `post_to_group` 群聊设定，无需拆出群聊开发任务。
+
+2. **飞书端直接联系 Bot 与群聊评估结论（`VBOT-29`）：采用「首席总助统一接待 + 结构化委派转交 + `notify_feishu` 回推」，不做飞书群聊指挥**：
+   - **方向对比与决策**：
+     - **方案 3（飞书侧完整群聊指挥）**：因依赖群聊底座，随 `VBOT-27` 一并排除。
+     - **方案 1（飞书私聊内 `@Bot名` 前缀直连任意 Bot）**：开发量虽小（约 1～1.5 人日），但同一条飞书私聊时间线内若多个专职 Bot 并发运行、各自推送审批卡片或提问，用户在飞书端直接回复文本时极易发生路由串线与上下文混淆。
+     - **方案 2（选定方案：首席总助 / 飞书管家统一接待转交）**：飞书私聊消息固定路由至当前用户的首席 Bot（`IsPrimary`），由首席判断自行答复或调用 `send_message` / `handoff` 调度 SWE、代码评审等专职同事，最终结果通过 `notify_feishu` 主动推回飞书，所有待办审批卡仍由 `ClaimCheckpoint` 在桌面端与飞书间双向幂等消解。该方案入口唯一、审批归属确定，且已结合 `VBOT-21` 岗位模板与工具白名单闭环落地，暂不额外拆出飞书多 Bot 直连任务。
+
+3. **三层记忆与自动整理对齐核对结论（`VBOT-30`）：落地 `bot` + `team` 双层归档记忆与自动整理，不做 `group` 群共享记忆**：
+   - **对照 `bot-lite`（提交 `62fd99b`）全量能力核对矩阵**：
+     - **个人记忆（`scope='bot'`，常驻配额 50 条 / 4000B）与超量自动转 `cold` 归档**：已由 `VBOT-1` 完整覆盖并落地；
+     - **团队共享记忆（`scope='team'`，常驻配额 40 条 / 3000B，同一用户所有 Bot 可读、Bot 侧仅首席可写）**：已由 `VBOT-4` 完整覆盖并落地；
+     - **群共享记忆（`scope='group'`）与群空闲自动整理**：随 `VBOT-27` 不做群聊决议明确裁剪；工具收到 `scope='group'` 时返回清晰提示（`当前不在群聊里，不能读写群共享记忆`）；
+     - **变更流水与一键撤销（`bot_memory_journal`，含 `before`/`after` 快照且撤销操作本身记录 `undo` 流水）**：已由 `VBOT-2` 完整覆盖并落地；
+     - **私聊结束 45s 防抖自动增量整理（单次 `<= 8` 条、单条 `<= 240` 字）与手动整理接口（`bot.memories.tidy`）**：已由 `VBOT-3` 完整覆盖并落地；
+     - **原 `VBOT-1..4` 字面未单列但 `bot-lite` 已有的 3 项关键细节**——① `memory_list` 与 `memory_recall` 关键词检索（含已归档 `cold` 记忆召回）、② `memory_save` 的 `replace_id` 原位改写、③ 写入与自动整理前的密钥/口令正则硬拦截（`LooksLikeSecret`）与前端双作用域记忆面板（`BotMemoryScopeSection.tsx`）——**均已在 `VBOT-1..4` 实现中一次性补齐闭环**，无遗留功能缺口。
 
 ### 3.5 桌面工作台视图与纯声明式 `BotSpec` 市场
 

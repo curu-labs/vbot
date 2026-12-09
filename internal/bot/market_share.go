@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -87,6 +88,7 @@ func (s *SQLStore) initMarketShareSchema() error {
 			org_id TEXT NOT NULL,
 			user_id TEXT NOT NULL,
 			payload_json TEXT NOT NULL,
+			chats_json TEXT NOT NULL DEFAULT '',
 			updated_at_ms BIGINT NOT NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS bot_market_templates (
@@ -107,6 +109,7 @@ func (s *SQLStore) initMarketShareSchema() error {
 			return err
 		}
 	}
+	_, _ = s.db.Exec(`ALTER TABLE bot_shares ADD COLUMN chats_json TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -167,6 +170,11 @@ func (s *SQLStore) CreateExportDraft(ctx context.Context, caller tenant.Principa
 }
 
 func (s *SQLStore) PublishBotShare(ctx context.Context, caller tenant.Principal, botID, draftID string) (string, BotSpecPackage, error) {
+	code, pkg, _, _, err := s.PublishBotShareWithChats(ctx, caller, botID, draftID, nil)
+	return code, pkg, err
+}
+
+func (s *SQLStore) PublishBotShareWithChats(ctx context.Context, caller tenant.Principal, botID, draftID string, chats []BotSharedChatSession) (string, BotSpecPackage, int, int, error) {
 	var payloadRaw string
 	var resolvedBotID string
 	if strings.TrimSpace(draftID) != "" {
@@ -176,23 +184,42 @@ func (s *SQLStore) PublishBotShare(ctx context.Context, caller tenant.Principal,
 			strings.TrimSpace(draftID), caller.OrgID, caller.UserID,
 		).Scan(&resolvedBotID, &payloadRaw)
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", BotSpecPackage{}, ErrShareNotFound
+			return "", BotSpecPackage{}, 0, 0, ErrShareNotFound
 		}
 		if err != nil {
-			return "", BotSpecPackage{}, err
+			return "", BotSpecPackage{}, 0, 0, err
 		}
 	} else {
 		resolvedBotID = strings.TrimSpace(botID)
 		pkg, err := s.ExportBotSpec(ctx, caller, resolvedBotID, false)
 		if err != nil {
-			return "", BotSpecPackage{}, err
+			return "", BotSpecPackage{}, 0, 0, err
 		}
+		pkg.Chats = nil
 		raw, _ := json.Marshal(pkg)
 		payloadRaw = string(raw)
 	}
 
+	cleanedChats := CleanSharedChats(chats)
+	chatsJSON := ""
+	chatMessages := 0
+	if len(cleanedChats) > 0 {
+		for _, cs := range cleanedChats {
+			chatMessages += len(cs.Messages)
+		}
+		rawChats, cerr := json.Marshal(cleanedChats)
+		if cerr != nil {
+			return "", BotSpecPackage{}, 0, 0, cerr
+		}
+		if len(rawChats) > MaxSharedChatsBytes {
+			return "", BotSpecPackage{}, 0, 0, fmt.Errorf("聊天记录超过 %dMB 上限，请减少勾选的消息", MaxSharedChatsBytes>>20)
+		}
+		chatsJSON = string(rawChats)
+	}
+
 	var pkg BotSpecPackage
 	_ = json.Unmarshal([]byte(payloadRaw), &pkg)
+	pkg.Chats = cleanedChats
 	nowMs := time.Now().UnixMilli()
 
 	// Preserve existing share code if already published for this Bot (`bot-lite` parity: code stays stable, payload updates)
@@ -206,24 +233,53 @@ func (s *SQLStore) PublishBotShare(ctx context.Context, caller tenant.Principal,
 	if existingCode != "" {
 		_, err := s.db.ExecContext(
 			ctx,
-			s.rebind(`UPDATE bot_shares SET payload_json = ?, updated_at_ms = ? WHERE share_code = ?`),
-			payloadRaw, nowMs, existingCode,
+			s.rebind(`UPDATE bot_shares SET payload_json = ?, chats_json = ?, updated_at_ms = ? WHERE share_code = ?`),
+			payloadRaw, chatsJSON, nowMs, existingCode,
 		)
-		return FormatShareCode(existingCode), pkg, err
+		return FormatShareCode(existingCode), pkg, len(cleanedChats), chatMessages, err
 	}
 
 	for attempt := 0; attempt < 8; attempt++ {
 		code := generateRawShareCode()
 		_, err := s.db.ExecContext(
 			ctx,
-			s.rebind(`INSERT INTO bot_shares (share_code, bot_id, org_id, user_id, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)`),
-			code, resolvedBotID, caller.OrgID, caller.UserID, payloadRaw, nowMs,
+			s.rebind(`INSERT INTO bot_shares (share_code, bot_id, org_id, user_id, payload_json, chats_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+			code, resolvedBotID, caller.OrgID, caller.UserID, payloadRaw, chatsJSON, nowMs,
 		)
 		if err == nil {
-			return FormatShareCode(code), pkg, nil
+			return FormatShareCode(code), pkg, len(cleanedChats), chatMessages, nil
 		}
 	}
-	return "", BotSpecPackage{}, errors.New("failed to allocate unique share code")
+	return "", BotSpecPackage{}, 0, 0, errors.New("failed to allocate unique share code")
+}
+
+func (s *SQLStore) GetBotShareStatus(ctx context.Context, caller tenant.Principal, botID string) (string, int, int, error) {
+	if _, err := s.GetBot(ctx, caller, botID); err != nil {
+		return "", 0, 0, err
+	}
+	var code, chatsRaw string
+	err := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT share_code, COALESCE(chats_json, '') FROM bot_shares WHERE bot_id = ? AND org_id = ? AND user_id = ?`),
+		botID, caller.OrgID, caller.UserID,
+	).Scan(&code, &chatsRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, 0, nil
+	}
+	if err != nil {
+		return "", 0, 0, err
+	}
+	sessCount, msgCount := 0, 0
+	if strings.TrimSpace(chatsRaw) != "" {
+		var list []BotSharedChatSession
+		if json.Unmarshal([]byte(chatsRaw), &list) == nil {
+			sessCount = len(list)
+			for _, cs := range list {
+				msgCount += len(cs.Messages)
+			}
+		}
+	}
+	return FormatShareCode(code), sessCount, msgCount, nil
 }
 
 func (s *SQLStore) GetBotShareCode(ctx context.Context, caller tenant.Principal, botID string) (string, error) {
@@ -259,19 +315,29 @@ func (s *SQLStore) ResolveSharePackage(ctx context.Context, rawCode string) (Bot
 	if len(code) != 8 {
 		return BotSpecPackage{}, ErrShareNotFound
 	}
-	var payload string
+	var payload, chatsRaw string
 	err := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT payload_json FROM bot_shares WHERE share_code = ?`),
+		s.rebind(`SELECT payload_json, COALESCE(chats_json, '') FROM bot_shares WHERE share_code = ?`),
 		code,
-	).Scan(&payload)
+	).Scan(&payload, &chatsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BotSpecPackage{}, ErrShareNotFound
 	}
 	if err != nil {
 		return BotSpecPackage{}, err
 	}
-	return ParseBotSpecPackage([]byte(payload))
+	pkg, err := ParseBotSpecPackage([]byte(payload))
+	if err != nil {
+		return BotSpecPackage{}, err
+	}
+	if strings.TrimSpace(chatsRaw) != "" {
+		var chats []BotSharedChatSession
+		if json.Unmarshal([]byte(chatsRaw), &chats) == nil {
+			pkg.Chats = CleanSharedChats(chats)
+		}
+	}
+	return pkg, nil
 }
 
 func (s *SQLStore) ListMarketTemplates(ctx context.Context, includeDisabled bool) ([]MarketTemplate, error) {

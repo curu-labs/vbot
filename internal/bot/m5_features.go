@@ -15,15 +15,18 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 const (
-	MaxBotSpecBytes    = 2 << 20 // 2 MB cap matching `bot-lite` `pkgMaxBytes`
-	MaxSchedulesPerBot = 5       // matching `bot-lite` `maxBotSchedules`
-	BotSpecFormatGrok1 = "vcoderbot.grok/1"
+	MaxBotSpecBytes       = 2 << 20  // 2 MB cap matching `bot-lite` `pkgMaxBytes`
+	MaxSharedChatsBytes   = 14 << 20 // 14 MB cap for attached `vcoder_chats` matching `bot-lite` `chatsMaxBytes`
+	MaxSharedChatMsgRunes = 100_000  // single shared chat message rune cap
+	MaxSchedulesPerBot    = 5        // matching `bot-lite` `maxBotSchedules`
+	BotSpecFormatGrok1    = "vcoderbot.grok/1"
 )
 
 var (
@@ -86,24 +89,116 @@ type BotSpecRoutine struct {
 	Prompt          string `json:"prompt"`
 }
 
+func (r *BotSpecRoutine) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		r.Name = strings.TrimSpace(s)
+		r.Prompt = strings.TrimSpace(s)
+		return nil
+	}
+	var raw struct {
+		Name            string `json:"name"`
+		Title           string `json:"title"`
+		CronExpr        string `json:"cron_expr"`
+		Cron            string `json:"cron"`
+		Schedule        string `json:"schedule"`
+		IntervalMinutes int    `json:"interval_minutes"`
+		Prompt          string `json:"prompt"`
+		Instructions    string `json:"instructions"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		// Ignore unrecognized non-object routine entries rather than failing whole package import.
+		return nil
+	}
+	r.Name = strings.TrimSpace(raw.Name)
+	if r.Name == "" {
+		r.Name = strings.TrimSpace(raw.Title)
+	}
+	r.CronExpr = strings.TrimSpace(raw.CronExpr)
+	if r.CronExpr == "" {
+		r.CronExpr = strings.TrimSpace(raw.Cron)
+	}
+	if r.CronExpr == "" {
+		r.CronExpr = strings.TrimSpace(raw.Schedule)
+	}
+	r.IntervalMinutes = raw.IntervalMinutes
+	r.Prompt = strings.TrimSpace(raw.Prompt)
+	if r.Prompt == "" {
+		r.Prompt = strings.TrimSpace(raw.Instructions)
+	}
+	return nil
+}
+
+type BotSharedChatMsg struct {
+	ID      string `json:"id,omitempty"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type BotSharedChatSession struct {
+	ID          string             `json:"id,omitempty"`
+	Title       string             `json:"title"`
+	CreatedAtMs int64              `json:"created_at_ms,omitempty"`
+	Messages    []BotSharedChatMsg `json:"messages"`
+}
+
+// CleanSharedChats validates untrusted shared chat transcripts: keeps only non-empty `user`/`assistant`
+// messages, strips message/session IDs, and bounds individual message rune lengths (`bot-lite` `cleanChats` parity).
+func CleanSharedChats(in []BotSharedChatSession) []BotSharedChatSession {
+	var out []BotSharedChatSession
+	for _, sess := range in {
+		var msgs []BotSharedChatMsg
+		for _, m := range sess.Messages {
+			role := strings.ToLower(strings.TrimSpace(m.Role))
+			if role != "user" && role != "assistant" {
+				continue
+			}
+			content := strings.TrimSpace(m.Content)
+			if content == "" {
+				continue
+			}
+			if utf8.RuneCountInString(content) > MaxSharedChatMsgRunes {
+				content = string([]rune(content)[:MaxSharedChatMsgRunes])
+			}
+			msgs = append(msgs, BotSharedChatMsg{
+				Role:    role,
+				Content: content,
+			})
+		}
+		if len(msgs) > 0 {
+			title := strings.TrimSpace(sess.Title)
+			if title == "" {
+				title = "分享对话"
+			}
+			out = append(out, BotSharedChatSession{
+				Title:       title,
+				CreatedAtMs: sess.CreatedAtMs,
+				Messages:    msgs,
+			})
+		}
+	}
+	return out
+}
+
 // BotSpecPackage is wire-compatible with Grok Bot / `bot-lite` (`format: "vcoderbot.grok/1"`)
-// while preserving `vbot`'s declarative allowlist and approval rules.
+// while preserving `vbot`'s declarative allowlist, approval rules, and optional `vcoder_chats` transcripts.
 type BotSpecPackage struct {
-	Format         string           `json:"format"`
-	Name           string           `json:"name"`
-	Avatar         string           `json:"avatar,omitempty"`
-	Role           string           `json:"role,omitempty"`
-	DefaultPrimary bool             `json:"default_primary,omitempty"`
-	Description    string           `json:"description"`
-	Instructions   string           `json:"instructions"`
-	GettingStarted string           `json:"getting_started,omitempty"`
-	ToolsAllowlist []string         `json:"tools_allowlist,omitempty"`
-	RequireRules   []string         `json:"require_rules,omitempty"`
-	AllowRules     []string         `json:"allow_rules,omitempty"`
-	Skills         []BotSpecSkill   `json:"skills"`
-	Routines       []BotSpecRoutine `json:"routines"`
-	Plugins        []any            `json:"plugins"`
-	Memories       []string         `json:"memories"`
+	Format         string                 `json:"format"`
+	Name           string                 `json:"name"`
+	Avatar         string                 `json:"avatar,omitempty"`
+	Role           string                 `json:"role,omitempty"`
+	DefaultPrimary bool                   `json:"default_primary,omitempty"`
+	Description    string                 `json:"description"`
+	Instructions   string                 `json:"instructions"`
+	GettingStarted string                 `json:"getting_started,omitempty"`
+	ToolsAllowlist []string               `json:"tools_allowlist,omitempty"`
+	RequireRules   []string               `json:"require_rules,omitempty"`
+	AllowRules     []string               `json:"allow_rules,omitempty"`
+	Skills         []BotSpecSkill         `json:"skills"`
+	Routines       []BotSpecRoutine       `json:"routines"`
+	Plugins        []any                  `json:"plugins"`
+	Memories       []string               `json:"memories"`
+	Chats          []BotSharedChatSession `json:"vcoder_chats,omitempty"`
 }
 
 func (s *SQLStore) initM5Schema() error {
@@ -146,6 +241,9 @@ func (s *SQLStore) initM5Schema() error {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	if err := s.initUsageCallsSchema(); err != nil {
+		return err
 	}
 	return s.initSkillsAndMarketSchema()
 }
@@ -300,26 +398,12 @@ func dayKeyFor(now time.Time) string {
 }
 
 func (s *SQLStore) RecordSessionTurnUsage(ctx context.Context, sessionID string, inputTokens, outputTokens int, now time.Time) {
-	if s == nil || sessionID == "" || (inputTokens <= 0 && outputTokens <= 0) {
-		return
-	}
-	b, ok, err := s.GetBotBySession(ctx, sessionID)
-	if err != nil || !ok {
-		return
-	}
-	dk := dayKeyFor(now)
-	nowMs := now.UnixMilli()
-	_, _ = s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_usage_daily (bot_id, day_key, org_id, user_id, input_tokens, output_tokens, turns_count, updated_at_ms)
-			VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-			ON CONFLICT (bot_id, day_key) DO UPDATE SET
-				input_tokens = bot_usage_daily.input_tokens + EXCLUDED.input_tokens,
-				output_tokens = bot_usage_daily.output_tokens + EXCLUDED.output_tokens,
-				turns_count = bot_usage_daily.turns_count + 1,
-				updated_at_ms = EXCLUDED.updated_at_ms`),
-		b.BotID, dk, b.OrgID, b.UserID, int64(max(0, inputTokens)), int64(max(0, outputTokens)), nowMs,
-	)
+	s.RecordSessionCallUsage(ctx, RecordUsageCallInput{
+		SessionID:    sessionID,
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		Now:          now,
+	})
 }
 
 func (s *SQLStore) SetDailyTokenLimit(ctx context.Context, caller tenant.Principal, botID string, limit int64) error {
@@ -479,12 +563,26 @@ func (s *SQLStore) ExportBotSpec(ctx context.Context, caller tenant.Principal, b
 }
 
 func ParseBotSpecPackage(raw []byte) (BotSpecPackage, error) {
-	if len(raw) > MaxBotSpecBytes {
+	if len(raw) > MaxBotSpecBytes+MaxSharedChatsBytes {
 		return BotSpecPackage{}, ErrBotSpecTooLarge
 	}
 	var pkg BotSpecPackage
 	if err := json.Unmarshal(raw, &pkg); err != nil {
 		return BotSpecPackage{}, fmt.Errorf("invalid BotSpec JSON: %w", err)
+	}
+	if len(pkg.Chats) > 0 {
+		pkg.Chats = CleanSharedChats(pkg.Chats)
+		chatsRaw, _ := json.Marshal(pkg.Chats)
+		if len(chatsRaw) > MaxSharedChatsBytes {
+			return BotSpecPackage{}, fmt.Errorf("shared chat transcript exceeds %dMB limit", MaxSharedChatsBytes>>20)
+		}
+		noChats := pkg
+		noChats.Chats = nil
+		if coreRaw, merr := json.Marshal(noChats); merr == nil && len(coreRaw) > MaxBotSpecBytes {
+			return BotSpecPackage{}, ErrBotSpecTooLarge
+		}
+	} else if len(raw) > MaxBotSpecBytes {
+		return BotSpecPackage{}, ErrBotSpecTooLarge
 	}
 	if strings.TrimSpace(pkg.GettingStarted) == "" {
 		var alias struct {

@@ -151,6 +151,10 @@ func (cp *ControlPlane) readDeliverableBytes(ctx context.Context, caller tenant.
 }
 
 func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.Contains(r.URL.Path, "/memories") {
+		cp.serveBotMemoriesHTTP(w, r)
+		return
+	}
 	setCORS(w)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)

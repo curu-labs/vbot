@@ -37,7 +37,7 @@ type BotHooks interface {
 
 	// M5: Per-Bot daily Token budget guard & usage accounting + zero-goroutine delegation dispatch
 	CheckBotDailyBudget(ctx context.Context, sessionID string) error
-	RecordBotUsage(ctx context.Context, sessionID string, inputTokens, outputTokens int)
+	RecordBotUsage(ctx context.Context, sessionID, model string, usage llm.Usage)
 	DispatchCheckpointedDelegation(
 		ctx context.Context,
 		caller tenant.Principal,
@@ -73,6 +73,20 @@ type BotHooks interface {
 	)
 }
 
+// ScopedMemoryHooks is an optional extension implemented by `ControlPlane` to execute
+// scoped (`bot`/`team`/`group`), undoable, archival-aware `memory_save` (with `replace_id`
+// and secret interception), `memory_forget`, `memory_list`, and `memory_recall`.
+type ScopedMemoryHooks interface {
+	ExecuteScopedMemoryTool(
+		ctx context.Context,
+		caller tenant.Principal,
+		sessionID, turnID string,
+		prof BotRuntimeProfile,
+		toolName string,
+		rawArgs json.RawMessage,
+	) (string, error)
+}
+
 // UserProviderResolver is an optional extension implemented by `ControlPlane` so user-level BYOK
 // custom LLM configurations override the default platform `llm.Provider` and default model cleanly.
 type UserProviderResolver interface {
@@ -82,6 +96,8 @@ type UserProviderResolver interface {
 const (
 	ToolMemorySave      = "memory_save"
 	ToolMemoryForget    = "memory_forget"
+	ToolMemoryList      = "memory_list"
+	ToolMemoryRecall    = "memory_recall"
 	ToolWaitFor         = "wait_for"
 	ToolNoUpdate        = "no_update"
 	ToolDeliverFile     = "deliver_file"
@@ -136,6 +152,8 @@ const (
 var alwaysAllowedBotTools = map[string]bool{
 	ToolMemorySave:       true,
 	ToolMemoryForget:     true,
+	ToolMemoryList:       true,
+	ToolMemoryRecall:     true,
 	ToolWaitFor:          true,
 	ToolNoUpdate:         true,
 	ToolDeliverFile:      true,
@@ -167,13 +185,23 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
 		{
 			Name:        ToolMemorySave,
-			Description: "将值得跨任务长期保留的关键事实、用户偏好或工作结论存入当前 Bot 的私有记忆（单条不超过 500 字节）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"简洁明确的长期记忆条目（<=500字节）"}}}`),
+			Description: "将值得跨会话长期保留的关键事实、用户偏好或工作约定写入记忆（单条不超过 500 字节；禁止存入密码或 API 密钥；常驻区满时较早条目会自动归档，不会丢失）。若新信息修正了已有记忆，请传 replace_id 原位替换避免新旧冲突。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["content"],"properties":{"content":{"type":"string","description":"简洁明确的长期记忆条目（<=500字节，严禁包含密钥或密码）"},"scope":{"type":"string","enum":["bot","team","group"],"description":"可选作用域：bot（默认，个人记忆）| team（团队共享记忆，仅首席 Bot 可写）| group"},"replace_id":{"type":"string","description":"可选：要原位替换的旧记忆 ID（如 mem_xxx），避免新旧矛盾并存"}}}`),
 		},
 		{
 			Name:        ToolMemoryForget,
-			Description: "根据记忆 ID 删除当前 Bot 一条已过时或不再准确的私有记忆。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["memory_id"],"properties":{"memory_id":{"type":"string","description":"系统提示中展示的记忆 ID，如 mem_xxx"}}}`),
+			Description: "根据记忆 ID 删除一条已过时或作废的记忆（记入变更流水，支持用户撤销）。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"memory_id":{"type":"string","description":"要删除的记忆 ID，如 mem_xxx"},"id":{"type":"string","description":"memory_id 的兼容别名"},"scope":{"type":"string","enum":["bot","team","group"],"description":"可选作用域：bot | team | group（不填则按可读权限依次匹配）"}}}`),
+		},
+		{
+			Name:        ToolMemoryList,
+			Description: "列出指定作用域的记忆列表（含常驻记忆与已归档记忆，默认只列当前 Bot 的个人记忆）。",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["bot","team","all"],"description":"可选范围：bot（默认，个人记忆）| team（团队共享记忆）| all（全部可读记忆）"}}}`),
+		},
+		{
+			Name:        ToolMemoryRecall,
+			Description: "按关键词（空格分隔，不分大小写）跨个人与团队记忆检索相关条目，包含未注入系统提示的已归档（cold）历史记忆。",
+			InputSchema: json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"空格分隔的检索关键词"},"scope":{"type":"string","enum":["all","bot","team"],"description":"可选检索范围，默认 all（检索团队与个人全部常驻及归档记忆）"}}}`),
 		},
 		{
 			Name:        ToolWaitFor,

@@ -35,6 +35,8 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"login": "alice", "id": 1})
 		case strings.HasPrefix(r.URL.Path, "/user/repos"):
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"full_name": "acme/vbot", "html_url": "https://github.example/acme/vbot", "default_branch": "main", "private": true},

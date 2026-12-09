@@ -322,15 +322,22 @@ func (cp *ControlPlane) handleAppCatalogRPC(ctx context.Context, caller tenant.P
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
 		}
 		var p struct {
-			Slug        string `json:"slug"`
-			Token       string `json:"token"`
-			EndpointURL string `json:"endpoint_url"`
-			BotID       string `json:"bot_id"`
+			Slug        string  `json:"slug"`
+			Token       string  `json:"token"`
+			EndpointURL *string `json:"endpoint_url"`
+			BotID       string  `json:"bot_id"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Slug) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "slug is required"}, true
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "请指定要连接的应用标识（slug）"}, true
 		}
-		conn, err := apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, p.EndpointURL)
+		endpointOverride := ""
+		if p.EndpointURL != nil {
+			endpointOverride = strings.TrimSpace(*p.EndpointURL)
+			if endpointOverride == "" {
+				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "请填写连接服务地址"}, true
+			}
+		}
+		conn, err := apps.ConnectCatalogApp(ctx, caller, p.Slug, p.Token, endpointOverride)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

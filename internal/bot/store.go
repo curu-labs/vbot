@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -99,9 +100,14 @@ type UserFact struct {
 
 type BotMemory struct {
 	MemoryID    string `json:"memory_id"`
-	BotID       string `json:"bot_id"`
+	BotID       string `json:"bot_id,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	GroupID     string `json:"group_id,omitempty"`
 	Content     string `json:"content"`
+	Tier        string `json:"tier,omitempty"`
+	Actor       string `json:"actor,omitempty"`
 	CreatedAtMs int64  `json:"created_at_ms"`
+	UpdatedAtMs int64  `json:"updated_at_ms,omitempty"`
 }
 
 type Schedule struct {
@@ -137,8 +143,10 @@ type Wakeup struct {
 }
 
 type SQLStore struct {
-	db       *sql.DB
-	postgres bool
+	db             *sql.DB
+	postgres       bool
+	quotaMu        sync.RWMutex
+	customBotQuota *MemoryQuota
 }
 
 func NewSQLStore(db *sql.DB, postgres bool) (*SQLStore, error) {
@@ -260,7 +268,10 @@ func (s *SQLStore) initSchema() error {
 	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE bots ADD COLUMN first_skill TEXT NOT NULL DEFAULT ''`)
-	return s.initM5Schema()
+	if err := s.initM5Schema(); err != nil {
+		return err
+	}
+	return s.initMemoryGovSchema()
 }
 
 func ValidateBotName(name string) error {
@@ -613,6 +624,7 @@ func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID
 
 	for _, q := range []string{
 		`DELETE FROM bot_memories WHERE bot_id = ?`,
+		`DELETE FROM bot_memory_journal WHERE scope = 'bot' AND bot_id = ?`,
 		`DELETE FROM bot_schedules WHERE bot_id = ?`,
 		`DELETE FROM bot_wakeups WHERE bot_id = ?`,
 		`DELETE FROM bot_deliverables WHERE bot_id = ?`,
@@ -662,6 +674,7 @@ func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID str
 	}
 	for _, q := range []string{
 		`DELETE FROM bot_memories WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM bot_memory_journal WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_schedules WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_wakeups WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_deliverables WHERE org_id = ? AND user_id = ?`,
@@ -754,71 +767,25 @@ func (s *SQLStore) SetUserFact(ctx context.Context, caller tenant.Principal, key
 }
 
 func (s *SQLStore) SaveBotMemory(ctx context.Context, caller tenant.Principal, botID, content string) (BotMemory, error) {
-	if _, err := s.GetBot(ctx, caller, botID); err != nil {
-		return BotMemory{}, err
-	}
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
-		return BotMemory{}, errors.New("memory content cannot be empty")
-	}
-	if len(trimmed) > MaxMemoryItemBytes {
-		return BotMemory{}, fmt.Errorf("%w (got %d bytes)", ErrMemoryTooLong, len(trimmed))
-	}
-	mem := BotMemory{
-		MemoryID:    "mem_" + strings.ReplaceAll(uuid.NewString()[:10], "-", ""),
-		BotID:       botID,
-		Content:     trimmed,
-		CreatedAtMs: time.Now().UnixMilli(),
-	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`INSERT INTO bot_memories (memory_id, bot_id, org_id, user_id, content, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)`),
-		mem.MemoryID, botID, caller.OrgID, caller.UserID, mem.Content, mem.CreatedAtMs,
-	)
+	mem, _, _, err := s.SaveScopedMemory(ctx, caller, SaveScopedMemoryInput{
+		Scope:   MemoryScopeBot,
+		BotID:   botID,
+		Content: content,
+		Actor:   "user",
+	})
 	return mem, err
 }
 
 func (s *SQLStore) DeleteBotMemory(ctx context.Context, caller tenant.Principal, botID, memoryID string) error {
-	if _, err := s.GetBot(ctx, caller, botID); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(
-		ctx,
-		s.rebind(`DELETE FROM bot_memories WHERE bot_id = ? AND memory_id = ?`),
-		botID, memoryID,
-	)
-	return err
+	return s.RemoveScopedMemory(ctx, caller, MemoryScopeBot, botID, "", memoryID, "user")
 }
 
 func (s *SQLStore) ListBotMemories(ctx context.Context, caller tenant.Principal, botID string) ([]BotMemory, error) {
-	if _, err := s.GetBot(ctx, caller, botID); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		s.rebind(`SELECT memory_id, bot_id, content, created_at_ms FROM bot_memories WHERE bot_id = ? ORDER BY created_at_ms DESC`),
-		botID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []BotMemory
-	for rows.Next() {
-		var m BotMemory
-		if err := rows.Scan(&m.MemoryID, &m.BotID, &m.Content, &m.CreatedAtMs); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	if out == nil {
-		out = []BotMemory{}
-	}
-	return out, rows.Err()
+	return s.ListScopedMemories(ctx, caller, MemoryScopeBot, botID, "", MemoryTierHot, 0)
 }
 
 // BuildSystemPromptSection renders Bot identity, instructions, colleague roster, user shared facts,
-// and bounded private memories (with explicit overflow notice matching `bot-lite` `0005` item 5).
+// team shared memories (`VBOT-4`), and bounded personal memories with archival & recall hints (`VBOT-1`).
 func (s *SQLStore) BuildSystemPromptSection(ctx context.Context, b Bot) string {
 	caller := tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}
 	var sb strings.Builder
@@ -857,21 +824,23 @@ func (s *SQLStore) BuildSystemPromptSection(ctx context.Context, b Bot) string {
 		}
 	}
 
-	if mems, err := s.ListBotMemories(ctx, caller, b.BotID); err == nil && len(mems) > 0 {
-		sb.WriteString("\n## 你的长期记忆（可用 memory_save 新增、memory_forget 删除过时项）\n")
-		usedBytes := 0
-		included := 0
-		for _, m := range mems {
-			line := fmt.Sprintf("- [%s] %s\n", m.MemoryID, m.Content)
-			if included >= MaxInjectMemoryItems || usedBytes+len(line) > MaxInjectMemoryBytes {
-				break
-			}
-			sb.WriteString(line)
-			usedBytes += len(line)
-			included++
+	if teamHot, teamArchived, err := s.InjectedScopedMemories(ctx, caller, MemoryScopeTeam, "", ""); err == nil && len(teamHot)+teamArchived > 0 {
+		sb.WriteString("\n## 团队共享记忆（同一用户下所有同事共用）\n")
+		for _, m := range teamHot {
+			sb.WriteString(fmt.Sprintf("- [%s] %s\n", m.MemoryID, m.Content))
 		}
-		if omitted := len(mems) - included; omitted > 0 {
-			sb.WriteString(fmt.Sprintf("- （另有 %d 条较早记忆因注入预算未展开，可清理过时记忆腾出空间）\n", omitted))
+		if teamArchived > 0 {
+			sb.WriteString(fmt.Sprintf("- （另有 %d 条较早团队记忆已归档，需要时可用 memory_recall 关键词检索）\n", teamArchived))
+		}
+	}
+
+	if botHot, botArchived, err := s.InjectedScopedMemories(ctx, caller, MemoryScopeBot, b.BotID, ""); err == nil && len(botHot)+botArchived > 0 {
+		sb.WriteString("\n## 你的长期记忆（可用 memory_save 新增或传 replace_id 原位改写、memory_forget 删除、memory_recall 检索归档）\n")
+		for _, m := range botHot {
+			sb.WriteString(fmt.Sprintf("- [%s] %s\n", m.MemoryID, m.Content))
+		}
+		if botArchived > 0 {
+			sb.WriteString(fmt.Sprintf("- （另有 %d 条较早个人记忆已归档，需要时可用 memory_recall 关键词检索）\n", botArchived))
 		}
 	}
 

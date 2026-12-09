@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 
@@ -172,15 +173,45 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		st, _ := cp.SyncHub(ctx, true)
 		return st, nil, true
 
-	case "admin.users.update":
+	case "admin.users.create":
 		if apps == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
 		}
 		var p struct {
 			OrgID    string `json:"org_id"`
-			UserID   string `json:"user_id"`
-			Disabled *bool  `json:"disabled"`
-			IsAdmin  *bool  `json:"is_admin"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+			IsAdmin  bool   `json:"is_admin"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid params"}, true
+		}
+		org := strings.TrimSpace(p.OrgID)
+		if org == "" {
+			org = caller.OrgID
+		}
+		if org == "" {
+			org = cp.defaultLocalOrg()
+		}
+		created, err := apps.CreateLocalAccount(ctx, org, p.Username, p.Password, p.IsAdmin)
+		if err != nil {
+			if errors.Is(err, ecosystem.ErrLocalUserExists) {
+				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
+			}
+			return nil, mapDomainError(err), true
+		}
+		return created, nil, true
+
+	case "admin.users.update":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var p struct {
+			OrgID    string  `json:"org_id"`
+			UserID   string  `json:"user_id"`
+			Disabled *bool   `json:"disabled"`
+			IsAdmin  *bool   `json:"is_admin"`
+			Password *string `json:"password"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || p.UserID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "user_id is required"}, true
@@ -194,8 +225,15 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 		if p.IsAdmin != nil && !*p.IsAdmin && p.OrgID == caller.OrgID && p.UserID == caller.UserID {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "不能取消当前管理员自身的管理员权限"}, true
 		}
-		if err := apps.SetUserAdminControl(ctx, p.OrgID, p.UserID, p.Disabled, p.IsAdmin); err != nil {
-			return nil, mapDomainError(err), true
+		if p.Password != nil && *p.Password != "" {
+			if err := apps.SetLocalPasswordAdmin(ctx, p.OrgID, p.UserID, *p.Password); err != nil {
+				return nil, mapDomainError(err), true
+			}
+		}
+		if p.Disabled != nil || p.IsAdmin != nil {
+			if err := apps.SetUserAdminControl(ctx, p.OrgID, p.UserID, p.Disabled, p.IsAdmin); err != nil {
+				return nil, mapDomainError(err), true
+			}
 		}
 		if p.Disabled != nil && *p.Disabled && cp.Sandboxes != nil {
 			mid := sandboxpool.UserMachineID(tenant.Principal{OrgID: p.OrgID, UserID: p.UserID})

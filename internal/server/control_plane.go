@@ -72,7 +72,15 @@ type ControlPlane struct {
 	hubSyncedOnce         bool
 	hubLastDigest         string
 	hubStatus             HubSyncStatus
+	tidyMu                sync.Mutex
+	autoTidySet           bool
+	autoTidyOn            bool
+	tidyDelay             time.Duration
+	tidyTimers            map[string]*time.Timer
+	tidyRunning           map[string]bool
+	tidyPending           map[string]bool
 	DevSSO                bool
+	DefaultLocalOrg       string
 	AdminUsers            []string
 	AllowedOrigins        []string
 	WebDistDir            string
@@ -140,6 +148,10 @@ func (cp *ControlPlane) Handler() http.Handler {
 	mux.HandleFunc("/auth/login", cp.serveAuthLogin)
 	mux.HandleFunc("/auth/oidc/login", cp.serveAuthLogin)
 	mux.HandleFunc("/api/auth/oidc/login", cp.serveAuthLogin)
+	mux.HandleFunc("/auth/local/login", cp.serveLocalLoginHTTP)
+	mux.HandleFunc("/api/auth/login", cp.serveLocalLoginHTTP)
+	mux.HandleFunc("/api/auth/password", cp.serveLocalPasswordHTTP)
+	mux.HandleFunc("/api/admin/users", cp.serveAdminUsersHTTP)
 	callbackPaths := map[string]bool{
 		"/auth/callback":          true,
 		"/auth/oidc/callback":     true,
@@ -154,16 +166,22 @@ func (cp *ControlPlane) Handler() http.Handler {
 			reserved := map[string]bool{
 				"/": true, "/healthz": true, "/ws/runner": true, "/internal/runner-rpc": true,
 				"/auth/config": true, "/auth/login": true, "/auth/oidc/login": true, "/api/auth/oidc/login": true,
+				"/auth/local/login": true, "/api/auth/login": true, "/api/auth/password": true, "/api/admin/users": true,
 				"/auth/token/exchange": true, "/auth/mcp/oauth/callback": true, "/ws/client": true, "/rpc": true,
 			}
-			if !reserved[customCb] && !strings.HasPrefix(customCb, "/api/bots/") && !strings.HasPrefix(customCb, "/api/deliverables/") && !strings.HasPrefix(customCb, "/webhooks/") {
+			if !reserved[customCb] && customCb != "/api/usage" && customCb != "/api/team-memories" && !strings.HasPrefix(customCb, "/api/team-memories/") && !strings.HasPrefix(customCb, "/api/memory-journal/") && !strings.HasPrefix(customCb, "/api/bots/") && !strings.HasPrefix(customCb, "/api/sessions/") && !strings.HasPrefix(customCb, "/api/deliverables/") && !strings.HasPrefix(customCb, "/webhooks/") {
 				mux.HandleFunc(customCb, cp.serveAuthCallback)
 			}
 		}
 	}
 	mux.HandleFunc("/auth/token/exchange", cp.serveAuthTokenExchange)
 	mux.HandleFunc("/auth/mcp/oauth/callback", cp.serveMcpOAuthCallbackHTTP)
+	mux.HandleFunc("/api/usage", cp.serveUserUsageHTTP)
+	mux.HandleFunc("/api/team-memories", cp.serveTeamMemoriesHTTP)
+	mux.HandleFunc("/api/team-memories/", cp.serveTeamMemoriesHTTP)
+	mux.HandleFunc("/api/memory-journal/", cp.serveMemoryJournalHTTP)
 	mux.HandleFunc("/api/bots/", cp.serveBotUploadHTTP)
+	mux.HandleFunc("/api/sessions/", cp.serveSessionExportHTTP)
 	mux.HandleFunc("/api/deliverables/", cp.serveDeliverableContentHTTP)
 	mux.HandleFunc("/webhooks/feishu/events", cp.serveFeishuEvents)
 	mux.HandleFunc("/webhooks/feishu/card", cp.serveFeishuCardAction)
@@ -178,7 +196,7 @@ func (cp *ControlPlane) Handler() http.Handler {
 func setCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 }
 
 func (cp *ControlPlane) serveWebBotSPA(distDir string) http.Handler {
@@ -305,11 +323,13 @@ func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) 
 		provName = "Dev Enterprise SSO"
 	}
 	writeJSON(w, map[string]any{
-		"sso_enabled":        oidcOn,
-		"dev_login_enabled":  cp.DevSSO,
-		"provider_name":      provName,
-		"auth_required":      cp.Authn != nil && cp.Authn.Enabled(),
-		"sandbox_pool_ready": cp.Sandboxes != nil,
+		"sso_enabled":         oidcOn,
+		"dev_login_enabled":   cp.DevSSO,
+		"local_login_enabled": true,
+		"default_local_org":   cp.defaultLocalOrg(),
+		"provider_name":       provName,
+		"auth_required":       cp.Authn != nil && cp.Authn.Enabled(),
+		"sandbox_pool_ready":  cp.Sandboxes != nil,
 	})
 }
 
@@ -615,6 +635,7 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "账号已被管理员禁用"}
 	}
 	for _, handler := range []func(context.Context, tenant.Principal, string, json.RawMessage) (any, *protocol.RpcError, bool){
+		cp.handleMemoryGovRPC,
 		cp.handleBotRPC,
 		cp.handleEcosystemRPC,
 		cp.handleDelegationRPC,
@@ -623,6 +644,9 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		cp.handleSkillsRPC,
 		cp.handleAppCatalogRPC,
 		cp.handleMarketShareRPC,
+		cp.handleExportChatRPC,
+		cp.handleUserUsageRPC,
+		cp.handleLocalAuthAndGrokRPC,
 		cp.handleWorkspaceFilesRPC,
 		cp.handleUserLLMRPC,
 		cp.handleAdminDomainRPC,
@@ -634,12 +658,17 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 	}
 	switch method {
 	case "auth.whoami":
+		hasLocalPass := false
+		if apps := cp.ensureAppStore(); apps != nil {
+			hasLocalPass = apps.HasLocalPassword(ctx, caller)
+		}
 		return map[string]any{
 			"org_id":             caller.OrgID,
 			"user_id":            caller.UserID,
 			"email":              caller.Email,
 			"name":               caller.DisplayName,
 			"is_admin":           cp.isAdminPrincipal(ctx, caller),
+			"has_local_password": hasLocalPass,
 			"auth_enabled":       cp.Authn != nil && cp.Authn.Enabled(),
 			"sandbox_pool_ready": cp.Sandboxes != nil,
 		}, nil
@@ -1098,6 +1127,8 @@ func mapDomainError(err error) *protocol.RpcError {
 		return &protocol.RpcError{Code: CodeForbidden, Message: err.Error()}
 	case errors.Is(err, tenant.ErrQuotaExceeded):
 		return &protocol.RpcError{Code: CodeQuotaExceeded, Message: err.Error()}
+	case ecosystem.IsValidationError(err):
+		return &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}
 	default:
 		return &protocol.RpcError{Code: protocol.CodeInternalError, Message: err.Error()}
 	}

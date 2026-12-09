@@ -66,6 +66,8 @@ func main() {
 	oidcInsecureTLS := flag.Bool("oidc-insecure-skip-verify", false, "Skip TLS certificate verification for internal OIDC endpoints (dev/testing only)")
 	allowedOriginsFlag := flag.String("allowed-origins", "", "Comma-separated allowed return origins for /auth/login redirects")
 	devSSO := flag.Bool("dev-sso", false, "Enable local developer SSO login redirect (/auth/login)")
+	adminUsername := flag.String("admin-username", "", "Bootstrap local admin username (ADMIN_USERNAME)")
+	adminPassword := flag.String("admin-password", "", "Bootstrap local admin password (ADMIN_PASSWORD)")
 
 	// Cloud Sandbox VM Pool flags
 	sandboxDriverName := flag.String("sandbox-driver", "", "Cloud sandbox VM driver: local | provisioner | k8s | none")
@@ -169,6 +171,8 @@ func main() {
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
 	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
+	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
+	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
 	applyEnvString("sandbox-driver", sandboxDriverName, "VCODER_SANDBOX_DRIVER")
 	applyEnvString("sandbox-k8s-ns", sandboxK8sNS, "VCODER_SANDBOX_K8S_NS")
 	applyEnvString("sandbox-runtime-class", sandboxRuntimeClass, "VCODER_SANDBOX_RUNTIME_CLASS")
@@ -375,6 +379,10 @@ func main() {
 	cp := server.NewAuthenticatedControlPlane(store, hub, engine, authn)
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
+	cp.DefaultLocalOrg = strings.TrimSpace(*oidcDefaultOrg)
+	if cp.DefaultLocalOrg == "" {
+		cp.DefaultLocalOrg = "local"
+	}
 	cp.AdminUsers = adminUsers
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
@@ -384,6 +392,13 @@ func main() {
 		vKey = strings.TrimSpace(*jwtSecret)
 	}
 	cp.SetVault(ecosystem.NewVault(vKey))
+	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
+		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
+			log.Printf("[bot-controld] warning: bootstrap local admin %q failed: %v", *adminUsername, berr)
+		} else if created {
+			log.Printf("[bot-controld] bootstrapped initial local admin account %q in org %q", *adminUsername, cp.DefaultLocalOrg)
+		}
+	}
 	cp.AllowPrivateEndpoints = *allowPrivateMCP
 	cp.VCoderCloudURL = strings.TrimSpace(*vcoderCloudURL)
 	cp.VCoderServiceToken = strings.TrimSpace(*vcoderServiceToken)

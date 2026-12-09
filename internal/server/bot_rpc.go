@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/internal/bot"
+	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/loop"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
@@ -254,6 +255,9 @@ func (cp *ControlPlane) MarkBotTurnFinished(ctx context.Context, sessionID strin
 		_ = st.MarkTurnFinished(ctx, sessionID, seq, quiet)
 	}
 	cp.resumeCompletedDelegations(ctx, sessionID, false)
+	if !quiet {
+		cp.schedulePrivateAutoTidy(sessionID)
+	}
 }
 
 func (cp *ControlPlane) OnBotTurnTerminated(ctx context.Context, sessionID, turnID string, _ session.TurnStatus) {
@@ -271,10 +275,17 @@ func (cp *ControlPlane) CheckBotDailyBudget(ctx context.Context, sessionID strin
 	return st.CheckSessionDailyBudget(ctx, sessionID, time.Now())
 }
 
-func (cp *ControlPlane) RecordBotUsage(ctx context.Context, sessionID string, inputTokens, outputTokens int) {
+func (cp *ControlPlane) RecordBotUsage(ctx context.Context, sessionID, model string, usage llm.Usage) {
 	st := cp.ensureBotStore()
 	if st != nil {
-		st.RecordSessionTurnUsage(ctx, sessionID, inputTokens, outputTokens, time.Now())
+		st.RecordSessionCallUsage(ctx, bot.RecordUsageCallInput{
+			SessionID:       sessionID,
+			Model:           model,
+			InputTokens:     usage.InputTokens,
+			CacheReadTokens: usage.CacheReadTokens,
+			OutputTokens:    usage.OutputTokens,
+			Now:             time.Now(),
+		})
 	}
 }
 
@@ -734,8 +745,10 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			BotID           string `json:"bot_id"`
-			IncludeMemories bool   `json:"include_memories"`
+			BotID           string   `json:"bot_id"`
+			IncludeMemories bool     `json:"include_memories"`
+			IncludeChats    bool     `json:"include_chats"`
+			MessageIDs      []string `json:"message_ids"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
@@ -743,6 +756,11 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		spec, err := st.ExportBotSpec(ctx, caller, p.BotID, p.IncludeMemories)
 		if err != nil {
 			return nil, mapDomainError(err), true
+		}
+		if p.IncludeChats || len(p.MessageIDs) > 0 {
+			if chats, cerr := cp.collectRedactedBotChats(ctx, caller, p.BotID, p.MessageIDs); cerr == nil && len(chats) > 0 {
+				spec.Chats = bot.CleanSharedChats(chats)
+			}
 		}
 		rawBytes, _ := json.MarshalIndent(spec, "", "  ")
 		return map[string]any{"spec": spec, "raw_json": string(rawBytes)}, nil, true
@@ -752,7 +770,10 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			RawJSON string `json:"raw_json"`
+			RawJSON      string `json:"raw_json"`
+			Model        string `json:"model"`
+			RunnerID     string `json:"runner_id"`
+			IncludeChats *bool  `json:"include_chats"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.RawJSON) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "raw_json is required"}, true
@@ -761,7 +782,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		created, err := cp.importBotPackage(ctx, caller, pkg, "", "")
+		includeChats := p.IncludeChats == nil || *p.IncludeChats
+		created, err := cp.importBotPackage(ctx, caller, pkg, p.Model, p.RunnerID, includeChats)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

@@ -489,22 +489,49 @@ func (s *AppStore) ListCatalogForUser(ctx context.Context, caller tenant.Princip
 }
 
 func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInput) (CatalogApp, error) {
+	if strings.TrimSpace(in.Slug) == "" && strings.TrimSpace(in.Title) == "" {
+		return CatalogApp{}, ValidationError{Msg: "请填写应用标识（Slug）或名称"}
+	}
 	slug := normalizeSlug(in.Slug, in.Title)
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = slug
 	}
 	endpoint := strings.TrimSpace(in.EndpointURL)
+	if endpoint == "" {
+		return CatalogApp{}, ValidationError{Msg: "请填写应用服务端地址"}
+	}
 	if _, err := ValidateExternalEndpoint(endpoint, true); err != nil {
-		return CatalogApp{}, err
+		return CatalogApp{}, ValidationError{Msg: "应用服务端地址不合法：" + err.Error()}
 	}
 	kind := strings.TrimSpace(in.Kind)
 	if kind == "" {
 		kind = ConnKindMCPHTTP
 	}
+	switch kind {
+	case ConnKindMCPHTTP, ConnKindGitHub, ConnKindGitea, ConnKindCoder:
+	default:
+		return CatalogApp{}, ValidationError{Msg: fmt.Sprintf("不支持的应用类型 %q", kind)}
+	}
 	authType := strings.TrimSpace(in.AuthType)
 	if authType == "" {
 		authType = "token"
+	}
+	switch authType {
+	case "none", "token", "oauth":
+	default:
+		return CatalogApp{}, ValidationError{Msg: "认证方式只能是 none / token / oauth"}
+	}
+	if authType == "oauth" {
+		if strings.TrimSpace(in.OAuthAuthorizeURL) == "" || strings.TrimSpace(in.OAuthTokenURL) == "" {
+			return CatalogApp{}, ValidationError{Msg: "OAuth 授权型应用必须填写授权地址与 Token 地址"}
+		}
+		if _, err := ValidateExternalEndpoint(in.OAuthAuthorizeURL, true); err != nil {
+			return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址不合法：" + err.Error()}
+		}
+		if _, err := ValidateExternalEndpoint(in.OAuthTokenURL, true); err != nil {
+			return CatalogApp{}, ValidationError{Msg: "OAuth Token 地址不合法：" + err.Error()}
+		}
 	}
 	appID := strings.TrimSpace(in.AppID)
 	var cur CatalogApp
@@ -622,12 +649,53 @@ func (s *AppStore) DeleteCatalogAppAdmin(ctx context.Context, idOrSlug string) e
 	return err
 }
 
-// ConnectCatalogApp connects a user to one of the catalog apps via PAT/token (and fires `onAppConnected`).
+// ConnectCatalogApp validates required fields & live connectivity before connecting a user to a catalog app.
 func (s *AppStore) ConnectCatalogApp(ctx context.Context, caller tenant.Principal, slug, token, endpointOverride string) (AppConnection, error) {
 	cat, err := s.GetCatalogApp(ctx, slug)
 	if err != nil {
 		return AppConnection{}, err
 	}
+	if !cat.Enabled {
+		return AppConnection{}, ValidationError{Msg: fmt.Sprintf("应用「%s」已下架或未启用", cat.Title)}
+	}
+	sec := strings.TrimSpace(token)
+	switch cat.AuthType {
+	case "none":
+	case "token":
+		if sec == "" {
+			return AppConnection{}, ValidationError{Msg: fmt.Sprintf("连接「%s」请先填写访问令牌 / API Key", cat.Title)}
+		}
+	case "oauth":
+		if sec == "" {
+			return AppConnection{}, ValidationError{Msg: fmt.Sprintf("应用「%s」需要通过 OAuth 网页授权连接，或填写有效的访问令牌", cat.Title)}
+		}
+	default:
+		return AppConnection{}, ValidationError{Msg: fmt.Sprintf("应用「%s」认证方式无效", cat.Title)}
+	}
+	endpoint := strings.TrimSpace(endpointOverride)
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(cat.EndpointURL)
+	}
+	if endpoint == "" {
+		return AppConnection{}, ValidationError{Msg: "请填写服务地址"}
+	}
+	prefix := cat.TokenPrefix
+	if _, perr := s.ProbeConnection(ctx, SaveConnectionInput{
+		Name:        cat.Title,
+		Slug:        cat.Slug,
+		Kind:        cat.Kind,
+		EndpointURL: endpoint,
+		AuthHeader:  cat.TokenHeader,
+		AuthPrefix:  &prefix,
+		Secret:      &sec,
+		Headers:     cat.Headers,
+	}, ""); perr != nil {
+		return AppConnection{}, perr
+	}
+	return s.saveCatalogConnection(ctx, caller, cat, sec, endpoint)
+}
+
+func (s *AppStore) saveCatalogConnection(ctx context.Context, caller tenant.Principal, cat CatalogApp, token, endpointOverride string) (AppConnection, error) {
 	endpoint := strings.TrimSpace(endpointOverride)
 	if endpoint == "" {
 		endpoint = cat.EndpointURL
@@ -791,7 +859,7 @@ func (s *AppStore) CompleteOAuthCallback(ctx context.Context, state, code string
 		}
 		return AppConnection{}, ticket.returnOrigin, fmt.Errorf("OAuth token endpoint did not return access_token (HTTP %d)", resp.StatusCode)
 	}
-	conn, err := s.ConnectCatalogApp(ctx, ticket.caller, ticket.app.Slug, accessTok, "")
+	conn, err := s.saveCatalogConnection(ctx, ticket.caller, ticket.app, accessTok, "")
 	return conn, ticket.returnOrigin, err
 }
 
@@ -936,7 +1004,14 @@ func (s *AppStore) pollGitHubDeviceToken(ctx context.Context, caller tenant.Prin
 
 			switch {
 			case tr.AccessToken != "":
-				conn, cerr := s.ConnectCatalogApp(context.Background(), caller, "github", tr.AccessToken, "")
+				catGH, gerr := s.GetCatalogApp(context.Background(), "github")
+				var conn AppConnection
+				var cerr error
+				if gerr != nil {
+					cerr = gerr
+				} else {
+					conn, cerr = s.saveCatalogConnection(context.Background(), caller, catGH, tr.AccessToken, "")
+				}
 				run.mu.Lock()
 				if cerr != nil {
 					run.status.State = "error"

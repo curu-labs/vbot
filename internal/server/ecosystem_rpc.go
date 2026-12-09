@@ -709,11 +709,47 @@ func (cp *ControlPlane) handleEcosystemRPC(ctx context.Context, caller tenant.Pr
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
-		saved, err := apps.SaveConnection(ctx, caller, in)
+		saved, _, err := apps.SaveAndVerifyConnection(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
 		return saved, nil, true
+
+	case "ecosystem.connections.test":
+		if apps == nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
+		}
+		var in ecosystem.SaveConnectionInput
+		if err := json.Unmarshal(params, &in); err != nil {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
+		}
+		var existingSecret string
+		if strings.TrimSpace(in.ConnectionID) != "" {
+			if cur, plain, derr := apps.DecryptConnectionSecret(ctx, caller, in.ConnectionID); derr == nil {
+				existingSecret = plain
+				if strings.TrimSpace(in.Kind) == "" {
+					in.Kind = cur.Kind
+				}
+				if strings.TrimSpace(in.EndpointURL) == "" {
+					in.EndpointURL = cur.EndpointURL
+				}
+				if strings.TrimSpace(in.AuthHeader) == "" {
+					in.AuthHeader = cur.AuthHeader
+				}
+				if in.AuthPrefix == nil {
+					p := cur.AuthPrefix
+					in.AuthPrefix = &p
+				}
+				if len(in.Headers) == 0 && len(cur.Headers) > 0 {
+					in.Headers = cur.Headers
+				}
+			}
+		}
+		res, err := apps.ProbeConnection(ctx, in, existingSecret)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return res, nil, true
 
 	case "ecosystem.connections.delete":
 		if apps == nil {

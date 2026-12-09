@@ -12,6 +12,7 @@ import (
 	"github.com/curu-labs/vbot-controld/internal/loop"
 	"github.com/curu-labs/vbot-controld/internal/policy"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/session"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
@@ -20,6 +21,7 @@ func (cp *ControlPlane) importBotPackage(
 	caller tenant.Principal,
 	pkg bot.BotSpecPackage,
 	modelOverride, runnerOverride string,
+	includeChats bool,
 ) (bot.Bot, error) {
 	st := cp.ensureBotStore()
 	if st == nil {
@@ -54,11 +56,6 @@ func (cp *ControlPlane) importBotPackage(
 			st.RecordSkillUse(ctx, created.BotID, savedSk.SkillID)
 		}
 	}
-	if gs := strings.TrimSpace(pkg.GettingStarted); gs != "" {
-		if savedGS, _ := st.SetFirstSkill(ctx, caller, created.BotID, gs); savedGS != "" {
-			created.FirstSkill = savedGS
-		}
-	}
 	disabled := false
 	for _, r := range pkg.Routines {
 		if strings.TrimSpace(r.Prompt) == "" {
@@ -73,7 +70,37 @@ func (cp *ControlPlane) importBotPackage(
 			Enabled:         &disabled,
 		}, time.Now())
 	}
-	_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
+
+	var importedChatMsgs int
+	if includeChats && cp.Store != nil {
+		cleaned := bot.CleanSharedChats(pkg.Chats)
+		authCtx := tenant.WithPrincipal(ctx, caller)
+		for _, cs := range cleaned {
+			for _, m := range cs.Messages {
+				role := session.RoleUser
+				if m.Role == "assistant" {
+					role = session.RoleAssistant
+				}
+				if _, aerr := cp.Store.AppendEntry(authCtx, session.Entry{
+					SessionID: created.SessionID,
+					Role:      role,
+					Blocks:    []session.ContentBlock{{Type: "text", Text: m.Content}},
+				}); aerr == nil {
+					importedChatMsgs++
+				}
+			}
+		}
+	}
+
+	// Match `bot-lite`: when shared chat history is imported, user continues that conversation directly without onboarding.
+	if importedChatMsgs == 0 {
+		if gs := strings.TrimSpace(pkg.GettingStarted); gs != "" {
+			if savedGS, _ := st.SetFirstSkill(ctx, caller, created.BotID, gs); savedGS != "" {
+				created.FirstSkill = savedGS
+			}
+		}
+		_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
+	}
 	return created, nil
 }
 
@@ -263,7 +290,7 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 
 	case "bot.share.get":
 		if bots == nil {
-			return map[string]any{"code": "", "published": false}, nil, true
+			return map[string]any{"code": "", "published": false, "chat_sessions": 0, "chat_messages": 0}, nil, true
 		}
 		var p struct {
 			BotID string `json:"bot_id"`
@@ -271,28 +298,55 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
-		code, err := bots.GetBotShareCode(ctx, caller, p.BotID)
+		code, chatSess, chatMsgs, err := bots.GetBotShareStatus(ctx, caller, p.BotID)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return map[string]any{"code": code, "published": code != ""}, nil, true
+		return map[string]any{
+			"code":          code,
+			"published":     code != "",
+			"chat_sessions": chatSess,
+			"chat_messages": chatMsgs,
+		}, nil, true
 
 	case "bot.share.publish":
 		if bots == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			BotID   string `json:"bot_id"`
-			DraftID string `json:"draft_id"`
+			BotID        string   `json:"bot_id"`
+			DraftID      string   `json:"draft_id"`
+			IncludeChats bool     `json:"include_chats"`
+			MessageIDs   []string `json:"message_ids"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || (p.BotID == "" && p.DraftID == "") {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "bot_id or draft_id is required"}, true
 		}
-		code, pkg, err := bots.PublishBotShare(ctx, caller, p.BotID, p.DraftID)
+		var sharedChats []bot.BotSharedChatSession
+		if p.IncludeChats || len(p.MessageIDs) > 0 {
+			targetBotID := strings.TrimSpace(p.BotID)
+			if targetBotID != "" {
+				chats, cerr := cp.collectRedactedBotChats(ctx, caller, targetBotID, p.MessageIDs)
+				if cerr != nil {
+					return nil, mapDomainError(cerr), true
+				}
+				if len(p.MessageIDs) > 0 && len(chats) == 0 {
+					return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "勾选的聊天记录已不存在，请重新勾选"}, true
+				}
+				sharedChats = chats
+			}
+		}
+		code, pkg, chatSess, chatMsgs, err := bots.PublishBotShareWithChats(ctx, caller, p.BotID, p.DraftID, sharedChats)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return map[string]any{"code": code, "published": true, "package": pkg}, nil, true
+		return map[string]any{
+			"code":          code,
+			"published":     true,
+			"package":       pkg,
+			"chat_sessions": chatSess,
+			"chat_messages": chatMsgs,
+		}, nil, true
 
 	case "bot.share.revoke":
 		if bots == nil {
@@ -323,16 +377,26 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return map[string]any{"code": bot.FormatShareCode(p.Code), "package": pkg}, nil, true
+		chatMsgs := 0
+		for _, cs := range pkg.Chats {
+			chatMsgs += len(cs.Messages)
+		}
+		return map[string]any{
+			"code":          bot.FormatShareCode(p.Code),
+			"package":       pkg,
+			"chat_sessions": len(pkg.Chats),
+			"chat_messages": chatMsgs,
+		}, nil, true
 
 	case "bot.share.import":
 		if bots == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
-			Code     string `json:"code"`
-			Model    string `json:"model"`
-			RunnerID string `json:"runner_id"`
+			Code         string `json:"code"`
+			Model        string `json:"model"`
+			RunnerID     string `json:"runner_id"`
+			IncludeChats *bool  `json:"include_chats"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Code) == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "code is required"}, true
@@ -341,7 +405,8 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		created, err := cp.importBotPackage(ctx, caller, pkg, p.Model, p.RunnerID)
+		includeChats := p.IncludeChats == nil || *p.IncludeChats
+		created, err := cp.importBotPackage(ctx, caller, pkg, p.Model, p.RunnerID, includeChats)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
@@ -373,7 +438,7 @@ func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.
 		if err != nil || !tpl.Enabled {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "market template not found"}, true
 		}
-		created, err := cp.importBotPackage(ctx, caller, tpl.Package, p.Model, p.RunnerID)
+		created, err := cp.importBotPackage(ctx, caller, tpl.Package, p.Model, p.RunnerID, false)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}

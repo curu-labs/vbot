@@ -43,15 +43,16 @@ type SaveUserLLMInput struct {
 }
 
 type AdminUserSummary struct {
-	OrgID        string `json:"org_id"`
-	UserID       string `json:"user_id"`
-	BotCount     int    `json:"bot_count"`
-	SessionCount int    `json:"session_count"`
-	Disabled     bool   `json:"disabled"`
-	IsAdmin      bool   `json:"is_admin"`
-	HasBYOK      bool   `json:"has_byok"`
-	DefaultModel string `json:"default_model,omitempty"`
-	UpdatedAtMs  int64  `json:"updated_at_ms"`
+	OrgID            string `json:"org_id"`
+	UserID           string `json:"user_id"`
+	BotCount         int    `json:"bot_count"`
+	SessionCount     int    `json:"session_count"`
+	Disabled         bool   `json:"disabled"`
+	IsAdmin          bool   `json:"is_admin"`
+	HasBYOK          bool   `json:"has_byok"`
+	HasLocalPassword bool   `json:"has_local_password,omitempty"`
+	DefaultModel     string `json:"default_model,omitempty"`
+	UpdatedAtMs      int64  `json:"updated_at_ms"`
 }
 
 func (s *AppStore) initUserLLMSchema() error {
@@ -82,7 +83,7 @@ func (s *AppStore) initUserLLMSchema() error {
 			return fmt.Errorf("migrate user_llm_configs: %w", err)
 		}
 	}
-	return nil
+	return s.initLocalAuthAndCursorSchema()
 }
 
 func (s *AppStore) GetUserLLMConfig(ctx context.Context, caller tenant.Principal) (UserLLMConfig, error) {
@@ -347,7 +348,7 @@ func (s *AppStore) SetUserAdminControl(ctx context.Context, orgID, userID string
 }
 
 func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary, error) {
-	// Union all known tenant users across bots, sessions, BYOK configs, and admin controls
+	// Union all known tenant users across bots, sessions, BYOK configs, admin controls, and local accounts
 	rows, err := s.db.QueryContext(
 		ctx,
 		s.rebind(`SELECT u.org_id, u.user_id,
@@ -356,6 +357,7 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 			COALESCE(ac.disabled, 0),
 			COALESCE(ac.is_admin, 0),
 			CASE WHEN lc.api_key_cipher IS NOT NULL AND lc.api_key_cipher <> '' AND lc.enabled <> 0 THEN 1 ELSE 0 END,
+			CASE WHEN la.pass_hash IS NOT NULL AND la.pass_hash <> '' THEN 1 ELSE 0 END,
 			COALESCE(lc.default_model, ''),
 			GREATEST_TS
 		FROM (
@@ -367,10 +369,13 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 				SELECT org_id, user_id, updated_at_ms FROM user_llm_configs
 				UNION ALL
 				SELECT org_id, user_id, updated_at_ms FROM user_admin_controls
+				UNION ALL
+				SELECT org_id, username AS user_id, updated_at_ms FROM local_accounts
 			) combined GROUP BY org_id, user_id
 		) u
 		LEFT JOIN user_admin_controls ac ON ac.org_id = u.org_id AND ac.user_id = u.user_id
 		LEFT JOIN user_llm_configs lc ON lc.org_id = u.org_id AND lc.user_id = u.user_id
+		LEFT JOIN local_accounts la ON la.org_id = u.org_id AND la.username_lower = LOWER(u.user_id)
 		ORDER BY u.GREATEST_TS DESC`),
 	)
 	if err != nil {
@@ -381,16 +386,17 @@ func (s *AppStore) ListTenantUsersAdmin(ctx context.Context) ([]AdminUserSummary
 	out := []AdminUserSummary{}
 	for rows.Next() {
 		var item AdminUserSummary
-		var disInt, admInt, byokInt int
+		var disInt, admInt, byokInt, localPassInt int
 		if err := rows.Scan(
 			&item.OrgID, &item.UserID, &item.BotCount, &item.SessionCount,
-			&disInt, &admInt, &byokInt, &item.DefaultModel, &item.UpdatedAtMs,
+			&disInt, &admInt, &byokInt, &localPassInt, &item.DefaultModel, &item.UpdatedAtMs,
 		); err != nil {
 			return nil, err
 		}
 		item.Disabled = disInt != 0
 		item.IsAdmin = admInt != 0
 		item.HasBYOK = byokInt != 0
+		item.HasLocalPassword = localPassInt != 0
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -407,10 +413,15 @@ func (s *AppStore) DeleteTenantUserData(ctx context.Context, orgID, userID strin
 		`DELETE FROM app_connections WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM user_llm_configs WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM user_admin_controls WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM cursor_sessions WHERE org_id = ? AND user_id = ?`,
+		`DELETE FROM cursor_pending_logins WHERE org_id = ? AND user_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, s.rebind(q), orgID, userID); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM local_accounts WHERE org_id = ? AND username_lower = LOWER(?)`), orgID, userID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -294,6 +294,34 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "gho_device_token_999"})
+		case "/plane-mcp", "/mcp":
+			var rpcReq struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpcReq)
+			switch rpcReq.Method {
+			case "initialize":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpcReq.ID,
+					"result":  map[string]any{"protocolVersion": "2025-03-26"},
+				})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpcReq.ID,
+					"result": map[string]any{
+						"tools": []map[string]any{
+							{"name": "list_workitems", "description": "List Plane workitems", "annotations": map[string]any{"readOnlyHint": true}},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
 		default:
 			http.NotFound(w, r)
 		}

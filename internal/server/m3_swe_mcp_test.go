@@ -88,6 +88,8 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		receivedAuthHeader.Store(r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"login": "alice", "id": 1})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/vbot/pulls/7":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number":   7,
