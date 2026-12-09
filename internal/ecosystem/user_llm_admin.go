@@ -291,6 +291,29 @@ func (s *AppStore) ProbeLLMModels(ctx context.Context, caller tenant.Principal, 
 	return models, nil
 }
 
+// ErrModelNotAvailable is returned when a model is not served by the user's active BYOK gateway.
+var ErrModelNotAvailable = errors.New("model not available on the configured gateway")
+
+// ValidateUserModel rejects a model name the user's enabled BYOK gateway does not serve, so a stale or
+// hard-coded picker entry can never poison a session. It is lenient on purpose: with no active BYOK config,
+// or when the gateway cannot be probed, it accepts the model rather than blocking the user.
+func (s *AppStore) ValidateUserModel(ctx context.Context, caller tenant.Principal, model string) error {
+	cfg, _, ok, err := s.ResolveUserLLMSecret(ctx, caller)
+	if err != nil || !ok {
+		return nil
+	}
+	models, err := s.ProbeLLMModels(ctx, caller, cfg.ProviderKind, cfg.BaseURL, "")
+	if err != nil || len(models) == 0 {
+		return nil
+	}
+	for _, m := range models {
+		if m == model {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q (available: %s)", ErrModelNotAvailable, model, strings.Join(models, ", "))
+}
+
 // --- Platform Admin User Controls (`0004-admin` parity) ---
 
 func (s *AppStore) IsUserDisabled(ctx context.Context, caller tenant.Principal) bool {

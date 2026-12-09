@@ -24,9 +24,12 @@ crates/target/
 **/*.rs.bk
 
 # Go / Cloud Binaries & Local Data
-cloud/bin/
+bin/
 *.exe
 *.test
 *.out
 data/
 workspace/
+
+run.ps1
+run.sh

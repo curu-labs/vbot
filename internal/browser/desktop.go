@@ -17,7 +17,6 @@ import (
 	"regexp"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -231,22 +230,12 @@ func (m *DesktopManager) reaper() {
 func spawnProcGroup(env []string, name string, args ...string) (*exec.Cmd, error) {
 	c := exec.Command(name, args...)
 	c.Env = append(os.Environ(), env...)
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.SysProcAttr = procGroupAttr()
 	if err := c.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
 	go func() { _ = c.Wait() }()
 	return c, nil
-}
-
-func procAlive(c *exec.Cmd) bool {
-	return c != nil && c.Process != nil && syscall.Kill(c.Process.Pid, 0) == nil
-}
-
-func killProcGroup(c *exec.Cmd) {
-	if c != nil && c.Process != nil {
-		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-	}
 }
 
 func (d *Desktop) stop() {

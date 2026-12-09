@@ -901,6 +901,11 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
 			return nil, mapDomainError(err)
 		}
+		if apps := cp.ensureAppStore(); apps != nil {
+			if err := apps.ValidateUserModel(ctx, caller, p.Model); err != nil {
+				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}
+			}
+		}
 		if err := cp.Store.UpdateModel(ctx, p.SessionID, p.Model); err != nil {
 			return nil, mapDomainError(err)
 		}
