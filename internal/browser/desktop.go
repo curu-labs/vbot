@@ -151,7 +151,7 @@ func (m *DesktopManager) Browser(key string) (string, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if d.browser == nil || d.browser.ProcessState != nil || !procAlive(d.browser) {
+	if d.browser == nil || d.browser.ProcessState != nil || !pgroup.Alive(d.browser) {
 		if d.browser, err = startDesktopBrowser(d); err != nil {
 			return "", err
 		}
@@ -227,21 +227,10 @@ func (m *DesktopManager) reaper() {
 	}
 }
 
-func spawnProcGroup(env []string, name string, args ...string) (*exec.Cmd, error) {
-	c := exec.Command(name, args...)
-	c.Env = append(os.Environ(), env...)
-	c.SysProcAttr = procGroupAttr()
-	if err := c.Start(); err != nil {
-		return nil, fmt.Errorf("start %s: %w", name, err)
-	}
-	go func() { _ = c.Wait() }()
-	return c, nil
-}
-
 func (d *Desktop) stop() {
-	killProcGroup(d.browser)
+	pgroup.Kill(d.browser)
 	for i := len(d.procs) - 1; i >= 0; i-- {
-		killProcGroup(d.procs[i])
+		pgroup.Kill(d.procs[i])
 	}
 	_ = os.Remove(fmt.Sprintf("/tmp/.X%d-lock", d.N))
 	_ = os.Remove(fmt.Sprintf("/tmp/.X11-unix/X%d", d.N))
@@ -267,7 +256,7 @@ func startDesktop(key, dir string, n int) (*Desktop, error) {
 	_ = os.Remove(fmt.Sprintf("/tmp/.X11-unix/X%d", n))
 	_ = os.Remove(fmt.Sprintf("/tmp/dbus-desktop-%d", n))
 
-	x, err := spawnProcGroup(
+	x, err := pgroup.Start(
 		nil, "Xvnc", d.Display(),
 		"-geometry", resolution, "-depth", "24",
 		"-rfbport", fmt.Sprint(vncBase+n),
@@ -289,7 +278,7 @@ func startDesktop(key, dir string, n int) (*Desktop, error) {
 		if _, lookErr := exec.LookPath(s[0]); lookErr != nil {
 			continue
 		}
-		c, serr := spawnProcGroup(d.env(), s[0], s[1:]...)
+		c, serr := pgroup.Start(d.env(), s[0], s[1:]...)
 		if serr != nil {
 			continue
 		}
@@ -311,13 +300,13 @@ func startDesktopBrowser(d *Desktop) (*exec.Cmd, error) {
 		_ = os.Remove(filepath.Join(profile, f))
 	}
 	if _, err := exec.LookPath("bot-browser"); err == nil {
-		return spawnProcGroup(d.env(), "bot-browser", "about:blank")
+		return pgroup.Start(d.env(), "bot-browser", "about:blank")
 	}
 	bin := "chromium"
 	if _, err := exec.LookPath(bin); err != nil {
 		bin = "chromium-browser"
 	}
-	return spawnProcGroup(
+	return pgroup.Start(
 		d.env(),
 		bin,
 		"--no-sandbox",
