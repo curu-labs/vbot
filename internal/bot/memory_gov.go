@@ -208,6 +208,15 @@ func nextJournalID(nowMs int64) string {
 	return fmt.Sprintf("jnl_%013d_%06d_%s", nowMs, seq%1_000_000, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))
 }
 
+// nextMemoryID is sortable like nextJournalID. Archival keeps the newest memories by
+// `ORDER BY created_at_ms DESC, memory_id DESC`, so when two memories are saved in the same
+// millisecond the ID must still reflect insertion order; a random ID would let the newer one
+// be archived instead of the older one.
+func nextMemoryID(nowMs int64) string {
+	seq := atomic.AddUint64(&journalSeqCounter, 1)
+	return fmt.Sprintf("mem_%013d_%06d_%s", nowMs, seq%1_000_000, strings.ReplaceAll(uuid.NewString()[:6], "-", ""))
+}
+
 func normalizeMemoryScope(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "own", MemoryScopeBot:
@@ -447,7 +456,7 @@ func (s *SQLStore) SaveScopedMemory(ctx context.Context, caller tenant.Principal
 
 	nowMs := time.Now().UnixMilli()
 	mem := BotMemory{
-		MemoryID:    "mem_" + strings.ReplaceAll(uuid.NewString()[:10], "-", ""),
+		MemoryID:    nextMemoryID(nowMs),
 		BotID:       botID,
 		Scope:       scope,
 		GroupID:     strings.TrimSpace(in.GroupID),
