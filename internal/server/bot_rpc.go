@@ -433,6 +433,11 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
 		}
+		model, rpcErr := cp.platformModel(ctx, caller, in.Model)
+		if rpcErr != nil {
+			return nil, rpcErr, true
+		}
+		in.Model = model
 		created, err := cp.createBotWithPrimarySession(ctx, caller, in)
 		if err != nil {
 			return nil, mapDomainError(err), true
@@ -481,6 +486,13 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		var in bot.UpdateBotInput
 		if err := json.Unmarshal(params, &in); err != nil || in.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.update"}, true
+		}
+		if in.Model != nil {
+			model, rpcErr := cp.platformModel(ctx, caller, *in.Model)
+			if rpcErr != nil {
+				return nil, rpcErr, true
+			}
+			in.Model = &model
 		}
 		if in.RunnerID != nil && *in.RunnerID != "" {
 			resolved, err := cp.resolveDefaultBotRunner(ctx, caller, *in.RunnerID)

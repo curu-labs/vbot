@@ -95,10 +95,11 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 		t.Fatalf("expected empty initial bot.model, got %q", primary.Model)
 	}
 
-	// 2. Save user default_model ("gpt-4.1") WITHOUT enabling custom BYOK provider.
+	// 2. Save user default_model WITHOUT enabling custom BYOK provider. On the
+	// platform gateway it is stored under its catalogue ID.
 	saveResp := callRPC(t, handler, aliceTok, "user.llm.save", map[string]any{
 		"provider_kind": "openai",
-		"default_model": "gpt-4.1",
+		"default_model": "claude-sonnet-5-5",
 		"enabled":       false,
 	})
 	if saveResp.Error != nil {
@@ -114,14 +115,14 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	}
 	waitSessionTurnDone(t, store, primary.SessionID, 2)
 	models := prov.recordedModels()
-	if len(models) != 1 || models[0] != "gpt-4.1" {
-		t.Fatalf("expected Engine to use user default_model 'gpt-4.1', got %v", models)
+	if len(models) != 1 || models[0] != "claude-sonnet-5.5" {
+		t.Fatalf("expected Engine to use user default_model 'claude-sonnet-5.5', got %v", models)
 	}
 
 	// 3. Select a session model in chat dialog (`session.set_model`) -> must sync both session.model & bot.model.
 	setResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{
 		"session_id": primary.SessionID,
-		"model":      "claude-opus-4-6",
+		"model":      "claude-opus-5.5",
 	})
 	if setResp.Error != nil {
 		t.Fatalf("session.set_model failed: %+v", setResp.Error)
@@ -129,8 +130,8 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 
 	listAfterSet := callRPC(t, handler, aliceTok, "bot.list", map[string]any{})
 	_ = json.Unmarshal(listAfterSet.Result, &listOut)
-	if listOut.Bots[0].Model != "claude-opus-4-6" {
-		t.Fatalf("expected bot.model synced to 'claude-opus-4-6', got %q", listOut.Bots[0].Model)
+	if listOut.Bots[0].Model != "claude-opus-5.5" {
+		t.Fatalf("expected bot.model synced to 'claude-opus-5.5', got %q", listOut.Bots[0].Model)
 	}
 
 	sub2 := callRPC(t, handler, aliceTok, "turn.submit", map[string]any{
@@ -142,8 +143,8 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	}
 	waitSessionTurnDone(t, store, primary.SessionID, 4)
 	models = prov.recordedModels()
-	if len(models) != 2 || models[1] != "claude-opus-4-6" {
-		t.Fatalf("expected Engine to use explicit model 'claude-opus-4-6', got %v", models)
+	if len(models) != 2 || models[1] != "claude-opus-5.5" {
+		t.Fatalf("expected Engine to use explicit model 'claude-opus-5.5', got %v", models)
 	}
 
 	// 4. Clear Bot model back to "" ("留空使用系统默认") via `bot.update` -> must clear session.model too.
@@ -164,7 +165,7 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	}
 	waitSessionTurnDone(t, store, primary.SessionID, 6)
 	models = prov.recordedModels()
-	if len(models) != 3 || models[2] != "gpt-4.1" {
-		t.Fatalf("expected Engine to fall back to user default_model 'gpt-4.1' after clearing bot.model, got %v", models)
+	if len(models) != 3 || models[2] != "claude-sonnet-5.5" {
+		t.Fatalf("expected Engine to fall back to user default_model 'claude-sonnet-5.5' after clearing bot.model, got %v", models)
 	}
 }

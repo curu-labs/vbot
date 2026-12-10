@@ -316,7 +316,7 @@ func TestCloudGoBrainWithRustRunnerEndToEnd(t *testing.T) {
 	var created protocol.SessionCreateResult
 	if err := clientPeer.Call(rpcCtx, "session.create", protocol.SessionCreateParams{
 		RunnerID:       "rust_edge_01",
-		Model:          "claude-sonnet-4-5",
+		Model:          "claude-sonnet-5.5",
 		PermissionMode: protocol.PermissionModeAutoEdit,
 	}, &created); err != nil {
 		t.Fatalf("session.create: %v", err)
@@ -773,7 +773,7 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 	var bobCreate protocol.SessionCreateResult
 	bobErr := bobPeer.Call(ctx, "session.create", protocol.SessionCreateParams{
 		RunnerID: "alice_mac_runner",
-		Model:    "claude-sonnet-4-5",
+		Model:    "claude-sonnet-5.5",
 	}, &bobCreate)
 	if bobErr == nil || !strings.Contains(bobErr.Error(), "forbidden") {
 		t.Fatalf("expected Bob to be forbidden from using Alice's runner, got err=%v", bobErr)
@@ -826,7 +826,7 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 	var sessCreated protocol.SessionCreateResult
 	if err := alicePod2.Call(ctx, "session.create", protocol.SessionCreateParams{
 		RunnerID:       "alice_mac_runner",
-		Model:          "claude-sonnet-4-5",
+		Model:          "claude-sonnet-5.5",
 		PermissionMode: protocol.PermissionModeAutoEdit,
 	}, &sessCreated); err != nil {
 		t.Fatalf("alice session.create on Pod-2: %v", err)
@@ -1095,7 +1095,7 @@ func TestPhaseP3P4RewindBackgroundTaskHooksAndMcpE2E(t *testing.T) {
 	var created protocol.SessionCreateResult
 	if err := cliPeer.Call(ctx, "session.create", protocol.SessionCreateParams{
 		RunnerID:       "rust_p3p4",
-		Model:          "claude-sonnet-4-5",
+		Model:          "claude-sonnet-5.5",
 		PermissionMode: protocol.PermissionModeBypass,
 	}, &created); err != nil {
 		t.Fatal(err)

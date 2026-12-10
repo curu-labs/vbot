@@ -103,7 +103,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	// 2. Alice creates a session, appends user + assistant messages, updates mode & model
 	createResp := callRPC(t, handler, aliceTok, "session.create", map[string]any{
 		"runner_id":       "runner-desktop-alice",
-		"model":           "claude-sonnet-4-6",
+		"model":           "claude-sonnet-5.5",
 		"permission_mode": "default",
 	})
 	if createResp.Error != nil {
@@ -127,7 +127,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	// Bob creates his own session
 	bobCreate := callRPC(t, handler, bobTok, "session.create", map[string]any{
 		"runner_id": "runner-vm-shared",
-		"model":     "claude-sonnet-4-6",
+		"model":     "claude-sonnet-5.5",
 	})
 	if bobCreate.Error != nil {
 		t.Fatalf("bob session.create failed: %+v", bobCreate.Error)
@@ -180,7 +180,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 
 	modelResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{
 		"session_id": created.SessionID,
-		"model":      "claude-opus-4-6",
+		"model":      "claude-opus-5.5",
 	})
 	if modelResp.Error != nil {
 		t.Fatalf("session.set_model failed: %+v", modelResp.Error)
@@ -264,7 +264,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	// 4. Auto-provision a Cloud Sandbox VM via `session.create(runner_id="auto:vm")`
 	sessResp := callRPC(t, h, ssoJWT, "session.create", map[string]any{
 		"runner_id": "auto:vm",
-		"model":     "claude-sonnet-4-6",
+		"model":     "claude-sonnet-5.5",
 	})
 	if sessResp.Error != nil {
 		t.Fatalf("session.create(auto:vm) failed: %+v", sessResp.Error)

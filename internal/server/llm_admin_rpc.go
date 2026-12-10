@@ -66,6 +66,9 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		}
 		return cfg, nil, true
 
+	case "llm.models":
+		return modelCatalog(), nil, true
+
 	case "user.llm.save":
 		if apps == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "ecosystem store unavailable"}, true
@@ -73,6 +76,20 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		var in ecosystem.SaveUserLLMInput
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}, true
+		}
+		// A default model saved without an enabled gateway of the user's own
+		// runs on the platform gateway, so it must be one the platform serves.
+		// Enabled left out keeps the current setting.
+		ownGateway := in.Enabled != nil && *in.Enabled
+		if in.Enabled == nil {
+			ownGateway = cp.usesOwnGateway(ctx, caller)
+		}
+		if !ownGateway {
+			model, rpcErr := catalogModel(in.DefaultModel)
+			if rpcErr != nil {
+				return nil, rpcErr, true
+			}
+			in.DefaultModel = model
 		}
 		cfg, err := apps.SaveUserLLMConfig(ctx, caller, in)
 		if err != nil {

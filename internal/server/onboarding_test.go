@@ -92,7 +92,7 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	cp.EnableAutoOnboarding = true
 	saveResp := callRPC(t, handler, aliceTok, "user.llm.save", map[string]any{
 		"provider_kind": "anthropic",
-		"default_model": "claude-sonnet-4-6",
+		"default_model": "claude-sonnet-5.5",
 		"enabled":       false,
 	})
 	if saveResp.Error != nil {
@@ -129,7 +129,7 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	}
 	_ = callRPC(t, handler, aliceTok, "user.llm.save", map[string]any{
 		"provider_kind": "anthropic",
-		"default_model": "claude-sonnet-4-6",
+		"default_model": "claude-sonnet-5.5",
 		"enabled":       false,
 	})
 	if len(prov.snapshot()) != 1 {

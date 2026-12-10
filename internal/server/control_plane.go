@@ -731,6 +731,11 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		if err := cp.authorizeRunner(ctx, caller, p.RunnerID); err != nil {
 			return nil, mapDomainError(err)
 		}
+		model, rpcErr := cp.platformModel(ctx, caller, p.Model)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		p.Model = model
 		meta, err := cp.Store.CreateSession(ctx, session.SessionMeta{
 			OrgID:          caller.OrgID,
 			UserID:         caller.UserID,
@@ -901,6 +906,11 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
 			return nil, mapDomainError(err)
 		}
+		model, rpcErr := cp.platformModel(ctx, caller, p.Model)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		p.Model = model
 		if err := cp.Store.UpdateModel(ctx, p.SessionID, p.Model); err != nil {
 			return nil, mapDomainError(err)
 		}
