@@ -874,6 +874,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}, &regOut); err != nil {
 		t.Fatalf("runner.register failed: %v", err)
 	}
+	waitRunnerPublished(t, h.cp.Runners, "runner-alice-upload")
 
 	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
 		"name":      "File Bot",
