@@ -567,7 +567,7 @@ waitCancelled:
 	}
 }
 
-func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T) {
+func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 	runnerBin := requireRunnerBin(t)
 	wsDir := t.TempDir()
 	svcFile := filepath.Join(wsDir, "service.go")
@@ -591,50 +591,19 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 	bobToken, _ := authn.SignToken(tenant.Principal{OrgID: "acme", UserID: "bob", ExpUnix: time.Now().Add(time.Hour).Unix()})
 
 	var sawReadBeforeEditErr bool
-	var sawExploreReport bool
 
 	scriptedLLM := llm.NewScriptedProvider(
-		// Step 1 (Parent on Pod-2): Launch `Explore` subagent
+		// Step 1 (Pod-2): Attempt `Edit` WITHOUT `Read` -> Rust FileStateCache must block!
+		// The session works on Alice's desktop (her own computer), so it is offered no
+		// subagents: they only ever run on a sandboxed primary computer.
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			if !strings.Contains(req.SystemPrompt, "You are VBot, an open-source AI coding and teammate assistant.") {
 				t.Errorf("expected full CLI-parity system prompt")
 			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "call_agent_explore",
-						Name:      "Agent",
-						Arguments: json.RawMessage(`{"subagent_type":"Explore","description":"Inspect service.go","prompt":"Find Version() in service.go"}`),
-					},
-				},
-			}, nil
-		},
-		// Step 2 (Inside `Explore` subagent): Grep service.go (and confirm Edit is stripped from Explore's toolset!)
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			for _, ts := range req.Tools {
-				if ts.Name == "Edit" || ts.Name == "Write" {
-					t.Errorf("Explore subagent must not expose mutating tool %s", ts.Name)
+				if ts.Name == "Agent" {
+					t.Errorf("a session on a desktop runner must not offer subagents")
 				}
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "sub_grep_1",
-						Name:      "Grep",
-						Arguments: json.RawMessage(`{"pattern":"Version","glob":"*.go"}`),
-					},
-				},
-			}, nil
-		},
-		// Step 3 (Inside `Explore` subagent): Return concise findings
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			return llm.StreamResult{Text: "Found Version() at service.go:3 returning v1."}, nil
-		},
-		// Step 4 (Parent on Pod-2): Attempt `Edit` WITHOUT `Read` in parent session -> Rust FileStateCache must block!
-		func(req llm.StreamRequest) (llm.StreamResult, error) {
-			last := req.Messages[len(req.Messages)-1]
-			if len(last.Blocks) > 0 && strings.Contains(last.Blocks[0].Content, "service.go:3") {
-				sawExploreReport = true
 			}
 			return llm.StreamResult{
 				ToolCalls: []llm.ToolCall{
@@ -646,7 +615,7 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 				},
 			}, nil
 		},
-		// Step 5 (Parent on Pod-2): Sees FILE_NOT_READ_ERROR, calls `Read` + `TodoWrite`
+		// Step 2 (Pod-2): Sees FILE_NOT_READ_ERROR, calls `Read` + `TodoWrite`
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			last := req.Messages[len(req.Messages)-1]
 			if len(last.Blocks) > 0 && strings.Contains(last.Blocks[0].Content, "File has not been read yet") {
@@ -667,7 +636,7 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 				},
 			}, nil
 		},
-		// Step 6 (Parent on Pod-2): Now `Edit` succeeds, followed by `AskUserQuestion` (which checkpoints to DB and exits goroutine!)
+		// Step 3 (Pod-2): Now `Edit` succeeds, followed by `AskUserQuestion` (which checkpoints to DB and exits goroutine!)
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			return llm.StreamResult{
 				ToolCalls: []llm.ToolCall{
@@ -684,14 +653,14 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 				},
 			}, nil
 		},
-		// Step 7 (Resumed on Pod-1 after Pod-2 shutdown!): High InputTokens triggers LLM-driven `compactPrompt`!
+		// Step 4 (Resumed on Pod-1 after Pod-2 shutdown!): High InputTokens triggers LLM-driven `compactPrompt`!
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			return llm.StreamResult{
 				Text:  "Updated Version() to v2 for stable channel.",
 				Usage: llm.Usage{InputTokens: 5000, OutputTokens: 40},
 			}, nil
 		},
-		// Step 8 (LLM AutoCompact call with zero tools!): Emits `<analysis>` + `<summary>`
+		// Step 5 (LLM AutoCompact call with zero tools!): Emits `<analysis>` + `<summary>`
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			if len(req.Tools) != 0 {
 				t.Errorf("expected compaction LLM call to pass zero tools, got %d", len(req.Tools))
@@ -870,7 +839,7 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 	var submitRes protocol.TurnSubmitResult
 	if err := alicePod2.Call(ctx, "turn.submit", protocol.TurnSubmitParams{
 		SessionID: sessCreated.SessionID,
-		Prompt:    "Explore service.go, update Version to v2, and ask me which channel",
+		Prompt:    "Update Version in service.go to v2, and ask me which channel",
 	}, &submitRes); err != nil {
 		t.Fatal(err)
 	}
@@ -908,9 +877,6 @@ func TestMultiTenantCrossPodSubagentCheckpointAndReadBeforeEditE2E(t *testing.T)
 		t.Fatalf("timed out waiting for turn_completed on Pod-1 after cross-pod checkpoint resume")
 	}
 
-	if !sawExploreReport {
-		t.Fatalf("expected parent turn to receive Explore subagent findings")
-	}
 	if !sawReadBeforeEditErr {
 		t.Fatalf("expected Rust Runner FileStateCache to enforce Read-Before-Edit before Read was called")
 	}
@@ -1104,11 +1070,23 @@ func TestPhaseP3P4RewindBackgroundTaskHooksAndMcpE2E(t *testing.T) {
 	defer conn.Close()
 
 	doneCh := make(chan struct{}, 1)
+	approvalCh := make(chan [2]string, 4) // approval_id, tool_name
 	cliPeer := protocol.NewPeer(conn, nil, func(method string, params json.RawMessage) {
 		if method == "session.event" {
 			var evt protocol.SessionEventParams
-			if json.Unmarshal(params, &evt) == nil && evt.Kind == "turn_completed" {
+			if json.Unmarshal(params, &evt) != nil {
+				return
+			}
+			switch evt.Kind {
+			case "turn_completed":
 				doneCh <- struct{}{}
+			case "approval_requested":
+				var ap struct {
+					ApprovalID string `json:"approval_id"`
+					ToolName   string `json:"tool_name"`
+				}
+				_ = json.Unmarshal(evt.Payload, &ap)
+				approvalCh <- [2]string{ap.ApprovalID, ap.ToolName}
 			}
 		}
 	})
@@ -1133,12 +1111,31 @@ func TestPhaseP3P4RewindBackgroundTaskHooksAndMcpE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	select {
-	case <-doneCh:
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for turn_completed")
+	// A global MCP tool reaches outside the sandbox, so it needs confirmation even
+	// in bypass mode; everything else in this turn runs in the sandbox unconfirmed.
+	var approvedTools []string
+waitTurn:
+	for {
+		select {
+		case ap := <-approvalCh:
+			approvedTools = append(approvedTools, ap[1])
+			var ack map[string]any
+			if err := cliPeer.Call(ctx, "approval.respond", protocol.ApprovalRespondParams{
+				SessionID:  created.SessionID,
+				ApprovalID: ap[0],
+				Decision:   protocol.ApprovalAllowOnce,
+			}, &ack); err != nil {
+				t.Fatalf("approval.respond: %v", err)
+			}
+		case <-doneCh:
+			break waitTurn
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for turn_completed")
+		}
 	}
-
+	if len(approvedTools) != 1 || approvedTools[0] != "mcp__jira__get_issue" {
+		t.Fatalf("expected exactly the MCP call to need confirmation, got %v", approvedTools)
+	}
 	if !sawMcpOutput || !sawHookBlock || !sawBgTaskOutput {
 		t.Fatalf("missing expected P3/P4 signals: mcp=%v hookBlock=%v bgTask=%v", sawMcpOutput, sawHookBlock, sawBgTaskOutput)
 	}

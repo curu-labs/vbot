@@ -138,7 +138,14 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		t.Fatalf("expected user persistent machine in machine.status: %+v", machStatus)
 	}
 
-	// 3. Submit a task that hits Chief Bot's `git push` require_rule -> lands in Global Pending Inbox
+	// 3. Give Chief Bot a `git push` require_rule. A command in the sandbox runs
+	// unconfirmed unless a role rule requires confirmation.
+	rpcCall("bot.update", map[string]any{
+		"bot_id":        chief.BotID,
+		"require_rules": []string{`git push`},
+	})
+
+	// 4. Submit a task that hits Chief Bot's `git push` require_rule -> lands in Global Pending Inbox
 	rpcCall("turn.submit", map[string]any{
 		"session_id": chief.SessionID,
 		"prompt":     "推送当前分支",
@@ -159,7 +166,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		t.Fatalf("expected 1 item in Global Pending Inbox for Chief Bot, got %+v", inbox)
 	}
 
-	// 4. Approve WITH PATCH (`allow_with_patch` + `modified_arguments`) and verify Runner receives patched command!
+	// 5. Approve WITH PATCH (`allow_with_patch` + `modified_arguments`) and verify Runner receives patched command!
 	rpcCall("approval.respond", map[string]any{
 		"session_id":         chief.SessionID,
 		"approval_id":        inbox[0].GateID,
