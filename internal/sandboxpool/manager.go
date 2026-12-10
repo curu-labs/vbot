@@ -102,7 +102,11 @@ type ManagerConfig struct {
 	IdleTTL             time.Duration
 	ReadyTimeout        time.Duration
 	WaitForRunnerOnline bool
-	MetadataStore       MetadataStore
+	// ReconnectGrace is how long WakeIfStopped lets the runner of a machine
+	// recorded ready reconnect before starting the machine again. It applies only
+	// with WaitForRunnerOnline, which is how the manager learns runner presence.
+	ReconnectGrace time.Duration
+	MetadataStore  MetadataStore
 }
 
 // Manager orchestrates dynamic Cloud Sandbox VM allocation, tenant quotas, and idle TTL reaping
@@ -137,6 +141,9 @@ func NewManager(driver Driver, authn *tenant.Authenticator, waiter RunnerWaiter,
 	}
 	if cfg.ReadyTimeout <= 0 {
 		cfg.ReadyTimeout = 20 * time.Second
+	}
+	if cfg.ReconnectGrace <= 0 {
+		cfg.ReconnectGrace = 3 * time.Second
 	}
 	return &Manager{
 		driver:    driver,
@@ -590,6 +597,9 @@ func (m *Manager) EnsureUserMachine(ctx context.Context, caller tenant.Principal
 }
 
 // WakeIfStopped wakes a hibernated (`stopped`) persistent Machine before dispatching a Turn.
+// A Machine recorded `ready` whose runner stays offline past ReconnectGrace (its
+// process or pod died, or the control plane restarted without it) is started
+// again too; otherwise every turn on it would fail with the runner offline.
 func (m *Manager) WakeIfStopped(ctx context.Context, sandboxID string) (SandboxInstance, bool, error) {
 	if m == nil || m.driver == nil || !strings.HasPrefix(sandboxID, "vm-") {
 		return SandboxInstance{}, false, nil
@@ -597,7 +607,7 @@ func (m *Manager) WakeIfStopped(ctx context.Context, sandboxID string) (SandboxI
 	metaStore := m.getMetaStore()
 	if metaStore != nil {
 		if inst, found, err := metaStore.GetSandbox(ctx, sandboxID); err == nil && found {
-			if inst.Status == StatusStopped {
+			if inst.Status == StatusStopped || m.runnerGone(ctx, inst) {
 				woken, werr := m.wakeInstance(ctx, inst)
 				return woken, true, werr
 			}
@@ -612,12 +622,24 @@ func (m *Manager) WakeIfStopped(ctx context.Context, sandboxID string) (SandboxI
 		snap = *memInst
 	}
 	m.mu.Unlock()
-	if snap.SandboxID != "" && snap.Status == StatusStopped {
+	if snap.SandboxID != "" && (snap.Status == StatusStopped || m.runnerGone(ctx, snap)) {
 		woken, werr := m.wakeInstance(ctx, snap)
 		return woken, true, werr
 	}
 	m.Touch(sandboxID)
 	return snap, false, nil
+}
+
+// runnerGone reports whether a Machine recorded ready has no runner connected
+// after ReconnectGrace. Without WaitForRunnerOnline presence is unknown, so it
+// reports false.
+func (m *Manager) runnerGone(ctx context.Context, inst SandboxInstance) bool {
+	if inst.Status != StatusReady || !m.cfg.WaitForRunnerOnline || m.waiter == nil {
+		return false
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, m.cfg.ReconnectGrace)
+	defer cancel()
+	return m.waiter.WaitForRunner(waitCtx, inst.SandboxID) != nil && ctx.Err() == nil
 }
 
 func (m *Manager) wakeInstance(ctx context.Context, inst SandboxInstance) (SandboxInstance, error) {

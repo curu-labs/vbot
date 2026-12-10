@@ -571,6 +571,10 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	if model == "" {
 		model = strings.TrimSpace(defaultModel)
 	}
+	if model == "" {
+		// Name the model the provider would pick, so usage is not filed as "default".
+		model = llm.DefaultModel
+	}
 
 	existing, err := st.ListScopedMemories(ctx, caller, bot.MemoryScopeBot, b.BotID, "", "", 120)
 	if err != nil {

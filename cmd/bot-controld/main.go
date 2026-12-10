@@ -43,7 +43,7 @@ func main() {
 	runnerToken := flag.String("runner-token", "", "Static runner token (when jwt-secret is unset)")
 	maxTurnsPerUser := flag.Int("max-turns-per-user", 5, "Maximum concurrent running turns per user")
 	maxTPMPerUser := flag.Int("max-tpm-per-user", 250000, "Maximum tokens per minute per user")
-	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai")
+	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai (env VBOT_LLM_PROVIDER)")
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
 	webDist := flag.String("web-dist", "", "Optional Web Bot static dist directory to serve at /")
 
@@ -152,6 +152,8 @@ func main() {
 	applyEnvString("internal-secret", internalSecret, "VCODER_INTERNAL_SECRET")
 	applyEnvString("runner-token", runnerToken, "VCODER_RUNNER_TOKEN")
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
+	providerChosen := explicit["provider"] || strings.TrimSpace(getenv("VBOT_LLM_PROVIDER")) != ""
+	applyEnvString("provider", providerKind, "VBOT_LLM_PROVIDER")
 	applyEnvString("web-dist", webDist, "VCODER_WEB_DIST")
 	applyEnvString("oidc-issuer", oidcIssuer, "VBOT_OIDC_ISSUER", "VCODER_OIDC_ISSUER", "OIDC_ISSUER", "OIDC_ISSUER_URL")
 	applyEnvString("oidc-client-id", oidcClientID, "VBOT_OIDC_CLIENT_ID", "VCODER_OIDC_CLIENT_ID", "OIDC_CLIENT_ID")
@@ -228,11 +230,12 @@ func main() {
 		llmCred = llmAPIKey
 	}
 	resolvedBaseURL := strings.TrimSpace(*baseURL)
-	if !explicit["provider"] && getenv("OPENAI_API_KEY") != "" && getenv("ANTHROPIC_API_KEY") == "" && getenv("ANTHROPIC_AUTH_TOKEN") == "" {
+	if !providerChosen && getenv("OPENAI_API_KEY") != "" && getenv("ANTHROPIC_API_KEY") == "" && getenv("ANTHROPIC_AUTH_TOKEN") == "" {
 		*providerKind = "openai"
 	}
 
 	var modelProvider llm.Provider
+	*providerKind = strings.ToLower(strings.TrimSpace(*providerKind))
 	switch *providerKind {
 	case "openai":
 		apiKey := llmCred
@@ -243,7 +246,7 @@ func main() {
 			resolvedBaseURL = strings.TrimSpace(getenv("OPENAI_BASE_URL"))
 		}
 		modelProvider = llm.NewOpenAICompatibleProvider(resolvedBaseURL, apiKey)
-	default:
+	case "anthropic":
 		apiKey := llmCred
 		useBearer := llmAuthToken != ""
 		if apiKey == "" {
@@ -260,6 +263,8 @@ func main() {
 		prov := llm.NewAnthropicProvider(resolvedBaseURL, apiKey)
 		prov.UseBearerAuth = useBearer
 		modelProvider = prov
+	default:
+		log.Fatalf("unknown LLM provider %q (VBOT_LLM_PROVIDER / -provider): want anthropic or openai", *providerKind)
 	}
 
 	var allowedOrigins []string
