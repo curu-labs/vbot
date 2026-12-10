@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -10,7 +12,6 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
@@ -57,7 +58,7 @@ func waitSessionTurnDone(t *testing.T, store session.Store, sessionID string, mi
 
 func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "model_sync.sqlite")
-	store, err := session.NewSQLiteStore(dbPath)
+	store, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +70,7 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	prov := &modelRecordingProvider{}
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), prov, loop.Config{})
+	eng := office.MustNewEngine(store, hub, prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.SetVault(ecosystem.NewVault("model-sync-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)

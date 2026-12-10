@@ -33,7 +33,7 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 			}
 		}
 	}
-	if caller.UserID == "admin_root" {
+	if caller.UserID == "admin_root" && (cp.OIDC == nil || caller.OrgID == cp.defaultLocalOrg()) {
 		return true
 	}
 	if apps := cp.ensureAppStore(); apps != nil && apps.IsUserAdmin(ctx, caller) {
@@ -42,7 +42,7 @@ func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Prin
 	return false
 }
 
-// ResolveUserProvider implements `loop.UserProviderResolver` so user-level BYOK LLM settings seamlessly
+// ResolveUserProvider implements `office.UserProviderResolver` so user-level BYOK LLM settings seamlessly
 // override the platform default LLM provider per Turn without leaking raw API keys outside `ecosystem`.
 func (cp *ControlPlane) ResolveUserProvider(ctx context.Context, caller tenant.Principal) (llm.Provider, string) {
 	apps := cp.ensureAppStore()
@@ -67,7 +67,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 		return cfg, nil, true
 
 	case "llm.models":
-		return modelCatalog(), nil, true
+		return cp.modelCatalog(), nil, true
 
 	case "user.llm.save":
 		if apps == nil {
@@ -85,7 +85,7 @@ func (cp *ControlPlane) handleUserLLMRPC(ctx context.Context, caller tenant.Prin
 			ownGateway = cp.usesOwnGateway(ctx, caller)
 		}
 		if !ownGateway {
-			model, rpcErr := catalogModel(in.DefaultModel)
+			model, rpcErr := cp.catalogModel(in.DefaultModel)
 			if rpcErr != nil {
 				return nil, rpcErr, true
 			}

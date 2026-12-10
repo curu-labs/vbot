@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
@@ -108,15 +108,15 @@ func (cp *ControlPlane) prepareMarketShareTool(
 	ctx context.Context,
 	_ tenant.Principal,
 	turnID string,
-	_ loop.BotRuntimeProfile,
+	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
 	switch toolName {
-	case loop.ToolBotExport, loop.ToolBotUpdateProfile:
+	case office.ToolBotExport, office.ToolBotUpdateProfile:
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolCreateBot:
+	case office.ToolCreateBot:
 		if delegs := cp.ensureDelegateStore(); delegs != nil && delegs.ChainForTurn(ctx, turnID).Depth > 0 {
 			return true, "", "", nil, errors.New("只能在与用户的直接对话中新建同事（委派或移交任务中禁止新建）")
 		}
@@ -139,14 +139,14 @@ func (cp *ControlPlane) executeMarketShareTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	sessionID, turnID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, bool, error) {
 	bots := cp.ensureBotStore()
 
 	switch toolName {
-	case loop.ToolBotExport:
+	case office.ToolBotExport:
 		if bots == nil {
 			return true, "", true, false, false, errors.New("bot store unavailable")
 		}
@@ -167,7 +167,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 		})
 		return true, fmt.Sprintf("已生成岗位导出草稿（Draft ID: %s），用户可在抽屉一键下载 JSON 或生成 XXXX-XXXX 分享码。", draft.DraftID), false, false, false, nil
 
-	case loop.ToolBotUpdateProfile:
+	case office.ToolBotUpdateProfile:
 		if bots == nil {
 			return true, "", true, false, false, errors.New("bot store unavailable")
 		}
@@ -190,7 +190,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 		}
 		return true, fmt.Sprintf("已更新你的岗位资料（%s %s）。", updated.Avatar, updated.Name), false, false, false, nil
 
-	case loop.ToolCreateBot:
+	case office.ToolCreateBot:
 		if bots == nil {
 			return true, "", true, false, false, errors.New("bot store unavailable")
 		}

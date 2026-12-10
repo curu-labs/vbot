@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +15,6 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -51,7 +52,7 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 	}))
 	defer ghAPI.Close()
 
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 	})
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	engine := loop.NewEngine(st, &zeroSecretRunnerMock{}, policy.NewBroker(), prov, loop.Config{Limiter: strictLimiter})
+	engine := office.MustNewEngine(st, &zeroSecretRunnerMock{}, prov, loop.Config{Limiter: strictLimiter})
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
 	cp.SetVault(ecosystem.NewVault("m5-test-vault-key"))
 	cp.AllowPrivateEndpoints = true

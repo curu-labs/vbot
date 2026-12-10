@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,14 +20,17 @@ import (
 	coreeco "github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
 	"github.com/curu-labs/vbot-controld/internal/server"
 	"github.com/curu-labs/vbot-controld/internal/sso"
+	sessionpg "github.com/curu-labs/vbot-controld/internal/storage/postgres"
+	clusterredis "github.com/curu-labs/vbot-controld/internal/storage/redis"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
+	"github.com/curu-labs/vbot-controld/internal/storage/sqlstore"
 )
 
 func main() {
@@ -203,7 +207,15 @@ func main() {
 	var hotBus cluster.EventBus
 	var dir cluster.RunnerDirectory
 	if *redisAddr != "" {
-		rc := cluster.NewRedisClusterBackend(*redisAddr, *redisPass)
+		redisPrefix := strings.TrimSpace(getenv("VBOT_REDIS_PREFIX"))
+		if redisPrefix == "" {
+			redisPrefix = "vbot:"
+		}
+		rc := clusterredis.NewBackendWithOptions(clusterredis.Options{
+			Addr:      *redisAddr,
+			Password:  *redisPass,
+			KeyPrefix: redisPrefix,
+		})
 		hotBus = rc
 		dir = rc
 	} else {
@@ -211,17 +223,30 @@ func main() {
 		dir = cluster.NewMemoryRunnerDirectory()
 	}
 
-	var store *session.SQLStore
+	storeOpts := sqlstore.Options{
+		TablePrefix: strings.TrimSpace(getenv("VBOT_TABLE_PREFIX")),
+	}
+	var rawDB *sql.DB
+	var isPostgres bool
+	var dialect sqlstore.Dialect
 	var err error
 	if *pgDSN != "" {
-		store, err = session.NewPostgresStore(*pgDSN, hotBus)
+		rawDB, err = sessionpg.OpenDB(*pgDSN)
+		isPostgres = true
+		dialect = sqlstore.DialectPostgres
 	} else {
-		store, err = session.NewSQLiteStoreWithBus(*dbPath, hotBus)
+		rawDB, err = sessionsqlite.OpenDB(*dbPath)
+		dialect = sqlstore.DialectSQLite
 	}
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	defer rawDB.Close()
+
+	store, err := sqlstore.NewWithOptions(rawDB, dialect, hotBus, storeOpts)
 	if err != nil {
 		log.Fatalf("init session store: %v", err)
 	}
-	defer store.Close()
 
 	llmAuthToken := strings.TrimSpace(getenv("VBOT_AUTH_TOKEN"))
 	llmAPIKey := strings.TrimSpace(getenv("VBOT_API_KEY"))
@@ -314,8 +339,7 @@ func main() {
 			// Same seed as before the sso/tenant split: the cluster-shared JWT secret.
 			StateSecret: *jwtSecret,
 		}, authn)
-		db, pg := store.Database()
-		oidcProv.AttachSQLStore(db, pg)
+		oidcProv.AttachSQLStore(rawDB, isPostgres)
 		if !authn.Enabled() {
 			log.Printf("[bot-controld] warning: OIDC is configured without -jwt-secret (VCODER_JWT_SECRET); configure a 32+ byte secret in production")
 		}
@@ -367,25 +391,35 @@ func main() {
 			IdleTTL:             *sandboxIdleTTL,
 			WaitForRunnerOnline: *sandboxDriverName == "k8s" || *sandboxDriverName == "provisioner" || *sandboxDriverName == "provisionerd" || *sandboxRunnerBin != "",
 		})
-		db, pg := store.Database()
-		sandboxMgr.AttachSQLStore(db, pg)
+		sandboxMgr.AttachSQLStore(rawDB, isPostgres)
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 
-	webSearchMgr := coreeco.NewWebSearchFromEnv(
-		*webSearchBackend,
-		*webSearchBaseURL,
-		*webSearchModel,
-		*webSearchMaxResults,
-		getenv,
-	)
-
-	broker := policy.NewBroker()
-	engine := loop.NewEngine(store, hub, broker, modelProvider, loop.Config{
-		Limiter:   limiter,
-		WebSearch: webSearchMgr,
+	webSearchMgr := coreeco.NewWebSearchFromEnvOptions(coreeco.WebSearchEnvOptions{
+		Backend:     *webSearchBackend,
+		BaseURL:     *webSearchBaseURL,
+		Model:       *webSearchModel,
+		MaxResults:  *webSearchMaxResults,
+		EnvPrefixes: []string{"VBOT"},
+		Getenv:      getenv,
 	})
+
+	catalog, defaultModel := server.LoadPlatformCatalogFromEnv(getenv)
+	engine, err := loop.NewEngine(store, hub, modelProvider, loop.Config{
+		Profiles:     office.DefaultCodingResolver(),
+		DefaultModel: defaultModel,
+		Catalog:      catalog,
+		Limiter:      limiter,
+	})
+	if err != nil {
+		log.Fatalf("init loop engine: %v", err)
+	}
 	cp := server.NewAuthenticatedControlPlane(store, hub, engine, authn)
+	cp.AttachSQLDB(rawDB, isPostgres)
+	cp.WebSearch = webSearchMgr
+	cp.Catalog = catalog
+	cp.DefaultModel = defaultModel
+	_ = engine.SetProfiles(cp.ProfileResolver())
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
 	cp.DefaultLocalOrg = strings.TrimSpace(*oidcDefaultOrg)

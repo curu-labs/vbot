@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,9 +13,7 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -46,7 +46,7 @@ func (p *onboardingRecordingProvider) snapshot() []llm.StreamRequest {
 
 func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "onboarding.sqlite")
-	store, err := session.NewSQLiteStore(dbPath)
+	store, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestOnboarding_DeferredUntilLLMReady_AndOneShotBootstrap(t *testing.T) {
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	prov := &onboardingRecordingProvider{}
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), prov, loop.Config{})
+	eng := office.MustNewEngine(store, hub, prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.SetVault(ecosystem.NewVault("onboarding-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)

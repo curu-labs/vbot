@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"net/http"
 	"strings"
 
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
@@ -58,15 +58,15 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	_ string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
 	switch toolName {
-	case loop.ToolAppRevoke:
+	case office.ToolAppRevoke:
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolAppConnect:
+	case office.ToolAppConnect:
 		apps := cp.ensureAppStore()
 		if apps == nil {
 			return true, "", "", nil, errors.New("app store unavailable")
@@ -107,7 +107,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在集成面板填入凭据或登录后将自动继续）", cat.Title), preview, nil
 
-	case loop.ToolAppGrant:
+	case office.ToolAppGrant:
 		apps := cp.ensureAppStore()
 		if apps == nil {
 			return true, "", "", nil, errors.New("app store unavailable")
@@ -139,7 +139,7 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("授权同事「%s」使用外部应用「%s」", prof.Name, matched.Name), preview, nil
 
-	case loop.ToolPRResolveThread:
+	case office.ToolPRResolveThread:
 		apps := cp.ensureAppStore()
 		if apps == nil {
 			return true, "", "", nil, errors.New("app store unavailable")
@@ -180,14 +180,14 @@ func (cp *ControlPlane) executeAppCatalogTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	_, _ string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, bool, error) {
 	apps := cp.ensureAppStore()
 
 	switch toolName {
-	case loop.ToolAppConnect:
+	case office.ToolAppConnect:
 		if apps == nil {
 			return true, "", true, false, false, errors.New("app store unavailable")
 		}
@@ -212,7 +212,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 		}
 		return true, `{"status":"cancelled"}`, false, false, false, nil
 
-	case loop.ToolAppGrant:
+	case office.ToolAppGrant:
 		if apps == nil {
 			return true, "", true, false, false, errors.New("app store unavailable")
 		}
@@ -236,7 +236,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 		}
 		return true, "", true, false, false, fmt.Errorf("未找到已连接应用 %q", p.App)
 
-	case loop.ToolAppRevoke:
+	case office.ToolAppRevoke:
 		if apps == nil {
 			return true, "", true, false, false, errors.New("app store unavailable")
 		}
@@ -258,7 +258,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 		}
 		return true, "该应用当前未授权给本 Bot。", false, false, false, nil
 
-	case loop.ToolPRResolveThread:
+	case office.ToolPRResolveThread:
 		if apps == nil {
 			return true, "", true, false, false, errors.New("app store unavailable")
 		}

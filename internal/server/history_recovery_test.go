@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -12,7 +14,6 @@ import (
 
 	"github.com/curu-labs/agent-core/cluster"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/queue"
 	"github.com/curu-labs/agent-core/runner"
@@ -88,7 +89,7 @@ func TestSessionHistoryConsistentRecoveryBoundaryAndDedupedSubscribe(t *testing.
 	// Tiny hotBus ring (capacity 3) proves `session.history` folds change ledger + checkpoints
 	// from cold SQL `events` even after early turn events are evicted from the hot ring.
 	dbPath := filepath.Join(t.TempDir(), "recovery.db")
-	store, err := session.NewSQLiteStoreWithBus(dbPath, cluster.NewMemoryEventBus(3))
+	store, err := sessionsqlite.Open(dbPath, cluster.NewMemoryEventBus(3))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +108,7 @@ func TestSessionHistoryConsistentRecoveryBoundaryAndDedupedSubscribe(t *testing.
 	ctx := tenant.WithPrincipal(context.Background(), owner)
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	handler := cp.Handler()
 	ln, cleanup := startInprocServer(t, handler)
@@ -357,7 +358,7 @@ func TestSessionHistoryConsistentRecoveryBoundaryAndDedupedSubscribe(t *testing.
 }
 
 func TestSessionRewindBusyGuardAndSelectiveModes(t *testing.T) {
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +376,7 @@ func TestSessionRewindBusyGuardAndSelectiveModes(t *testing.T) {
 	ctx := tenant.WithPrincipal(context.Background(), owner)
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	handler := cp.Handler()
 	ln, cleanup := startInprocServer(t, handler)
@@ -542,7 +543,7 @@ func (s *approvalAfterSnapshotStore) ReadHistorySnapshot(ctx context.Context, p 
 
 func TestSessionHistorySnapshotBoundaryNeverSkipsConcurrentApprovalGate(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "race_gate.db")
-	rawStore, err := session.NewSQLiteStoreWithBus(dbPath, cluster.NewMemoryEventBus(16))
+	rawStore, err := sessionsqlite.Open(dbPath, cluster.NewMemoryEventBus(16))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +582,7 @@ func TestSessionHistorySnapshotBoundaryNeverSkipsConcurrentApprovalGate(t *testi
 		turnID: "turn-race",
 	}
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(wrappedStore, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(wrappedStore, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(wrappedStore, hub, eng, authn)
 	handler := cp.Handler()
 	ln, cleanup := startInprocServer(t, handler)
@@ -636,7 +637,7 @@ func TestSessionHistorySnapshotBoundaryNeverSkipsConcurrentApprovalGate(t *testi
 }
 
 func TestSessionRewindHoldsExclusiveLeaseAgainstConcurrentSubmit(t *testing.T) {
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +655,7 @@ func TestSessionRewindHoldsExclusiveLeaseAgainstConcurrentSubmit(t *testing.T) {
 	ctx := tenant.WithPrincipal(context.Background(), owner)
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	handler := cp.Handler()
 	ln, cleanup := startInprocServer(t, handler)

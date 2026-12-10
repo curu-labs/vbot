@@ -14,9 +14,13 @@ import (
 	"sync"
 	"time"
 
+	coreeco "github.com/curu-labs/agent-core/ecosystem"
+	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/scenario"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
@@ -24,6 +28,7 @@ import (
 	"github.com/curu-labs/vbot-controld/internal/delegate"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/gitforge"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
 	"github.com/curu-labs/vbot-controld/internal/sso"
 	"github.com/curu-labs/vbot-controld/internal/takeover"
@@ -41,9 +46,15 @@ const (
 // dynamic Cloud Sandbox VM provisioning, and optional static Web Bot SPA hosting (`WebDistDir`).
 type ControlPlane struct {
 	Store                 session.Store
+	DB                    *sql.DB
+	IsPostgres            bool
 	Runners               *runner.Hub
 	Engine                *loop.Engine
 	Authn                 *tenant.Authenticator
+	WebSearch             *coreeco.WebSearchManager
+	MCP                   coding.MCPSource
+	Catalog               *llm.ModelCatalog
+	DefaultModel          string
 	OIDC                  *sso.OIDCProvider
 	SSO                   sso.SSOProvider
 	Sandboxes             *sandboxpool.Manager
@@ -96,17 +107,54 @@ func NewAuthenticatedControlPlane(store session.Store, runners *runner.Hub, engi
 	if authn == nil {
 		authn = tenant.NewAuthenticator("")
 	}
+	cat, defModel := LoadPlatformCatalogFromEnv(os.Getenv)
 	cp := &ControlPlane{
-		Store:   store,
-		Runners: runners,
-		Engine:  engine,
-		Authn:   authn,
+		Store:        store,
+		Runners:      runners,
+		Engine:       engine,
+		Authn:        authn,
+		Catalog:      cat,
+		DefaultModel: defModel,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
+	if engine != nil {
+		_ = engine.SetProfiles(cp.ProfileResolver())
+	}
 	_ = cp.ensureBotStore()
 	return cp
+}
+
+// ProfileResolver builds VBot's scenario.ProfileResolver across office colleagues,
+// SWE colleagues, and standalone coding sessions.
+func (cp *ControlPlane) ProfileResolver() scenario.ProfileResolver {
+	return office.Resolver(cp, office.Options{
+		MCP: cp.MCP,
+		WebSearch: func() *scenario.Tool {
+			if cp.WebSearch == nil {
+				return nil
+			}
+			return cp.WebSearch.Tool(time.Now())
+		},
+		RunnerSandboxed: func(ctx context.Context, runnerID string) (bool, bool) {
+			if cp.Runners == nil {
+				return false, false
+			}
+			info, ok := cp.Runners.RunnerInfo(ctx, runnerID)
+			return info.Sandboxed, ok
+		},
+		PermissionMode: func(ctx context.Context, sessionID string) protocol.PermissionMode {
+			if cp.Store == nil {
+				return protocol.PermissionModeDefault
+			}
+			meta, err := cp.Store.GetSession(ctx, sessionID)
+			if err != nil {
+				return protocol.PermissionModeDefault
+			}
+			return meta.PermissionMode
+		},
+	})
 }
 
 // SetVault seals the pre-derived AES-256-GCM credential vault onto the ControlPlane
@@ -238,12 +286,36 @@ func (cp *ControlPlane) authenticateRequest(r *http.Request) (tenant.Principal, 
 	return prin, nil
 }
 
-func (cp *ControlPlane) bindSandboxStore() {
-	if cp.Sandboxes == nil || cp.Store == nil {
-		return
+// AttachSQLDB binds the vbot-controld-owned *sql.DB directly onto ControlPlane
+// so business subsystems (bots, apps, delegates, feishu, sandboxes, OIDC) never
+// depend on session.Store exposing a raw SQL connection.
+func (cp *ControlPlane) AttachSQLDB(db *sql.DB, isPostgres bool) {
+	cp.DB = db
+	cp.IsPostgres = isPostgres
+	_ = cp.ensureBotStore()
+}
+
+func (cp *ControlPlane) sqlDatabase() (*sql.DB, bool, bool) {
+	if cp.DB != nil {
+		return cp.DB, cp.IsPostgres, true
+	}
+	if cp.Store == nil {
+		return nil, false, false
 	}
 	if dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) }); ok {
 		db, pg := dbProvider.Database()
+		if db != nil {
+			return db, pg, true
+		}
+	}
+	return nil, false, false
+}
+
+func (cp *ControlPlane) bindSandboxStore() {
+	if cp.Sandboxes == nil {
+		return
+	}
+	if db, pg, ok := cp.sqlDatabase(); ok {
 		cp.Sandboxes.AttachSQLStore(db, pg)
 	}
 }
@@ -267,11 +339,10 @@ func (cp *ControlPlane) authorizeRunner(ctx context.Context, caller tenant.Princ
 }
 
 func (cp *ControlPlane) bindOIDCStore() {
-	if cp.OIDC == nil || cp.Store == nil {
+	if cp.OIDC == nil {
 		return
 	}
-	if dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) }); ok {
-		db, pg := dbProvider.Database()
+	if db, pg, ok := cp.sqlDatabase(); ok {
 		cp.OIDC.AttachSQLStore(db, pg)
 	}
 }

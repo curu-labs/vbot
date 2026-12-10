@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +16,6 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -68,7 +69,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}))
 	defer feishuAPI.Close()
 
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	runnerMock := &zeroSecretRunnerMock{}
-	engine := loop.NewEngine(st, runnerMock, policy.NewBroker(), prov, loop.Config{})
+	engine := office.MustNewEngine(st, runnerMock, prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
 	cp.SetVault(ecosystem.NewVault("m4-test-vault-key"))
 	cp.FeishuHTTPClient = feishuAPI.Client()
@@ -277,8 +278,8 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		sweBot.SessionID,
 		"",
 		"",
-		loop.BotRuntimeProfile{BotID: sweBot.BotID, Name: sweBot.Name},
-		loop.ToolBrowserClick,
+		office.BotRuntimeProfile{BotID: sweBot.BotID, Name: sweBot.Name},
+		office.ToolBrowserClick,
 		json.RawMessage(`{"ref":"e1"}`),
 	)
 	if prepErr == nil || !strings.Contains(prepErr.Error(), "桌面接管中") {

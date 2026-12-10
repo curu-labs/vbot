@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +17,6 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -57,7 +58,7 @@ func callRPC(t *testing.T, h http.Handler, token, method string, params any) pro
 }
 
 func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +76,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	}
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 
 	webDir := t.TempDir()
@@ -198,7 +199,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 }
 
 func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +207,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 
 	authn := tenant.NewAuthenticator("enterprise-sso-jwt-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.DevSSO = true
 
@@ -296,7 +297,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 }
 
 func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testing.T) {
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +315,7 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 	})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.DevSSO = true
 	cp.AllowedOrigins = []string{"https://bot.example.com"}
@@ -381,7 +382,7 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 
 func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "cluster_pods.db")
-	sharedStore, err := session.NewSQLiteStore(dbPath)
+	sharedStore, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +402,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 			PodID:         podID,
 			Authenticator: authn,
 		})
-		eng := loop.NewEngine(sharedStore, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+		eng := office.MustNewEngine(sharedStore, hub, noopProvider{}, loop.Config{})
 		cp := NewAuthenticatedControlPlane(sharedStore, hub, eng, authn)
 		cp.Sandboxes = sandboxpool.NewManager(
 			sandboxpool.NewLocalProcessDriver("", t.TempDir()),
@@ -462,7 +463,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 
 func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "oidc_cluster.db")
-	sharedStore, err := session.NewSQLiteStore(dbPath)
+	sharedStore, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +516,7 @@ func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 	authn := tenant.NewAuthenticator("cluster-shared-jwt-secret")
 	buildPod := func(podID, configuredRedirectURL string) http.Handler {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
-		eng := loop.NewEngine(sharedStore, hub, policy.NewBroker(), noopProvider{}, loop.Config{})
+		eng := office.MustNewEngine(sharedStore, hub, noopProvider{}, loop.Config{})
 		cp := NewAuthenticatedControlPlane(sharedStore, hub, eng, authn)
 		cp.OIDC = sso.NewOIDCProvider(sso.OIDCConfig{
 			ProviderName: "BotLite Internal OIDC",

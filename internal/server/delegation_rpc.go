@@ -2,14 +2,14 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/agent-core/scenario"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
@@ -24,14 +24,10 @@ func (cp *ControlPlane) ensureDelegateStore() *delegate.Store {
 		return d
 	}
 	cp.subsysMu.Unlock()
-	if cp.Store == nil {
-		return nil
-	}
-	dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) })
+	db, pg, ok := cp.sqlDatabase()
 	if !ok {
 		return nil
 	}
-	db, pg := dbProvider.Database()
 	d, err := delegate.NewStore(db, pg)
 	if err != nil {
 		return nil
@@ -52,7 +48,7 @@ func (cp *ControlPlane) DispatchCheckpointedDelegation(
 	ctx context.Context,
 	caller tenant.Principal,
 	fromSessionID, fromTurnID, gateID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	rawArgs json.RawMessage,
 ) error {
 	bots := cp.ensureBotStore()
@@ -193,7 +189,10 @@ func (cp *ControlPlane) resumeCompletedDelegations(ctx context.Context, finished
 			authBg := tenant.WithPrincipal(context.Background(), ownerPrin)
 			deadline := time.Now().Add(10 * time.Second)
 			for {
-				rerr := cp.Engine.ResumeDelegation(authBg, waiter.GateID, waiter.ParentSessionID, finalContent, finalStatus == delegate.StatusFailed)
+				rerr := cp.Engine.ResumeGate(authBg, waiter.GateID, waiter.ParentSessionID, scenario.ToolResult{
+					Output:  finalContent,
+					IsError: finalStatus == delegate.StatusFailed,
+				})
 				if rerr == nil || errors.Is(rerr, session.ErrCheckpointNotFound) || errors.Is(rerr, session.ErrTurnNotActive) {
 					delegs.CompleteDelegation(authBg, waiter.DelegationID, finalStatus)
 					return
@@ -211,7 +210,7 @@ func (cp *ControlPlane) executeDelegationTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	fromSessionID, fromTurnID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (reply string, concludeTurn bool, err error) {
@@ -237,7 +236,7 @@ func (cp *ControlPlane) executeDelegationTool(
 
 	kind := delegate.KindSendMessage
 	bodyText := strings.TrimSpace(p.Message)
-	if toolName == loop.ToolHandoff {
+	if toolName == office.ToolHandoff {
 		kind = delegate.KindHandoff
 		bodyText = strings.TrimSpace(p.Task)
 		if bodyText == "" {
@@ -345,8 +344,7 @@ func (cp *ControlPlane) waitForDelegatedTurnReply(
 		if turnDone {
 			if handedTurn := delegs.LookupHandedToTurn(context.Background(), curTurnID); handedTurn != "" && bots != nil {
 				var nextSession string
-				if dbProv, ok := cp.Store.(interface{ Database() (*sql.DB, bool) }); ok {
-					db, pg := dbProv.Database()
+				if db, pg, ok := cp.sqlDatabase(); ok {
 					q := `SELECT b.session_id FROM bot_delegations d JOIN bots b ON d.to_bot_id = b.bot_id WHERE d.child_turn_id = ? LIMIT 1`
 					if pg {
 						q = `SELECT b.session_id FROM bot_delegations d JOIN bots b ON d.to_bot_id = b.bot_id WHERE d.child_turn_id = $1 LIMIT 1`

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"io"
 	"net"
 	"net/http"
@@ -19,7 +21,6 @@ import (
 	"github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -198,15 +199,14 @@ func TestCloudGoBrainWithRustRunnerEndToEnd(t *testing.T) {
 		},
 	)
 
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
 	hub := runner.NewHub("secret_runner_tok")
-	broker := policy.NewBroker()
-	engine := loop.NewEngine(store, hub, broker, scriptedLLM, loop.Config{})
+	engine := office.MustNewEngine(store, hub, scriptedLLM, loop.Config{})
 	cp := server.NewControlPlane(store, hub, engine)
 
 	ln := newChanListener()
@@ -457,15 +457,14 @@ func TestTurnCancellationAndZeroTrustBoundaryE2E(t *testing.T) {
 		},
 	)
 
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
 	hub := runner.NewHub("")
-	broker := policy.NewBroker()
-	engine := loop.NewEngine(store, hub, broker, scriptedLLM, loop.Config{})
+	engine := office.MustNewEngine(store, hub, scriptedLLM, loop.Config{})
 	cp := server.NewControlPlane(store, hub, engine)
 
 	ln := newChanListener()
@@ -579,7 +578,7 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 	sharedDBPath := filepath.Join(t.TempDir(), "cluster.db")
 	hotBus := cluster.NewMemoryEventBus(2048)
 	dir := cluster.NewMemoryRunnerDirectory()
-	store, err := session.NewSQLiteStoreWithBus(sharedDBPath, hotBus)
+	store, err := sessionsqlite.Open(sharedDBPath, hotBus)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +697,7 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 		InternalSecret: "cluster_sec",
 		PeerHTTPClient: peerClient,
 	})
-	eng1 := loop.NewEngine(store, hub1, policy.NewBroker(), scriptedLLM, loop.Config{AutoCompactTokenCap: 1000})
+	eng1 := office.MustNewEngine(store, hub1, scriptedLLM, loop.Config{AutoCompactTokenCap: 1000})
 	cp1 := server.NewAuthenticatedControlPlane(store, hub1, eng1, authn)
 	srv1 := &http.Server{Handler: cp1.Handler()}
 	go func() { _ = srv1.Serve(pod1Ln) }()
@@ -712,7 +711,7 @@ func TestMultiTenantCrossPodCheckpointAndReadBeforeEditE2E(t *testing.T) {
 		InternalSecret: "cluster_sec",
 		PeerHTTPClient: peerClient,
 	})
-	eng2 := loop.NewEngine(store, hub2, policy.NewBroker(), scriptedLLM, loop.Config{AutoCompactTokenCap: 1000})
+	eng2 := office.MustNewEngine(store, hub2, scriptedLLM, loop.Config{AutoCompactTokenCap: 1000})
 	cp2 := server.NewAuthenticatedControlPlane(store, hub2, eng2, authn)
 	srv2 := &http.Server{Handler: cp2.Handler()}
 	go func() { _ = srv2.Serve(pod2Ln) }()
@@ -1009,19 +1008,20 @@ func TestPhaseP3P4RewindBackgroundTaskHooksAndMcpE2E(t *testing.T) {
 		},
 	)
 
-	store, err := session.NewMemoryStore()
+	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
 	hub := runner.NewHub("")
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), scriptedLLM, loop.Config{
-		MCP:   mcpMgr,
+	eng := office.MustNewEngine(store, hub, scriptedLLM, loop.Config{
 		Hooks: hooks,
 		Audit: audit,
 	})
 	cp := server.NewControlPlane(store, hub, eng)
+	cp.MCP = mcpMgr
+	_ = eng.SetProfiles(cp.ProfileResolver())
 
 	ln := newChanListener()
 	defer ln.Close()

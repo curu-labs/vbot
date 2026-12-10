@@ -2,15 +2,14 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"io"
 	"net/http"
 	"strings"
 
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/tenant"
@@ -26,14 +25,10 @@ func (cp *ControlPlane) ensureFeishuBridge() *channel.FeishuBridge {
 		return f
 	}
 	cp.subsysMu.Unlock()
-	if cp.Store == nil {
-		return nil
-	}
-	dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) })
+	db, pg, ok := cp.sqlDatabase()
 	if !ok {
 		return nil
 	}
-	db, pg := dbProvider.Database()
 	fb, err := channel.NewFeishuBridge(db, pg, cp.credentialVault(), cp.FeishuHTTPClient)
 	if err != nil {
 		return nil
@@ -41,9 +36,9 @@ func (cp *ControlPlane) ensureFeishuBridge() *channel.FeishuBridge {
 	cp.subsysMu.Lock()
 	if cp.Feishu == nil {
 		fb.SetOnScanConnected(func(ctx context.Context, caller tenant.Principal, _ string, paired bool) {
-			cp.autoResolvePendingToolGate(ctx, caller, loop.ToolRequestFeishuConnect, "")
+			cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
 			if paired {
-				cp.autoResolvePendingToolGate(ctx, caller, loop.ToolRequestFeishuPair, "")
+				cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuPair, "")
 			}
 		})
 		cp.Feishu = fb
@@ -64,15 +59,15 @@ func (cp *ControlPlane) prepareFeishuTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	_ string,
-	_ loop.BotRuntimeProfile,
+	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, policy.Verdict, string, any, error) {
 	switch toolName {
-	case loop.ToolSetAway:
+	case office.ToolSetAway:
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolRequestFeishuConnect:
+	case office.ToolRequestFeishuConnect:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
 			return true, "", "", nil, errors.New("feishu bridge unavailable")
@@ -90,7 +85,7 @@ func (cp *ControlPlane) prepareFeishuTool(
 			"kind": "feishu_connect",
 		}, nil
 
-	case loop.ToolRequestFeishuPair:
+	case office.ToolRequestFeishuPair:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
 			return true, "", "", nil, errors.New("feishu bridge unavailable")
@@ -115,12 +110,12 @@ func (cp *ControlPlane) executeFeishuTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	_, _ string,
-	_ loop.BotRuntimeProfile,
+	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (bool, string, bool, bool, bool, error) {
 	switch toolName {
-	case loop.ToolSetAway:
+	case office.ToolSetAway:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
 			return true, "", true, false, false, errors.New("feishu bridge unavailable")
@@ -137,7 +132,7 @@ func (cp *ControlPlane) executeFeishuTool(
 		}
 		return true, "已关闭飞书外出模式。", false, false, false, nil
 
-	case loop.ToolRequestFeishuConnect:
+	case office.ToolRequestFeishuConnect:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
 			return true, "", true, false, false, errors.New("feishu bridge unavailable")
@@ -153,7 +148,7 @@ func (cp *ControlPlane) executeFeishuTool(
 		}
 		return true, `{"status":"cancelled"}`, false, false, false, nil
 
-	case loop.ToolRequestFeishuPair:
+	case office.ToolRequestFeishuPair:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
 			return true, "", true, false, false, errors.New("feishu bridge unavailable")
@@ -193,7 +188,7 @@ func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Princ
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		cp.autoResolvePendingToolGate(ctx, caller, loop.ToolRequestFeishuConnect, "")
+		cp.autoResolvePendingToolGate(ctx, caller, office.ToolRequestFeishuConnect, "")
 		return cfg, nil, true
 
 	case "channel.feishu.bind_code":
@@ -324,7 +319,7 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		}
 		code := strings.TrimSpace(after)
 		if prin, bound := fb.RedeemBindCode(r.Context(), code, openID); bound {
-			cp.autoResolvePendingToolGate(r.Context(), prin, loop.ToolRequestFeishuPair, "")
+			cp.autoResolvePendingToolGate(r.Context(), prin, office.ToolRequestFeishuPair, "")
 			_ = fb.SendPrivateText(r.Context(), prin, "VBot", "飞书私聊已成功绑定！现在你可以直接在这里给首席助理下达指令或处理待办审批。")
 			writeJSON(w, map[string]any{"ok": true, "bound": true})
 			return

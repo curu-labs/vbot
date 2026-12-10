@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,9 +16,7 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -46,7 +46,7 @@ func (m *noopOfficeLLM) StreamTurn(_ context.Context, _ llm.StreamRequest, _ llm
 }
 
 func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t *testing.T) {
-	st, err := session.NewSQLiteStore(filepath.Join(t.TempDir(), "vbot_office.sqlite"))
+	st, err := sessionsqlite.Open(filepath.Join(t.TempDir(), "vbot_office.sqlite"), nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t 
 	authn := tenant.NewAuthenticator("vbot-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	mockModel := &noopOfficeLLM{}
-	eng := loop.NewEngine(st, hub, policy.NewBroker(), mockModel, loop.Config{})
+	eng := office.MustNewEngine(st, hub, mockModel, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, eng, authn)
 	cp.SetVault(ecosystem.NewVault("vault-master-32-byte-seed"))
 	cp.TrustedCoderURL = "http://coder.coder.svc.cluster.local"
@@ -187,8 +187,8 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t 
 		"title":          "Fix 502 timeout",
 		"prompt":         "Diagnose and fix intermittent 502 timeout in order handler",
 	})
-	prof := loop.BotRuntimeProfile{BotID: chief.BotID, Name: chief.Name, Role: chief.Role}
-	handled, out, isErr, _, _, err := cp.executeVCoderCloudTool(ctx, alice, chief.SessionID, prof, loop.ToolVCoderTaskDispatch, dispArgs)
+	prof := office.BotRuntimeProfile{BotID: chief.BotID, Name: chief.Name, Role: chief.Role}
+	handled, out, isErr, _, _, err := cp.executeVCoderCloudTool(ctx, alice, chief.SessionID, prof, office.ToolVCoderTaskDispatch, dispArgs)
 	if !handled || isErr || err != nil || !strings.Contains(out, "vct_order_99") {
 		t.Fatalf("executeVCoderCloudTool failed: handled=%v isErr=%v err=%v out=%s", handled, isErr, err, out)
 	}

@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
+	"github.com/curu-labs/vbot-controld/internal/storage/sqlstore"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,7 +22,6 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -65,7 +67,7 @@ type m6Harness struct {
 	cp       *ControlPlane
 	handler  http.Handler
 	server   *httptest.Server
-	store    *session.SQLStore
+	store    *sqlstore.Store
 	provider *scriptedProvider
 	authn    *tenant.Authenticator
 	adminTok string
@@ -76,7 +78,7 @@ type m6Harness struct {
 func newM6Harness(t *testing.T) *m6Harness {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "m6_parity.sqlite")
-	store, err := session.NewSQLiteStore(dbPath)
+	store, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +92,7 @@ func newM6Harness(t *testing.T) *m6Harness {
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	prov := &scriptedProvider{}
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), prov, loop.Config{})
+	eng := office.MustNewEngine(store, hub, prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(ecosystem.NewVault("m6-vault-master-key"))
@@ -182,7 +184,7 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 		llm.StreamResult{
 			ToolCalls: []llm.ToolCall{{
 				ID:   "call_skill_save_1",
-				Name: loop.ToolSkillSave,
+				Name: office.ToolSkillSave,
 				Arguments: json.RawMessage(`{
 					"name": "weekly-sync",
 					"description": "每周五汇总团队进度与阻塞项的固定SOP",
@@ -203,7 +205,7 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 
 	// Wait for `skill_save` approval gate
 	cpGate, _ := waitForSessionIdleOrGate(t, h, aliceBot.SessionID)
-	if cpGate == nil || cpGate.GatedCall.Name != loop.ToolSkillSave {
+	if cpGate == nil || cpGate.GatedCall.Name != office.ToolSkillSave {
 		t.Fatalf("expected skill_save approval gate, got %+v", cpGate)
 	}
 	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
@@ -427,7 +429,7 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 		llm.StreamResult{
 			ToolCalls: []llm.ToolCall{{
 				ID:        "call_app_conn_1",
-				Name:      loop.ToolAppConnect,
+				Name:      office.ToolAppConnect,
 				Arguments: json.RawMessage(`{"app":"plane","reason":"同步 Issue 进度"}`),
 			}},
 		},
@@ -438,7 +440,7 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 		"prompt":     "帮我连一下 Plane",
 	})
 	cpGate, _ := waitForSessionIdleOrGate(t, h, pmBot.SessionID)
-	if cpGate == nil || cpGate.GatedCall.Name != loop.ToolAppConnect {
+	if cpGate == nil || cpGate.GatedCall.Name != office.ToolAppConnect {
 		t.Fatalf("expected app_connect gate, got %+v", cpGate)
 	}
 
@@ -740,14 +742,14 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 		llm.StreamResult{
 			ToolCalls: []llm.ToolCall{{
 				ID:        "call_pr_fetch_1",
-				Name:      loop.ToolPRFetch,
+				Name:      office.ToolPRFetch,
 				Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":42}`),
 			}},
 		},
 		llm.StreamResult{
 			ToolCalls: []llm.ToolCall{{
 				ID:        "call_pr_resolve_1",
-				Name:      loop.ToolPRResolveThread,
+				Name:      office.ToolPRResolveThread,
 				Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":42,"thread_id":"9001","note":"Fixed in abc1234"}`),
 			}},
 		},
@@ -761,7 +763,7 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 
 	// Wait for `pr_resolve_thread` outbound approval gate
 	cpGate, entries := waitForSessionIdleOrGate(t, h, revBot.SessionID)
-	if cpGate == nil || cpGate.GatedCall.Name != loop.ToolPRResolveThread {
+	if cpGate == nil || cpGate.GatedCall.Name != office.ToolPRResolveThread {
 		t.Fatalf("expected pr_resolve_thread gate, got cp=%+v entries=%d", cpGate, len(entries))
 	}
 
@@ -1084,12 +1086,12 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 			ToolCalls: []llm.ToolCall{
 				{
 					ID:        "call_upd_prof",
-					Name:      loop.ToolBotUpdateProfile,
+					Name:      office.ToolBotUpdateProfile,
 					Arguments: json.RawMessage(`{"name":"进化版助手","avatar":"🦾","instructions":"始终简洁回答"}`),
 				},
 				{
 					ID:        "call_spawn_child",
-					Name:      loop.ToolCreateBot,
+					Name:      office.ToolCreateBot,
 					Arguments: json.RawMessage(`{"name":"子数字员工","role":"general","tools_allowlist":["read","bash"]}`),
 				},
 			},

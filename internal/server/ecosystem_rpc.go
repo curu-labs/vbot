@@ -2,15 +2,14 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/tenant"
@@ -29,14 +28,10 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 	}
 	cp.appsMu.Unlock()
 
-	if cp.Store == nil {
-		return nil
-	}
-	dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) })
+	db, pg, ok := cp.sqlDatabase()
 	if !ok {
 		return nil
 	}
-	db, pg := dbProvider.Database()
 	s, err := ecosystem.NewAppStore(db, pg, cp.credentialVault(), cp.AllowPrivateEndpoints)
 	if err != nil {
 		return nil
@@ -46,7 +41,7 @@ func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
 	cp.appsMu.Lock()
 	if cp.Apps == nil {
 		s.SetOnAppConnected(func(ctx context.Context, caller tenant.Principal, slug, _ string) {
-			cp.autoResolvePendingToolGate(ctx, caller, loop.ToolAppConnect, slug)
+			cp.autoResolvePendingToolGate(ctx, caller, office.ToolAppConnect, slug)
 		})
 		cp.Apps = s
 	} else {
@@ -79,26 +74,26 @@ func (cp *ControlPlane) resolveRunnerExecutor() gitforge.RunnerToolExecutor {
 	return nil
 }
 
-// --- M3 + M4 `loop.BotHooks` Cloud Tools & MCP Methods ---
+// --- M3 + M4 `office.BotHooks` Cloud Tools & MCP Methods ---
 
-func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.Principal, runnerID string, prof loop.BotRuntimeProfile) []llm.ToolSpec {
+func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.Principal, runnerID string, prof office.BotRuntimeProfile) []llm.ToolSpec {
 	apps := cp.ensureAppStore()
 	var out []llm.ToolSpec
 	if apps != nil {
 		mcpSpecs, _ := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
 		out = append(out, mcpSpecs...)
 		if _, err := apps.LookupGrantedForgeConnection(ctx, caller, prof.BotID, ""); err == nil {
-			out = append(out, loop.BotForgeToolSpecs()...)
+			out = append(out, office.BotForgeToolSpecs()...)
 		}
 		if _, err := apps.LookupGrantedCoderConnection(ctx, caller, prof.BotID, ""); err == nil {
-			out = append(out, loop.BotVCoderCloudToolSpecs()...)
+			out = append(out, office.BotVCoderCloudToolSpecs()...)
 		}
 	}
 	if strings.HasPrefix(runnerID, "vm-") || cp.BrowserExecutor != nil {
-		out = append(out, loop.BotBrowserToolSpecs()...)
+		out = append(out, office.BotBrowserToolSpecs()...)
 	}
 	if prof.Role == "feishu" || prof.Role == "chief" {
-		out = append(out, loop.BotFeishuOnboardingToolSpecs()...)
+		out = append(out, office.BotFeishuOnboardingToolSpecs()...)
 	}
 	return out
 }
@@ -125,11 +120,11 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	sessionID, turnID, runnerID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
-	for _, prep := range []func(context.Context, tenant.Principal, string, loop.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
+	for _, prep := range []func(context.Context, tenant.Principal, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
 		cp.prepareSkillsTool,
 		cp.prepareMarketShareTool,
 		cp.prepareAppCatalogTool,
@@ -143,7 +138,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		return handled, verdict, reason, outboundPreview, err
 	}
 	switch toolName {
-	case loop.ToolSendMessage:
+	case office.ToolSendMessage:
 		bots := cp.ensureBotStore()
 		delegs := cp.ensureDelegateStore()
 		if bots == nil || delegs == nil || cp.Engine == nil {
@@ -174,10 +169,10 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			"to_bot_id": target.BotID,
 		}, nil
 
-	case loop.ToolHandoff, loop.ToolNotifyFeishu, loop.ToolDeliverFile:
+	case office.ToolHandoff, office.ToolNotifyFeishu, office.ToolDeliverFile:
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolScheduleCreate:
+	case office.ToolScheduleCreate:
 		bots := cp.ensureBotStore()
 		if bots == nil {
 			return true, "", "", nil, errors.New("bot store unavailable")
@@ -217,7 +212,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("创建无人值守例行任务「%s」（Cron: %s）", name, cronExpr), preview, nil
 
-	case loop.ToolRequestTakeover:
+	case office.ToolRequestTakeover:
 		var p struct {
 			Reason string `json:"reason"`
 			URL    string `json:"url"`
@@ -237,7 +232,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		return true, policy.VerdictAsk, p.Reason, preview, nil
 	}
 
-	if loop.IsBrowserTool(toolName) {
+	if office.IsBrowserTool(toolName) {
 		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(prof.BotID) {
 			return true, "", "", nil, errors.New("用户正在亲自操作电脑屏幕（桌面接管中），请勿执行 browser_* 操作；你可以先处理非屏幕工作或稍后再试")
 		}
@@ -250,7 +245,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 	}
 
 	switch toolName {
-	case loop.ToolRepoList:
+	case office.ToolRepoList:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 		}
@@ -260,7 +255,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolPRList:
+	case office.ToolPRList:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 			gitforge.ListPullRequestsInput
@@ -276,7 +271,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolPRFetch:
+	case office.ToolPRFetch:
 		var p struct {
 			Repo         string `json:"repo"`
 			PRNumber     int    `json:"pr_number"`
@@ -296,7 +291,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolPRComment:
+	case office.ToolPRComment:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 			gitforge.CreateReviewInput
@@ -329,7 +324,7 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("向 %s#%d 发布代码评审结论（%s）", p.Repo, p.PRNumber, event), preview, nil
 
-	case loop.ToolSWEProposePR:
+	case office.ToolSWEProposePR:
 		var p struct {
 			ConnectionID  string `json:"connection_id"`
 			Repo          string `json:"repo"`
@@ -407,11 +402,11 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	sessionID, turnID, runnerID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (output string, isError bool, taintTurn bool, concludeTurn bool, err error) {
-	for _, exec := range []func(context.Context, tenant.Principal, string, string, loop.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, bool, error){
+	for _, exec := range []func(context.Context, tenant.Principal, string, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, bool, error){
 		cp.executeSkillsTool,
 		cp.executeMarketShareTool,
 		cp.executeAppCatalogTool,
@@ -425,14 +420,14 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		return vcOut, vcIsErr, vcTaint, vcConclude, vcErr
 	}
 	switch toolName {
-	case loop.ToolHandoff, loop.ToolSendMessage:
+	case office.ToolHandoff, office.ToolSendMessage:
 		out, concluded, derr := cp.executeDelegationTool(ctx, caller, sessionID, turnID, prof, toolName, rawArgs)
 		if derr != nil {
 			return "", true, false, false, derr
 		}
 		return out, false, false, concluded, nil
 
-	case loop.ToolDeliverFile:
+	case office.ToolDeliverFile:
 		bots := cp.ensureBotStore()
 		if bots == nil {
 			return "", true, false, false, errors.New("bot store unavailable")
@@ -473,7 +468,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		})
 		return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), false, false, false, nil
 
-	case loop.ToolScheduleCreate:
+	case office.ToolScheduleCreate:
 		bots := cp.ensureBotStore()
 		if bots == nil {
 			return "", true, false, false, errors.New("bot store unavailable")
@@ -498,7 +493,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		nextStr := time.UnixMilli(sc.NextRunMs).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
 		return fmt.Sprintf("已创建例行任务「%s」（ID: %s），下次执行时间：%s。", sc.Name, sc.ScheduleID, nextStr), false, false, false, nil
 
-	case loop.ToolNotifyFeishu:
+	case office.ToolNotifyFeishu:
 		var p struct {
 			Message string `json:"message"`
 		}
@@ -515,7 +510,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		return "已将通知发送至用户的飞书私聊。", false, false, false, nil
 	}
 
-	if loop.IsBrowserTool(toolName) {
+	if office.IsBrowserTool(toolName) {
 		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(prof.BotID) {
 			return "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, false, nil
 		}
@@ -534,7 +529,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 
 	switch toolName {
-	case loop.ToolRepoList:
+	case office.ToolRepoList:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 			Limit        int    `json:"limit"`
@@ -554,7 +549,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		return out, false, false, false, nil
 
-	case loop.ToolPRList:
+	case office.ToolPRList:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 			gitforge.ListPullRequestsInput
@@ -573,7 +568,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		return formatted, false, false, false, nil
 
-	case loop.ToolPRFetch:
+	case office.ToolPRFetch:
 		var p struct {
 			Repo         string `json:"repo"`
 			PRNumber     int    `json:"pr_number"`
@@ -595,7 +590,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		// PR bodies and diffs come from external repository contributors -> mark turn tainted!
 		return string(formatted), false, true, false, nil
 
-	case loop.ToolPRComment:
+	case office.ToolPRComment:
 		var p struct {
 			ConnectionID string `json:"connection_id"`
 			gitforge.CreateReviewInput
@@ -614,7 +609,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, false, nil
 
-	case loop.ToolSWEProposePR:
+	case office.ToolSWEProposePR:
 		var p struct {
 			ConnectionID  string `json:"connection_id"`
 			Repo          string `json:"repo"`

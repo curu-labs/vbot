@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,10 +18,8 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -203,7 +203,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	}
 
 	// 4. Spin up ControlPlane with real SQLite + Vault + SWE Bot
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	engine := loop.NewEngine(st, runnerMock, policy.NewBroker(), prov, loop.Config{})
+	engine := office.MustNewEngine(st, runnerMock, prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
 	cp.SetVault(ecosystem.NewVault("unit-test-master-secret-2026"))
 	cp.AllowPrivateEndpoints = true // allow local httptest servers

@@ -3,15 +3,15 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -19,7 +19,7 @@ import (
 
 func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "admin_panel.sqlite")
-	store, err := session.NewSQLiteStore(dbPath)
+	store, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), &scriptedProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, &scriptedProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.SetVault(ecosystem.NewVault("admin-panel-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)

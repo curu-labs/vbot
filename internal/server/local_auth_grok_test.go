@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
 )
@@ -42,7 +42,7 @@ func mockHTTPResponse(status int, contentType, body string) *http.Response {
 
 func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 
 func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}

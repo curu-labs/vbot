@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +13,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -82,7 +82,7 @@ func resolveTestHubDir(t *testing.T) string {
 
 func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "no_hub.sqlite")
-	store, err := session.NewSQLiteStore(dbPath)
+	store, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), &scriptedProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, &scriptedProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.SetVault(ecosystem.NewVault("no-hub-vault-key"))
 
@@ -150,7 +150,7 @@ func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 
 func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hot_hub.sqlite")
-	store, err := session.NewSQLiteStore(dbPath)
+	store, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), &scriptedProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, &scriptedProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(ecosystem.NewVault("hot-hub-vault-key"))

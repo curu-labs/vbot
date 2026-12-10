@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

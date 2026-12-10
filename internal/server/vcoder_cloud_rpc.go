@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"strings"
 
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/tenant"
@@ -92,28 +92,28 @@ func (cp *ControlPlane) probeVCoderTaskWakeup(ctx context.Context, sessionID, ta
 func (cp *ControlPlane) prepareVCoderCloudTool(
 	ctx context.Context,
 	caller tenant.Principal,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
-	if !loop.IsVCoderCloudTool(toolName) {
+	if !office.IsVCoderCloudTool(toolName) {
 		return false, "", "", nil, nil
 	}
 	switch toolName {
-	case loop.ToolCoderWorkspacesList, loop.ToolCoderWorkspaceWake:
+	case office.ToolCoderWorkspacesList, office.ToolCoderWorkspaceWake:
 		if _, _, cerr := cp.resolveCoderCredentials(ctx, caller, prof.BotID); cerr != nil {
 			return true, "", "", nil, cerr
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolVCoderTaskStatus, loop.ToolVCoderTaskSteer, loop.ToolVCoderTaskCancel:
+	case office.ToolVCoderTaskStatus, office.ToolVCoderTaskSteer, office.ToolVCoderTaskCancel:
 		cli := cp.ensureVCoderCloudClient()
 		if cli == nil || !cli.Enabled() {
 			return true, "", "", nil, vcodercloud.ErrNotConfigured
 		}
 		return true, policy.VerdictAllow, "", nil, nil
 
-	case loop.ToolVCoderTaskDispatch:
+	case office.ToolVCoderTaskDispatch:
 		cli := cp.ensureVCoderCloudClient()
 		if cli == nil || !cli.Enabled() {
 			return true, "", "", nil, vcodercloud.ErrNotConfigured
@@ -176,17 +176,17 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	sessionID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (handled bool, output string, isError bool, taintTurn bool, concludeTurn bool, err error) {
-	if !loop.IsVCoderCloudTool(toolName) {
+	if !office.IsVCoderCloudTool(toolName) {
 		return false, "", false, false, false, nil
 	}
 	cli := cp.ensureVCoderCloudClient()
 
 	switch toolName {
-	case loop.ToolCoderWorkspacesList:
+	case office.ToolCoderWorkspacesList:
 		coderURL, coderTok, cerr := cp.resolveCoderCredentials(ctx, caller, prof.BotID)
 		if cerr != nil {
 			return true, "", true, false, false, cerr
@@ -198,7 +198,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 		raw, _ := json.MarshalIndent(list, "", "  ")
 		return true, string(raw), false, false, false, nil
 
-	case loop.ToolCoderWorkspaceWake:
+	case office.ToolCoderWorkspaceWake:
 		var p struct {
 			WorkspaceOwner string `json:"workspace_owner"`
 			WorkspaceName  string `json:"workspace_name"`
@@ -217,7 +217,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 		raw, _ := json.MarshalIndent(res, "", "  ")
 		return true, string(raw), false, false, false, nil
 
-	case loop.ToolVCoderTaskDispatch:
+	case office.ToolVCoderTaskDispatch:
 		var p vcodercloud.DispatchTaskRequest
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
 			return true, "", true, false, false, jerr
@@ -245,7 +245,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 		raw, _ := json.MarshalIndent(detail, "", "  ")
 		return true, string(raw), false, false, false, nil
 
-	case loop.ToolVCoderTaskStatus:
+	case office.ToolVCoderTaskStatus:
 		var p struct {
 			TaskID string `json:"task_id"`
 		}
@@ -271,7 +271,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 		raw, _ := json.MarshalIndent(detail, "", "  ")
 		return true, string(raw), false, false, false, nil
 
-	case loop.ToolVCoderTaskSteer:
+	case office.ToolVCoderTaskSteer:
 		var p struct {
 			TaskID   string `json:"task_id"`
 			Prompt   string `json:"prompt"`
@@ -287,7 +287,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 		raw, _ := json.Marshal(res)
 		return true, string(raw), false, false, false, nil
 
-	case loop.ToolVCoderTaskCancel:
+	case office.ToolVCoderTaskCancel:
 		var p struct {
 			TaskID string `json:"task_id"`
 		}

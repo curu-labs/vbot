@@ -2,13 +2,12 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
@@ -42,14 +41,10 @@ func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	}
 	cp.botsMu.Unlock()
 
-	if cp.Store == nil {
-		return nil
-	}
-	dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) })
+	db, pg, ok := cp.sqlDatabase()
 	if !ok {
 		return nil
 	}
-	db, pg := dbProvider.Database()
 	st, err := bot.NewSQLStore(db, pg)
 	if err != nil {
 		return nil
@@ -59,7 +54,7 @@ func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	if cp.Bots == nil {
 		cp.Bots = st
 		if cp.Engine != nil {
-			cp.Engine.SetBotHooks(cp)
+			_ = cp.Engine.SetProfiles(cp.ProfileResolver())
 		}
 		if cp.Sandboxes != nil {
 			cp.Sandboxes.SetActivityGuard(st.HasActiveProcessWakeupForRunner)
@@ -188,16 +183,16 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 	})
 }
 
-// --- `loop.BotHooks` implementation ---
+// --- `office.BotHooks` implementation ---
 
-func (cp *ControlPlane) ResolveSessionBot(ctx context.Context, sessionID string) (loop.BotRuntimeProfile, bool) {
+func (cp *ControlPlane) ResolveSessionBot(ctx context.Context, sessionID string) (office.BotRuntimeProfile, bool) {
 	st := cp.ensureBotStore()
 	if st == nil {
-		return loop.BotRuntimeProfile{}, false
+		return office.BotRuntimeProfile{}, false
 	}
 	b, ok, err := st.GetBotBySession(ctx, sessionID)
 	if err != nil || !ok {
-		return loop.BotRuntimeProfile{}, false
+		return office.BotRuntimeProfile{}, false
 	}
 	promptSec := st.BuildSystemPromptSection(ctx, b)
 	if apps := cp.ensureAppStore(); apps != nil {
@@ -205,7 +200,7 @@ func (cp *ControlPlane) ResolveSessionBot(ctx context.Context, sessionID string)
 			promptSec += appSec
 		}
 	}
-	return loop.BotRuntimeProfile{
+	return office.BotRuntimeProfile{
 		BotID:          b.BotID,
 		Name:           b.Name,
 		Role:           b.Role,

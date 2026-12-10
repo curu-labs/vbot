@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,12 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -25,7 +24,7 @@ import (
 // gateway does not serve is refused where it is chosen instead of failing every
 // turn later. A user on their own gateway picks any model.
 func TestPlatformModelCatalogue(t *testing.T) {
-	store, err := session.NewSQLiteStore(filepath.Join(t.TempDir(), "catalogue.sqlite"))
+	store, err := sessionsqlite.Open(filepath.Join(t.TempDir(), "catalogue.sqlite"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +32,7 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	authn := tenant.NewAuthenticator("catalogue-secret")
 	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), &modelRecordingProvider{}, loop.Config{})
+	eng := office.MustNewEngine(store, hub, &modelRecordingProvider{}, loop.Config{})
 	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
 	cp.SetVault(ecosystem.NewVault("catalogue-vault-key"))
 	cp.AllowPrivateEndpoints = true // the user's gateway below is an httptest server
@@ -58,7 +57,7 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	if resp.Error != nil || json.Unmarshal(resp.Result, &cat) != nil {
 		t.Fatalf("llm.models = %+v", resp)
 	}
-	if cat.DefaultModel != llm.DefaultModel || len(cat.Models) != len(llm.Models()) || cat.Models[0].ContextWindow == 0 || cat.Models[0].Tier == "" {
+	if cat.DefaultModel != DefaultPlatformModel || len(cat.Models) != len(DefaultPlatformModels()) || cat.Models[0].ContextWindow == 0 || cat.Models[0].Tier == "" {
 		t.Fatalf("llm.models = %+v", cat)
 	}
 

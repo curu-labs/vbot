@@ -2,12 +2,12 @@ package server
 
 import (
 	"context"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/ecosystem"
@@ -30,7 +30,7 @@ func TestVaultBoundary_NoExportedMasterKeyAndZeroDecryptMetadataLookup(t *testin
 	// 2. Verify metadata lookup (`LookupGrantedForgeConnection`) does not decrypt ciphertext,
 	// whereas outbound `WithGrantedForgeSecret` scopes decryption strictly to the execution callback.
 	dbPath := filepath.Join(t.TempDir(), "vault_boundary.sqlite")
-	st, err := session.NewSQLiteStore(dbPath)
+	st, err := sessionsqlite.Open(dbPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,7 +32,7 @@ func (s *eventBetweenTailAndSubscribe) LatestEventSeq(ctx context.Context, id st
 func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 	for _, gap := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal", true: "concurrent_publish"}[gap], func(t *testing.T) {
-			store, err := session.NewMemoryStore()
+			store, err := session.NewMemoryStore(), error(nil)
 			if err != nil {
 				t.Fatal(err)
 			}

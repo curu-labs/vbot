@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +15,6 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
@@ -49,7 +50,7 @@ func (m *scriptedTidyLLM) StreamTurn(_ context.Context, _ llm.StreamRequest, cb 
 
 func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -92,16 +93,16 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 		t.Fatalf("create swe: %v", err)
 	}
 
-	chiefProf := loop.BotRuntimeProfile{BotID: chief.BotID, Name: chief.Name, Role: chief.Role}
-	sweProf := loop.BotRuntimeProfile{BotID: swe.BotID, Name: swe.Name, Role: swe.Role}
+	chiefProf := office.BotRuntimeProfile{BotID: chief.BotID, Name: chief.Name, Role: chief.Role}
+	sweProf := office.BotRuntimeProfile{BotID: swe.BotID, Name: swe.Name, Role: swe.Role}
 
-	execTool := func(prof loop.BotRuntimeProfile, sessionID, toolName string, args map[string]any) (string, error) {
+	execTool := func(prof office.BotRuntimeProfile, sessionID, toolName string, args map[string]any) (string, error) {
 		raw, _ := json.Marshal(args)
 		return cp.ExecuteScopedMemoryTool(ctx, alice, sessionID, "turn_1", prof, toolName, raw)
 	}
 
 	// 1. Secret interception before saving (`VBOT-3` / `VBOT-30`): API keys and passwords must be blocked!
-	if _, serr := execTool(chiefProf, chief.SessionID, loop.ToolMemorySave, map[string]any{
+	if _, serr := execTool(chiefProf, chief.SessionID, office.ToolMemorySave, map[string]any{
 		"content": "生产环境 OpenAI Key 是 sk-abcdefghijklmnopqrstuvwxyz123456",
 	}); serr == nil || !strings.Contains(serr.Error(), "密钥") {
 		t.Fatalf("expected secret memory to be blocked, got err=%v", serr)
@@ -110,7 +111,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	// 2. Save 4 personal memories on `swe` (active quota = 3) -> 4th save archives oldest 1 without losing data (`VBOT-1`)!
 	var memIDs []string
 	for i := 1; i <= 4; i++ {
-		out, terr := execTool(sweProf, swe.SessionID, loop.ToolMemorySave, map[string]any{
+		out, terr := execTool(sweProf, swe.SessionID, office.ToolMemorySave, map[string]any{
 			"content": fmt.Sprintf("第 %d 条记忆：关键架构规范关键字 alpha%d", i, i),
 		})
 		if terr != nil {
@@ -145,7 +146,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	}
 
 	// `memory_recall` finds archived entry `alpha1`!
-	recallOut, err := execTool(sweProf, swe.SessionID, loop.ToolMemoryRecall, map[string]any{
+	recallOut, err := execTool(sweProf, swe.SessionID, office.ToolMemoryRecall, map[string]any{
 		"query": "alpha1",
 	})
 	if err != nil || !strings.Contains(recallOut, "alpha1") || !strings.Contains(recallOut, "归档") {
@@ -153,21 +154,21 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	}
 
 	// `memory_list` lists personal memories cleanly.
-	mlistOut, err := execTool(sweProf, swe.SessionID, loop.ToolMemoryList, map[string]any{})
+	mlistOut, err := execTool(sweProf, swe.SessionID, office.ToolMemoryList, map[string]any{})
 	if err != nil || !strings.Contains(mlistOut, "alpha4") || !strings.Contains(mlistOut, "alpha1") {
 		t.Fatalf("unexpected memory_list output: %q err=%v", mlistOut, err)
 	}
 
 	// 3. Team shared memory (`VBOT-4`):
 	// - Non-chief `swe` writing `scope="team"` is rejected with clear message.
-	if _, terr := execTool(sweProf, swe.SessionID, loop.ToolMemorySave, map[string]any{
+	if _, terr := execTool(sweProf, swe.SessionID, office.ToolMemorySave, map[string]any{
 		"scope":   "team",
 		"content": "非首席尝试写入团队约定",
 	}); terr == nil || !strings.Contains(terr.Error(), "只有首席 Bot") {
 		t.Fatalf("expected non-chief team memory write to be rejected clearly, got %v", terr)
 	}
 	// - Chief writes `scope="team"` -> readable by `swe` in both system prompt AND `memory_recall`!
-	if _, terr := execTool(chiefProf, chief.SessionID, loop.ToolMemorySave, map[string]any{
+	if _, terr := execTool(chiefProf, chief.SessionID, office.ToolMemorySave, map[string]any{
 		"scope":   "team",
 		"content": "全团队汇报口径统一采用结论先行 + Plane 链接（代号 TEAM_CONVENTION_99）",
 	}); terr != nil {
@@ -177,7 +178,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 	if !strings.Contains(swePrompt, "团队共享记忆") || !strings.Contains(swePrompt, "TEAM_CONVENTION_99") {
 		t.Fatalf("expected specialist Bot system prompt to include team shared memory, got:\n%s", swePrompt)
 	}
-	teamRecall, err := execTool(sweProf, swe.SessionID, loop.ToolMemoryRecall, map[string]any{
+	teamRecall, err := execTool(sweProf, swe.SessionID, office.ToolMemoryRecall, map[string]any{
 		"query": "TEAM_CONVENTION_99",
 	})
 	if err != nil || !strings.Contains(teamRecall, "TEAM_CONVENTION_99") {
@@ -186,13 +187,13 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 
 	// 4. In-place `replace_id`, `memory_forget`, Journal query, and Undo (`VBOT-2`):
 	targetID := memIDs[0] // alpha4
-	if _, rerr := execTool(sweProf, swe.SessionID, loop.ToolMemorySave, map[string]any{
+	if _, rerr := execTool(sweProf, swe.SessionID, office.ToolMemorySave, map[string]any{
 		"replace_id": targetID,
 		"content":    "改写后的第 4 条记忆：升级到 beta4",
 	}); rerr != nil {
 		t.Fatalf("replace_id failed: %v", rerr)
 	}
-	if _, ferr := execTool(sweProf, swe.SessionID, loop.ToolMemoryForget, map[string]any{
+	if _, ferr := execTool(sweProf, swe.SessionID, office.ToolMemoryForget, map[string]any{
 		"memory_id": targetID,
 	}); ferr != nil {
 		t.Fatalf("memory_forget failed: %v", ferr)
@@ -264,7 +265,7 @@ func TestScopedMemoryArchival_UndoJournal_AndTeamMemory_VBOT1_2_4(t *testing.T) 
 
 func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	ctx := context.Background()
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -288,7 +289,7 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	}
 
 	runners := runner.NewHub("")
-	eng := loop.NewEngine(st, runners, policy.NewBroker(), mockLLM, loop.Config{})
+	eng := office.MustNewEngine(st, runners, mockLLM, loop.Config{})
 	cp := NewControlPlane(st, runners, eng)
 	cp.SetAutoTidy(true, 25*time.Millisecond)
 	defer cp.SetAutoTidy(false, 0)

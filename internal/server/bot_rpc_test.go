@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/curu-labs/vbot-controld/internal/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,10 +15,8 @@ import (
 
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/internal/bot"
 	"github.com/curu-labs/vbot-controld/internal/sandboxpool"
@@ -59,7 +59,7 @@ func (f *fakeRunnerForPatch) ExecuteTool(_ context.Context, _ string, p protocol
 }
 
 func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) {
-	st, err := session.NewSQLiteStore(":memory:")
+	st, err := sessionsqlite.Open(":memory:", nil)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}}
 
 	hub := runner.NewHub("")
-	eng := loop.NewEngine(st, fakeRun, policy.NewBroker(), prov, loop.Config{})
+	eng := office.MustNewEngine(st, fakeRun, prov, loop.Config{})
 	cp := NewAuthenticatedControlPlane(st, hub, eng, tenant.NewAuthenticator(""))
 	cp.Sandboxes = sandboxpool.NewManager(
 		sandboxpool.NewLocalProcessDriver("", t.TempDir()),

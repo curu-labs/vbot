@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/office"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
@@ -100,12 +100,12 @@ func (cp *ControlPlane) emitMemoryChanged(ctx context.Context, sessionID, turnID
 	})
 }
 
-// ExecuteScopedMemoryTool implements `loop.ScopedMemoryHooks` (`VBOT-1`, `VBOT-2`, `VBOT-4`, `VBOT-30`).
+// ExecuteScopedMemoryTool implements `office.ScopedMemoryHooks` (`VBOT-1`, `VBOT-2`, `VBOT-4`, `VBOT-30`).
 func (cp *ControlPlane) ExecuteScopedMemoryTool(
 	ctx context.Context,
 	caller tenant.Principal,
 	sessionID, turnID string,
-	prof loop.BotRuntimeProfile,
+	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (string, error) {
@@ -120,7 +120,7 @@ func (cp *ControlPlane) ExecuteScopedMemoryTool(
 	actor := "bot:" + b.Name
 
 	switch toolName {
-	case loop.ToolMemorySave:
+	case office.ToolMemorySave:
 		var p struct {
 			Content   string `json:"content"`
 			Scope     string `json:"scope"`
@@ -180,7 +180,7 @@ func (cp *ControlPlane) ExecuteScopedMemoryTool(
 		}
 		return fmt.Sprintf("已记住到%s（id %s）：%s%s", memoryScopeLabel(scope), saved.MemoryID, saved.Content, note), nil
 
-	case loop.ToolMemoryForget:
+	case office.ToolMemoryForget:
 		var p struct {
 			MemoryID string `json:"memory_id"`
 			ID       string `json:"id"`
@@ -223,7 +223,7 @@ func (cp *ControlPlane) ExecuteScopedMemoryTool(
 		}
 		return "", fmt.Errorf("删除记忆失败: %w", lastErr)
 
-	case loop.ToolMemoryList, loop.ToolMemoryRecall:
+	case office.ToolMemoryList, office.ToolMemoryRecall:
 		var p struct {
 			Scope string `json:"scope"`
 			Query string `json:"query"`
@@ -236,7 +236,7 @@ func (cp *ControlPlane) ExecuteScopedMemoryTool(
 			return "", bot.ErrGroupMemoryUnavailable
 		}
 		if want == "" {
-			if toolName == loop.ToolMemoryList {
+			if toolName == office.ToolMemoryList {
 				want = bot.MemoryScopeBot
 			} else {
 				want = "all"
@@ -273,7 +273,7 @@ func (cp *ControlPlane) ExecuteScopedMemoryTool(
 			}
 			combined = append(combined, list...)
 		}
-		if toolName == loop.ToolMemoryRecall {
+		if toolName == office.ToolMemoryRecall {
 			if strings.TrimSpace(p.Query) == "" {
 				return "", errors.New("query is required for memory_recall")
 			}
@@ -573,7 +573,7 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	}
 	if model == "" {
 		// Name the model the provider would pick, so usage is not filed as "default".
-		model = llm.DefaultModel
+		model = DefaultPlatformModel
 	}
 
 	existing, err := st.ListScopedMemories(ctx, caller, bot.MemoryScopeBot, b.BotID, "", "", 120)
