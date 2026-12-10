@@ -91,14 +91,19 @@ func (cp *ControlPlane) prepareAppCatalogTool(
 		if cat.AuthType == "none" {
 			return true, policy.VerdictAllow, "", nil, nil
 		}
+		// The card collects the credential itself (apps.catalog.connect /
+		// apps.oauth.start), so it never passes through tool arguments or the
+		// event log; connecting resolves this gate.
 		preview := map[string]any{
-			"kind":        "app_connect",
-			"app_id":      cat.AppID,
-			"slug":        cat.Slug,
-			"title":       cat.Title,
-			"auth_type":   cat.AuthType,
-			"description": cat.Description,
-			"token_hint":  cat.TokenHint,
+			"kind":              "app_connect",
+			"app_id":            cat.AppID,
+			"slug":              cat.Slug,
+			"title":             cat.Title,
+			"auth_type":         cat.AuthType,
+			"description":       cat.Description,
+			"token_hint":        cat.TokenHint,
+			"endpoint_url":      cat.EndpointURL,
+			"needs_user_client": cat.AuthType == "oauth" && (cat.NeedsUserClient || cat.OAuthClientID == ""),
 		}
 		return true, policy.VerdictAsk, fmt.Sprintf("连接外部应用「%s」（在集成面板填入凭据或登录后将自动继续）", cat.Title), preview, nil
 
