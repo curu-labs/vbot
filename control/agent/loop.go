@@ -51,6 +51,13 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	go r.keepLease(ctx, cancel, sessionID)
 
 	st := &runState{sess: sess, runID: newID("run_")}
+	// Items a dead run claimed but never committed get delivered again; input
+	// it did commit is already in the stream and the first step resumes it.
+	if err := r.store.ReleaseClaims(ctx, sessionID); err != nil {
+		r.failRun(ctx, st, err)
+		return
+	}
+	st.owed = r.store.ReplyOwed(ctx, sessionID)
 	if err := r.host.BeforeRun(ctx, sess, st.runID); err != nil {
 		r.failRun(ctx, st, err)
 		return
@@ -102,7 +109,6 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 			return
 		}
 	}
-	r.clearFailure(sessionID)
 	usage := st.usage
 	r.endRun(st, api.EventTurnCompleted, api.TurnCompleted{TurnID: st.runID, Spoke: st.spoke, Usage: &usage})
 }
@@ -124,15 +130,34 @@ func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sess
 	}
 }
 
+// failRun ends a failed run. The input stays in the stream and the session
+// resumes after a backoff, until MaxFailures in a row make it give up.
 func (r *Runtime) failRun(ctx context.Context, st *runState, err error) {
 	log.Printf("agent: session %s run %s: %v", st.sess.SessionID, st.runID, err)
-	backoff := r.noteFailure(st.sess.SessionID)
-	r.endRun(st, api.EventTurnFailed, api.TurnFailed{TurnID: st.runID, Error: err.Error(), RetryAfterMs: backoff.Milliseconds()})
+	count, backoff, gaveUp, nerr := r.store.NoteFailure(context.Background(), st.sess.SessionID, r.cfg.Owner, r.cfg.MaxFailures)
+	if nerr != nil {
+		log.Printf("agent: session %s: record failure: %v", st.sess.SessionID, nerr)
+	}
+	failed := api.TurnFailed{TurnID: st.runID, Error: err.Error(), RetryAfterMs: backoff.Milliseconds()}
+	if gaveUp {
+		failed.Code = codeRetryExhausted
+		failed.Error = fmt.Sprintf("%s（已连续失败 %d 次，停止自动重试；发一条新消息即可重新开始）", err.Error(), count)
+	}
+	r.endRun(st, api.EventTurnFailed, failed)
 }
+
+// codeRetryExhausted marks the turn_failed that ends automatic retries.
+const codeRetryExhausted = "retry_exhausted"
 
 func (r *Runtime) endRun(st *runState, kind string, payload any) {
 	ctx := context.Background()
 	id := st.sess.SessionID
+	if kind == api.EventTurnCompleted || kind == api.EventTurnCancelled {
+		// Clean end, or the user stopped it: nothing left to resume.
+		if err := r.store.ClearResume(ctx, id, r.cfg.Owner); err != nil {
+			log.Printf("agent: session %s: clear resume: %v", id, err)
+		}
+	}
 	status, phase := SessionIdle, api.PhaseIdle
 	if acts, _ := r.store.PendingActions(ctx, id); len(acts) > 0 {
 		status, phase = SessionWaiting, waitingPhase(acts[0].Kind)
@@ -146,12 +171,14 @@ func (r *Runtime) endRun(st *runState, kind string, payload any) {
 
 // takeInbox moves due inbox items into the stream as one user entry.
 func (r *Runtime) takeInbox(ctx context.Context, st *runState) (bool, error) {
-	items, err := r.store.ClaimDue(ctx, st.sess.SessionID, nowMs())
+	items, err := r.store.ClaimDue(ctx, st.sess.SessionID, st.runID, nowMs())
 	if err != nil || len(items) == 0 {
 		return false, err
 	}
 	var b strings.Builder
+	ids := make([]string, 0, len(items))
 	for i, it := range items {
+		ids = append(ids, it.ID)
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
@@ -166,7 +193,10 @@ func (r *Runtime) takeInbox(ctx context.Context, st *runState) (bool, error) {
 			st.depth = it.Depth
 		}
 	}
-	_, err = r.appendText(ctx, st, "inbox", b.String())
+	_, err = r.store.CommitInbox(ctx, st.runID, ids, Entry{
+		SessionID: st.sess.SessionID, RunID: st.runID, Role: llm.RoleUser, Kind: "inbox",
+		Blocks: []llm.ContentBlock{{Type: "text", Text: b.String()}},
+	})
 	return true, err
 }
 

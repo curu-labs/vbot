@@ -92,7 +92,7 @@ func waitSessionIdle(t *testing.T, cp *ControlPlane, sessionID string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if !cp.Agent.Running(sessionID) && !cp.Agent.Store().HasDue(context.Background(), sessionID, time.Now().UnixMilli()) {
+		if !cp.Agent.Running(sessionID) && !cp.Agent.Store().Runnable(context.Background(), sessionID, time.Now().UnixMilli()) {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)

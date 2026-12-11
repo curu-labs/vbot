@@ -37,6 +37,7 @@ const (
 	ActionQuestion     = api.ActionQuestion     //
 	ActionTakeover     = api.ActionTakeover     //
 	statusPending      = "pending"              // inbox / action statuses
+	statusProcessing   = "processing"           // claimed by a run, not yet in the stream
 	statusConsumed     = "consumed"             //
 	statusCancelled    = "cancelled"            //
 	statusApproved     = "approved"             //

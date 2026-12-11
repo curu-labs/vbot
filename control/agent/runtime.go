@@ -38,7 +38,9 @@ type Config struct {
 	MaxReminders int
 	// ActionTTL expires unanswered approvals and questions.
 	ActionTTL time.Duration
-	Catalog   *llm.ModelCatalog
+	// MaxFailures in a row stop automatic retries of a session.
+	MaxFailures int
+	Catalog     *llm.ModelCatalog
 	// Owner identifies this process in loop leases.
 	Owner string
 }
@@ -77,6 +79,9 @@ func (c Config) withDefaults() Config {
 	if c.ActionTTL <= 0 {
 		c.ActionTTL = 7 * 24 * time.Hour
 	}
+	if c.MaxFailures <= 0 {
+		c.MaxFailures = 8
+	}
 	if c.Owner == "" {
 		c.Owner = newID("pod_")
 	}
@@ -93,40 +98,6 @@ type Runtime struct {
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // session → cancel of the local loop
 	tasks   map[string]context.CancelFunc // task handle → cancel of a local background call
-	// failed holds sessions whose last run failed: due items wait until the
-	// backoff ends or a new message arrives, instead of retrying at once.
-	failed map[string]failure
-}
-
-type failure struct {
-	count int
-	until time.Time
-}
-
-// noteFailure backs a session off after a failed run (1m doubling, up to 30m)
-// and returns the backoff.
-func (r *Runtime) noteFailure(sessionID string) time.Duration {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	f := r.failed[sessionID]
-	f.count++
-	d := min(time.Minute<<min(f.count-1, 5), 30*time.Minute)
-	f.until = time.Now().Add(d)
-	r.failed[sessionID] = f
-	return d
-}
-
-func (r *Runtime) clearFailure(sessionID string) {
-	r.mu.Lock()
-	delete(r.failed, sessionID)
-	r.mu.Unlock()
-}
-
-func (r *Runtime) backingOff(sessionID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	f, ok := r.failed[sessionID]
-	return ok && time.Now().Before(f.until)
 }
 
 func New(store *Store, host Host, runners RunnerClient, cfg Config) *Runtime {
@@ -137,7 +108,6 @@ func New(store *Store, host Host, runners RunnerClient, cfg Config) *Runtime {
 		cfg:     cfg.withDefaults(),
 		running: map[string]context.CancelFunc{},
 		tasks:   map[string]context.CancelFunc{},
-		failed:  map[string]failure{},
 	}
 }
 
@@ -166,7 +136,7 @@ func (r *Runtime) Deliver(ctx context.Context, it InboxItem) (InboxItem, error) 
 	if it.DeliverAtMs <= nowMs() {
 		if it.Kind == KindMessage {
 			// New input gets a fresh attempt even after a failed run.
-			r.clearFailure(it.SessionID)
+			_ = r.store.ResetBackoff(ctx, it.SessionID)
 		}
 		r.Wake(it.SessionID)
 	}
@@ -199,7 +169,7 @@ func (r *Runtime) tryRun(sessionID string) {
 		delete(r.running, sessionID)
 		r.mu.Unlock()
 		// A message may have arrived after the last step and before release.
-		if !ok || r.backingOff(sessionID) || !r.store.HasDue(context.Background(), sessionID, nowMs()) {
+		if !ok || !r.store.Runnable(context.Background(), sessionID, nowMs()) {
 			return
 		}
 	}
@@ -231,9 +201,6 @@ func (r *Runtime) Cancel(ctx context.Context, sessionID string) bool {
 func (r *Runtime) Tick(ctx context.Context, now time.Time) {
 	if ids, err := r.store.DueSessions(ctx, now.UnixMilli(), 200); err == nil {
 		for _, id := range ids {
-			if r.backingOff(id) {
-				continue
-			}
 			r.Wake(id)
 		}
 	}

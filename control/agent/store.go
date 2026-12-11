@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -78,6 +79,8 @@ func (s *Store) initSchema() error {
 			notes_md TEXT NOT NULL DEFAULT '',
 			notes_version BIGINT NOT NULL DEFAULT 0,
 			window_start_seq BIGINT NOT NULL DEFAULT 0,
+			resume_at_ms BIGINT NOT NULL DEFAULT 0,
+			fail_count INTEGER NOT NULL DEFAULT 0,
 			created_at_ms BIGINT NOT NULL,
 			updated_at_ms BIGINT NOT NULL
 		)`,
@@ -126,6 +129,8 @@ func (s *Store) initSchema() error {
 			deliver_at_ms BIGINT NOT NULL,
 			dedupe_key TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
+			claimed_run_id TEXT NOT NULL DEFAULT '',
+			consumed_at_ms BIGINT NOT NULL DEFAULT 0,
 			created_at_ms BIGINT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_agent_inbox_due ON agent_inbox (status, deliver_at_ms)`,
@@ -166,7 +171,51 @@ func (s *Store) initSchema() error {
 			return err
 		}
 	}
-	return nil
+	// Columns added after the first release. Stopgap until versioned
+	// migrations: add each one to databases created before it.
+	for _, c := range [][3]string{
+		{"agent_sessions", "resume_at_ms", "BIGINT NOT NULL DEFAULT 0"},
+		{"agent_sessions", "fail_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"agent_inbox", "claimed_run_id", "TEXT NOT NULL DEFAULT ''"},
+		{"agent_inbox", "consumed_at_ms", "BIGINT NOT NULL DEFAULT 0"},
+	} {
+		if err := s.ensureColumn(c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
+	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_agent_sessions_resume ON agent_sessions (resume_at_ms)`)
+	return err
+}
+
+// ensureColumn adds table.column when it is missing.
+func (s *Store) ensureColumn(table, column, decl string) error {
+	if s.postgres {
+		_, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN IF NOT EXISTS ` + column + ` ` + decl)
+		return err
+	}
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, typ        string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		found = found || name == column
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || found {
+		return err
+	}
+	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
+	return err
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
@@ -289,6 +338,58 @@ func (s *Store) Release(ctx context.Context, sessionID, owner string) error {
 	return err
 }
 
+// ── Resume and failure backoff ──────────────────────────────────────────────
+//
+// resume_at_ms > 0 means the stream holds input the employee has not finished
+// with: the session should run (again) at that time. CommitInbox sets it, a
+// failed run pushes it out by the backoff, and a run that ends cleanly clears
+// it. It survives crashes and restarts, and every pod sees it.
+
+// NoteFailure records a failed run of the loop owner holds: it backs the
+// session off (1m doubling, up to 30m) and returns the failure count and the
+// backoff. After maxFails consecutive failures it gives up instead: it clears
+// the resume and the count, and returns gaveUp.
+func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFails int) (count int, backoff time.Duration, gaveUp bool, err error) {
+	if err = s.db.QueryRowContext(ctx, s.rebind(`SELECT fail_count FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&count); err != nil {
+		return 0, 0, false, err
+	}
+	count++
+	if count >= maxFails {
+		_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+		return count, 0, true, err
+	}
+	backoff = min(time.Minute<<min(count-1, 5), 30*time.Minute)
+	_, err = s.exec(ctx, `UPDATE agent_sessions SET fail_count = ?, resume_at_ms = ? WHERE session_id = ? AND loop_owner = ?`,
+		count, nowMs()+backoff.Milliseconds(), sessionID, owner)
+	return count, backoff, false, err
+}
+
+// ClearResume marks the session's input handled after a clean run or a user
+// cancel. It only applies while owner still holds the lease, so a run that
+// lost its lease does not clear a resume another pod now owns.
+func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error {
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = 0, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+	return err
+}
+
+// ResetBackoff gives the session a fresh attempt (new human input): it clears
+// the failure count and makes a pending resume due now.
+func (s *Store) ResetBackoff(ctx context.Context, sessionID string) error {
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET fail_count = 0, resume_at_ms = CASE WHEN resume_at_ms > 0 THEN ? ELSE 0 END WHERE session_id = ?`, nowMs(), sessionID)
+	return err
+}
+
+// ReplyOwed reports whether a human message the loop has taken in is newer
+// than the employee's last message to the user.
+func (s *Store) ReplyOwed(ctx context.Context, sessionID string) bool {
+	var in, out int64
+	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(consumed_at_ms), 0) FROM agent_inbox WHERE session_id = ? AND kind = ? AND sender = ? AND status = ?`),
+		sessionID, KindMessage, SenderUser, statusConsumed).Scan(&in)
+	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(created_at_ms), 0) FROM agent_messages WHERE session_id = ? AND direction = 'out' AND peer = ?`),
+		sessionID, recipientUser).Scan(&out)
+	return in > out
+}
+
 // RequestCancel flags a running loop on any pod to stop.
 func (s *Store) RequestCancel(ctx context.Context, sessionID string) (bool, error) {
 	res, err := s.exec(ctx, `UPDATE agent_sessions SET cancel_requested = 1 WHERE session_id = ? AND loop_owner <> ''`, sessionID)
@@ -323,6 +424,16 @@ func (s *Store) SetWindowStart(ctx context.Context, sessionID string, seq int64)
 
 // AppendEntry appends to the stream; only the loop holding the lease writes.
 func (s *Store) AppendEntry(ctx context.Context, e Entry) (Entry, error) {
+	return s.appendEntry(ctx, s.db, e)
+}
+
+// dbtx is a *sql.DB or a *sql.Tx.
+type dbtx interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *Store) appendEntry(ctx context.Context, q dbtx, e Entry) (Entry, error) {
 	if e.CreatedAtMs == 0 {
 		e.CreatedAtMs = nowMs()
 	}
@@ -331,11 +442,11 @@ func (s *Store) AppendEntry(ctx context.Context, e Entry) (Entry, error) {
 		return e, err
 	}
 	var maxSeq int64
-	if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM agent_entries WHERE session_id = ?`), e.SessionID).Scan(&maxSeq); err != nil {
+	if err := q.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MAX(seq), 0) FROM agent_entries WHERE session_id = ?`), e.SessionID).Scan(&maxSeq); err != nil {
 		return e, err
 	}
 	e.Seq = maxSeq + 1
-	_, err = s.exec(ctx, `INSERT INTO agent_entries (session_id, seq, run_id, role, kind, blocks_json, thinking, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = q.ExecContext(ctx, s.rebind(`INSERT INTO agent_entries (session_id, seq, run_id, role, kind, blocks_json, thinking, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
 		e.SessionID, e.Seq, e.RunID, string(e.Role), e.Kind, string(raw), e.Thinking, e.CreatedAtMs)
 	return e, err
 }
@@ -532,24 +643,66 @@ func (s *Store) queryInbox(ctx context.Context, q string, args ...any) ([]InboxI
 	return out, rows.Err()
 }
 
-// ClaimDue marks the session's due items consumed and returns them oldest first.
-func (s *Store) ClaimDue(ctx context.Context, sessionID string, at int64) ([]InboxItem, error) {
+// The inbox is consumed in two phases: ClaimDue marks due items processing for
+// a run, and CommitInbox writes them into the stream and marks them consumed
+// in one transaction. Items a dead run claimed but never committed go back to
+// pending (ReleaseClaims), so a message is neither lost nor streamed twice.
+
+// ClaimDue marks the session's due items processing for runID and returns
+// them oldest first.
+func (s *Store) ClaimDue(ctx context.Context, sessionID, runID string, at int64) ([]InboxItem, error) {
 	items, err := s.queryInbox(ctx, `SELECT `+inboxCols+` FROM agent_inbox WHERE session_id = ? AND status = ? AND deliver_at_ms <= ? ORDER BY deliver_at_ms ASC, created_at_ms ASC LIMIT 50`, sessionID, statusPending, at)
 	if err != nil {
 		return nil, err
 	}
 	out := items[:0]
 	for _, it := range items {
-		res, err := s.exec(ctx, `UPDATE agent_inbox SET status = ? WHERE id = ? AND status = ?`, statusConsumed, it.ID, statusPending)
+		res, err := s.exec(ctx, `UPDATE agent_inbox SET status = ?, claimed_run_id = ? WHERE id = ? AND status = ?`, statusProcessing, runID, it.ID, statusPending)
 		if err != nil {
 			return nil, err
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
-			it.Status = statusConsumed
+			it.Status = statusProcessing
 			out = append(out, it)
 		}
 	}
 	return out, nil
+}
+
+// CommitInbox appends e (the claimed items rendered as one entry) to the
+// stream, marks the items runID claimed consumed, and flags the session to
+// resume until the run ends, all in one transaction.
+func (s *Store) CommitInbox(ctx context.Context, runID string, ids []string, e Entry) (Entry, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return e, err
+	}
+	defer tx.Rollback()
+	if e, err = s.appendEntry(ctx, tx, e); err != nil {
+		return e, err
+	}
+	now := nowMs()
+	for _, id := range ids {
+		res, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_inbox SET status = ?, consumed_at_ms = ? WHERE id = ? AND status = ? AND claimed_run_id = ?`),
+			statusConsumed, now, id, statusProcessing, runID)
+		if err != nil {
+			return e, err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return e, fmt.Errorf("inbox item %s is no longer claimed by run %s", id, runID)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE agent_sessions SET resume_at_ms = ? WHERE session_id = ? AND resume_at_ms = 0`), now, e.SessionID); err != nil {
+		return e, err
+	}
+	return e, tx.Commit()
+}
+
+// ReleaseClaims returns items claimed by a run that never committed them to
+// pending. Call it holding the session's lease, before claiming.
+func (s *Store) ReleaseClaims(ctx context.Context, sessionID string) error {
+	_, err := s.exec(ctx, `UPDATE agent_inbox SET status = ?, claimed_run_id = '' WHERE session_id = ? AND status = ?`, statusPending, sessionID, statusProcessing)
+	return err
 }
 
 // FindByDedupe returns the inbox item holding a dedupe key.
@@ -561,10 +714,15 @@ func (s *Store) FindByDedupe(ctx context.Context, key string) (InboxItem, bool, 
 	return items[0], true, nil
 }
 
-// HasDue reports whether the session has due pending items.
-func (s *Store) HasDue(ctx context.Context, sessionID string, at int64) bool {
+// Runnable reports whether the session should run now: a resume is due, or
+// it has due inbox items and is not backing off after a failure.
+func (s *Store) Runnable(ctx context.Context, sessionID string, at int64) bool {
 	var n int
-	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_inbox WHERE session_id = ? AND status = ? AND deliver_at_ms <= ?`), sessionID, statusPending, at).Scan(&n)
+	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM agent_sessions a WHERE a.session_id = ? AND (
+		(a.resume_at_ms > 0 AND a.resume_at_ms <= ?)
+		OR ((a.fail_count = 0 OR a.resume_at_ms <= ?) AND EXISTS (
+			SELECT 1 FROM agent_inbox i WHERE i.session_id = a.session_id AND i.status IN (?, ?) AND i.deliver_at_ms <= ?)))`),
+		sessionID, at, at, statusPending, statusProcessing, at).Scan(&n)
 	return n > 0
 }
 
@@ -610,10 +768,16 @@ func (s *Store) UpdateInboxText(ctx context.Context, sessionID, id, text string)
 	return n == 1, nil
 }
 
-// DueSessions lists sessions with due items and no live loop.
+// DueSessions lists sessions with no live loop that should run: a resume is
+// due (unprocessed input in the stream, or a retry after a failure), or due
+// inbox items wait and the session is not backing off.
 func (s *Store) DueSessions(ctx context.Context, at int64, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT DISTINCT i.session_id FROM agent_inbox i JOIN agent_sessions a ON a.session_id = i.session_id
-		WHERE i.status = ? AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) LIMIT `+strconv.Itoa(limit)), statusPending, at, at)
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT i.session_id FROM agent_inbox i JOIN agent_sessions a ON a.session_id = i.session_id
+		WHERE i.status IN (?, ?) AND i.deliver_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?) AND (a.fail_count = 0 OR a.resume_at_ms <= ?)
+		UNION
+		SELECT a.session_id FROM agent_sessions a
+		WHERE a.resume_at_ms > 0 AND a.resume_at_ms <= ? AND (a.loop_owner = '' OR a.lease_until_ms < ?)
+		LIMIT `+strconv.Itoa(limit)), statusPending, statusProcessing, at, at, at, at, at)
 	if err != nil {
 		return nil, err
 	}

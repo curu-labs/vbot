@@ -339,7 +339,7 @@ func TestRemindMeDeliversLater(t *testing.T) {
 	h.rt.Deliver(context.Background(), InboxItem{SessionID: h.sess.SessionID, Sender: "system", Kind: KindSystem, Text: "start"})
 	h.waitRuns(1)
 	ctx := context.Background()
-	if h.rt.store.HasDue(ctx, h.sess.SessionID, nowMs()) {
+	if h.rt.store.Runnable(ctx, h.sess.SessionID, nowMs()) {
 		t.Fatal("reminder due too early")
 	}
 	var set api.ReminderView

@@ -27,7 +27,7 @@
  后台任务通知 / VCoder Webhook ─┼─▶ 收件箱（agent_inbox：pending → processing → consumed）
  三态门禁结果（审批/提问/接管） ┤     写入即发跨 Pod 通知；可带未来 deliver_at_ms
  给自己定的提醒 / 例行任务 ─────┘
-                                  │ 每步开始前认领已到期消息（processing）；本步成功落盘后确认（consumed）
+                                  │ 每步开始前认领已到期消息（processing）；写入消息流的同一事务内确认（consumed）
                                   ▼
  唯一的单线程 Loop（DB 租约互斥，每步一次 main 模型流式调用 + 若干短同步动作）
    上下文 = 身份 + 工作笔记 + 滑动窗口内的消息流 + 按需检索的双层记忆 + 本批新消息
@@ -36,7 +36,7 @@
 ```
 
 - **短步硬约束**：每一步都必须很短，单线程 Loop 才能随时响应新消息，无需多 Loop、工作项或注意力预算。
-- **两阶段消费与持久化退避**：收件箱消息在步初认领为 `processing`（绑定 `claimed_run_id`），**仅当本步模型调用与工具结果成功追加到消息流后才标记为 `consumed`**。若唤醒云电脑或模型调用失败，消息回退为 `pending` 并在 `agent_sessions` 上写入数据库级指数退避（`fail_count`、`retry_after_ms`），既防止“先消费后失败导致消息永久丢失”，也杜绝多 Pod 释放租约后的跨节点死循环重试。
+- **两阶段消费与持久化续跑**：收件箱消息在步初认领为 `processing`（绑定 `claimed_run_id`），**在把它们写入消息流的同一事务内标记为 `consumed`**，并置 `agent_sessions.resume_at_ms`（“流里有未处理完的输入”）。认领后未提交即崩溃的消息，在下一次取得租约时回退为 `pending` 重新投递；已写入流的输入不再回退，而由 `resume_at_ms` 驱动续跑——本轮正常结束或用户取消时清零，唤醒云电脑或模型调用失败时按数据库级指数退避推迟（`fail_count`，1 分钟起翻倍、上限 30 分钟），连续失败 8 次停止自动重试并发 `turn_failed(code=retry_exhausted)`，人类新消息会重置退避。这样消息既不会“先消费后失败”永久丢失，也不会因回退而重复进流；工具执行中途崩溃时由 `pairToolCalls` 补“执行被中断”结果，交由模型决定是否重做。退避与续跑都在库里，跨 Pod 一致，重启不丢。
 
 ## 2. 五条规则
 
@@ -102,8 +102,8 @@
 
 | 表 | 作用 | 关键字段与约束 |
 |----|------|----------------|
-| `agent_sessions` | 每个员工唯一的常驻会话、租约、退避与笔记 | `session_id PK, org_id, user_id, bot_id UNIQUE, runner_id, status, active_run_id, loop_owner, lease_until_ms, cancel_requested, fail_count, retry_after_ms, notes_md, notes_version, window_start_seq` |
-| `agent_inbox` | 两阶段统一收件箱（取代旧 `pending_messages / bot_wakeups / session_waits / bot_delegations`） | `id PK, session_id, kind(message/task_done/action_result/reminder/system), sender, sender_name, text, data_json, depth, taint, deliver_at_ms, dedupe_key UNIQUE(非空), status(pending/processing/consumed/cancelled), claimed_run_id, created_at_ms` |
+| `agent_sessions` | 每个员工唯一的常驻会话、租约、退避与笔记 | `session_id PK, org_id, user_id, bot_id UNIQUE, runner_id, status, active_run_id, loop_owner, lease_until_ms, cancel_requested, fail_count, resume_at_ms, notes_md, notes_version, window_start_seq` |
+| `agent_inbox` | 两阶段统一收件箱（取代旧 `pending_messages / bot_wakeups / session_waits / bot_delegations`） | `id PK, session_id, kind(message/task_done/action_result/reminder/system), sender, sender_name, text, data_json, depth, taint, deliver_at_ms, dedupe_key UNIQUE(非空), status(pending/processing/consumed/cancelled), claimed_run_id, consumed_at_ms, created_at_ms` |
 | `agent_entries` | 模型上下文完整消息流（支持滑窗与 `history(include_stream=true)` 检索） | `(session_id, seq) PK, run_id, role, kind(inbox/assistant/tool_result/system), blocks_json, thinking, created_at_ms` |
 | `agent_messages` | 员工经 `send` 收发的聊天记录与附件 | `id PK, session_id, direction(in/out), peer, peer_name, text, attachments_json, created_at_ms` |
 | `agent_events` | 客户端单调 `seq` 持久化事件流（瞬态 `message_delta / thinking_delta / tool_stream / activity` 仅走总线） | `(session_id, seq) PK, run_id, kind, payload_json, created_at_ms` |
