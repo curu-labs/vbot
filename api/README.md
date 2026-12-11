@@ -1,6 +1,6 @@
 # VBot 客户端 API 与事件流契约（契约 C2）
 
-- **版本**：`v2.0.1`（2026-12-11 锁定 v2.0.0；v2.0.1 补丁：补全 `session.stream` 返回所用的 `StreamEntryView` / `ContentBlockView` 定义，并写明 `message_delta` 草稿在轮次结束未收口时丢弃；线上形状不变）
+- **版本**：`v2.0.2`（2026-12-11 锁定 v2.0.0；v2.0.1 补丁：补全 `session.stream` 返回所用的 `StreamEntryView` / `ContentBlockView` 定义，并写明 `message_delta` 草稿在轮次结束未收口时丢弃；线上形状不变；v2.0.2 补丁：补全 `TakeoverLeaseView`，写明接管 `conn_id` 校验与闲置回收语义）
 - **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
 - **服务端实现**：`vbot-controld`（Go）
 - **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，生成或对齐 TS 类型并跑 `golden_vectors.json` 校验）
@@ -78,9 +78,9 @@
 | `pending.list` | 全部三类 | `{}` | `{ items: PendingActionItem[] }` | 聚合当前用户所有员工待处理的 `approval`、`question`、`takeover` |
 | `approval.respond` | 仅 `approval` | `{ action_id: string, decision: "allow_once" \| "allow_with_patch" \| "allow_always" \| "deny", modified_arguments?: object, feedback?: string, remember_scope?: "bot_authorization" \| "device_rule" }` | `{ ok: true, action_id: string, status: "approved" \| "denied" }` | • 对 `question` 或 `takeover` 调用返回 `-32602`<br>• `tainted=true` 时传 `allow_always` / `remember_scope` 返回 `-32003`<br>• 批准后服务端异步唤醒云电脑、加锁校验 `precondition_hash` 后执行，结果入收件箱 |
 | `question.respond` | 仅 `question` | `{ action_id: string, answers: Record<string, string>, feedback?: string }` | `{ ok: true, action_id: string, status: "answered" }` | 回答 `AskUserQuestion`（单选/多选以值字符串或 JSON 数组字符串表示，日期为 `YYYY-MM-DD`）<br>• `answers` 的键必须是该提问的 `QuestionSpec.id`；未知 id 或 `required` 问题未答返回 `-32602` |
-| `takeover.acquire` | `takeover` / 主动查看 | `{ bot_id: string, conn_id: string, target_url?: string }` | `TakeoverLeaseView` | 获取 DB 持久化的云电脑远程桌面接管租约 |
-| `takeover.touch` | `takeover` | `{ bot_id: string, conn_id: string }` | `{ ok: boolean, lease_until_ms: number }` | 续期接管租约 |
-| `takeover.release` | 仅 `takeover` 解锁入口 | `{ bot_id: string, conn_id: string, note?: string }` | `{ released: boolean, resolved_action_ids: string[] }` | **唯一合法的 `takeover` 待办完成入口**；交还控制权并将结果送回员工收件箱 |
+| `takeover.acquire` | `takeover` / 主动查看 | `{ bot_id: string, conn_id: string, target_url?: string }` | `TakeoverLeaseView` | 获取 DB 持久化的云电脑远程桌面接管租约；`conn_id` 必填（每个接管窗口唯一），同一员工再次 acquire 会替换旧租约；租约有效期间员工的 `browser_*` 工具让位于用户 |
+| `takeover.touch` | `takeover` | `{ bot_id: string, conn_id: string }` | `{ ok: boolean, lease_until_ms: number }` | 续期接管租约；`conn_id` 不是当前持有者或租约已闲置失效时 `ok=false` |
+| `takeover.release` | 仅 `takeover` 解锁入口 | `{ bot_id: string, conn_id: string, note?: string }` | `{ released: boolean, resolved_action_ids: string[] }` | **唯一合法的 `takeover` 待办完成入口**；交还控制权并将结果送回员工收件箱<br>• 缺 `conn_id` 返回 `-32602`<br>• 仅最近一次 acquire 的 `conn_id` 能交还（租约闲置失效后仍可交还）；不匹配时 `released=false`、不完成待办、不发 `desktop_released` |
 
 #### (3) “我的电脑”设备管理与 4 档授权（新增，取代 `<RunnerSwitcher />`）
 
@@ -275,6 +275,22 @@ export interface SessionStreamResult {
 }
 ```
 
+### 3.1b `TakeoverLeaseView`（远程桌面接管租约，DB 持久化）
+
+```ts
+export interface TakeoverLeaseView {
+  bot_id: string;
+  conn_id: string;          // 持有租约的接管窗口
+  target_url?: string;
+  active: boolean;          // 当前是否持有（闲置超时后为 false）
+  taken_at_ms: number;
+  last_touch_ms: number;
+  lease_until_ms: number;   // 不再 touch 时的失效时刻（默认闲置 3 分钟）
+}
+```
+
+租约闲置超时由服务端回收并发 `desktop_released`（`reason: "idle"`），**不会**完成 `takeover` 待办——只有用户 `takeover.release` 交还才算完成。
+
 ### 3.2 `DeviceView`（“我的电脑”4 档授权）
 
 ```ts
@@ -329,7 +345,7 @@ export interface DeviceView {
 | `question_answered` | 持久 | 提问卡 & 待办箱 | `{ action_id: string, tool_call_id: string, answers?: Record<string, string>, decision?: "answered" \| "expired", via: string }` |
 | `takeover_requested` | 持久 | 远程桌面接管提示卡 & 待办箱 | `{ action_id: string, kind: "takeover", tool_call_id: string, bot_id: string, reason: string, url?: string, created_at_ms: number }` |
 | `takeover_resolved` | 持久 | 远程桌面接管提示卡 & 待办箱 | `{ action_id: string, tool_call_id: string, bot_id: string, decision: "released" \| "expired", via: string }` |
-| `desktop_taken` / `desktop_released` | 持久 | noVNC 接管模态窗 | `{ bot_id: string, conn_id?: string, reason?: string }` |
+| `desktop_taken` / `desktop_released` | 持久 | noVNC 接管模态窗 | `{ bot_id: string, conn_id?: string, reason?: string }` —— `desktop_released.reason`：`manual`（用户交还）或 `idle`（闲置超时回收） |
 | `inbox_updated` | 持久 | 排队消息条 | `{ inbox_id: string, prompt: string }` |
 | `messages_cancelled` | 持久 | 排队消息条 / 提醒列表 | `{ inbox_ids: string[] }` |
 | `reminder_set` | 持久 | 员工抽屉“巡检与提醒” | `ReminderView` |

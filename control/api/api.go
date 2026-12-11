@@ -7,7 +7,7 @@ package api
 import "encoding/json"
 
 // Version of the C2 contract implemented by this server.
-const Version = "2.0.1"
+const Version = "2.0.2"
 
 // ── Session events (C2 §4) ──────────────────────────────────────────────────
 
@@ -536,6 +536,17 @@ type QuestionRespondParams struct {
 	ActionID string            `json:"action_id"`
 	Answers  map[string]string `json:"answers"`
 	Feedback string            `json:"feedback,omitempty"`
+}
+
+// TakeoverLeaseView is a desktop takeover lease (devices.Lease encodes it).
+type TakeoverLeaseView struct {
+	BotID        string `json:"bot_id"`
+	ConnID       string `json:"conn_id"`
+	TargetURL    string `json:"target_url,omitempty"`
+	Active       bool   `json:"active"`
+	TakenAtMs    int64  `json:"taken_at_ms"`
+	LastTouchMs  int64  `json:"last_touch_ms"`
+	LeaseUntilMs int64  `json:"lease_until_ms"`
 }
 
 type TakeoverReleaseParams struct {

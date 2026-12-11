@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -17,14 +18,43 @@ import (
 	"github.com/google/uuid"
 )
 
+// ensureTakeoverCoordinator returns the desktop takeover leases, kept in the
+// runtime's database; nil without a runtime.
 func (cp *ControlPlane) ensureTakeoverCoordinator() *devices.Coordinator {
 	cp.subsysMu.Lock()
 	defer cp.subsysMu.Unlock()
-	if cp.Takeovers == nil {
-		cp.Takeovers = devices.NewCoordinator(devices.DefaultIdleTimeout)
+	if cp.Takeovers == nil && cp.Agent != nil {
+		db, pg := cp.Agent.Store().DB()
+		c, err := devices.NewCoordinator(db, pg, devices.DefaultIdleTimeout)
+		if err != nil {
+			log.Printf("[controld] desktop takeovers: %v", err)
+			return nil
+		}
+		cp.Takeovers = c
 	}
 	return cp.Takeovers
 }
+
+// reapIdleTakeovers ends desktop takeovers left idle and tells clients. The
+// takeover action stays pending: only the user handing back completes it.
+func (cp *ControlPlane) reapIdleTakeovers(ctx context.Context, now time.Time) {
+	tk := cp.ensureTakeoverCoordinator()
+	if tk == nil {
+		return
+	}
+	idle, err := tk.ReapIdle(ctx, now)
+	if err != nil {
+		log.Printf("[controld] reap idle takeovers: %v", err)
+	}
+	for _, l := range idle {
+		if l.SessionID != "" {
+			cp.emitEvent(ctx, l.SessionID, "", api.EventDesktopReleased, api.DesktopTakeover{BotID: l.BotID, ConnID: l.ConnID, Reason: "idle"})
+		}
+	}
+}
+
+// takeoverUnavailable is the error when no lease store exists.
+var takeoverUnavailable = &protocol.RpcError{Code: protocol.CodeInternalError, Message: "desktop takeover unavailable"}
 
 func (cp *ControlPlane) executeBrowserToolOnRunner(
 	ctx context.Context,
@@ -84,7 +114,11 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 				return nil, mapDomainError(err), true
 			}
 		}
-		return cp.ensureTakeoverCoordinator().Status(p.BotID), nil, true
+		tk := cp.ensureTakeoverCoordinator()
+		if tk == nil {
+			return nil, takeoverUnavailable, true
+		}
+		return tk.Status(ctx, p.BotID, time.Now()), nil, true
 
 	case "takeover.acquire":
 		var p struct {
@@ -92,18 +126,22 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 			ConnID    string `json:"conn_id"`
 			TargetURL string `json:"target_url"`
 		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
+		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.ConnID == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id or conn_id"}, true
 		}
 		bots := cp.ensureBotStore()
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		tk := cp.ensureTakeoverCoordinator()
+		if bots == nil || tk == nil {
+			return nil, takeoverUnavailable, true
 		}
 		b, err := bots.GetBot(ctx, caller, p.BotID)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		lease := cp.ensureTakeoverCoordinator().Acquire(b.BotID, p.ConnID, p.TargetURL, time.Now())
+		lease, err := tk.Acquire(ctx, b.BotID, b.SessionID, p.ConnID, p.TargetURL, time.Now())
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
 		cp.emitEvent(ctx, b.SessionID, "", api.EventDesktopTaken, api.DesktopTakeover{BotID: b.BotID, ConnID: lease.ConnID})
 		return lease, nil, true
 
@@ -120,27 +158,41 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 				return nil, mapDomainError(err), true
 			}
 		}
-		coord := cp.ensureTakeoverCoordinator()
-		ok := coord.Touch(p.BotID, p.ConnID, time.Now())
-		return map[string]any{"ok": ok, "lease_until_ms": coord.Status(p.BotID).LeaseUntilMs}, nil, true
+		tk := cp.ensureTakeoverCoordinator()
+		if tk == nil {
+			return nil, takeoverUnavailable, true
+		}
+		lease, ok, err := tk.Touch(ctx, p.BotID, p.ConnID, time.Now())
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		return map[string]any{"ok": ok, "lease_until_ms": lease.LeaseUntilMs}, nil, true
 
 	case "takeover.release":
 		var p api.TakeoverReleaseParams
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
+		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.ConnID == "" {
+			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id or conn_id"}, true
 		}
 		bots := cp.ensureBotStore()
-		if bots == nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
+		tk := cp.ensureTakeoverCoordinator()
+		if bots == nil || tk == nil {
+			return nil, takeoverUnavailable, true
 		}
 		b, err := bots.GetBot(ctx, caller, p.BotID)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		released := cp.ensureTakeoverCoordinator().Release(b.BotID, p.ConnID)
+		released, err := tk.Release(ctx, b.BotID, p.ConnID)
+		if err != nil {
+			return nil, mapDomainError(err), true
+		}
+		resolved := []string{}
+		if !released {
+			// Not this window's lease (or none): nothing is handed back.
+			return map[string]any{"released": false, "resolved_action_ids": resolved}, nil, true
+		}
 		cp.emitEvent(ctx, b.SessionID, "", api.EventDesktopReleased, api.DesktopTakeover{BotID: b.BotID, ConnID: p.ConnID, Reason: "manual"})
 		// Handing the desktop back is the only way a takeover action completes.
-		resolved := []string{}
 		if cp.Agent != nil {
 			if pending, perr := cp.Agent.Store().PendingActions(ctx, b.SessionID); perr == nil {
 				for _, a := range pending {

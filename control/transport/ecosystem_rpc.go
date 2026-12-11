@@ -173,16 +173,16 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 			p.Reason = "需要你临时接管云电脑桌面完成登录或验证操作"
 		}
 		preview := map[string]any{
-			"kind":   "takeover",
-			"bot_id": prof.BotID,
-			"reason": p.Reason,
-			"url":    p.URL,
+			"kind":        "takeover",
+			"bot_id":      prof.BotID,
+			"description": p.Reason,
+			"target_url":  p.URL, // C2 ActionPreview; takeover_requested.url comes from it
 		}
 		return true, policy.VerdictAsk, p.Reason, preview, nil
 	}
 
 	if office.IsBrowserTool(toolName) {
-		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(prof.BotID) {
+		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
 			return true, "", "", nil, errors.New("用户正在亲自操作电脑屏幕（桌面接管中），请勿执行 browser_* 操作；你可以先处理非屏幕工作或稍后再试")
 		}
 		return true, policy.VerdictAllow, "", nil, nil
@@ -452,7 +452,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	}
 
 	if office.IsBrowserTool(toolName) {
-		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(prof.BotID) {
+		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(ctx, prof.BotID, time.Now()) {
 			return "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, nil
 		}
 		out, berr := cp.executeBrowserToolOnRunner(ctx, sessionID, prof.BotID, runnerID, toolName, rawArgs)

@@ -1,6 +1,6 @@
 {
   "contract": "vbot-client-api-c2",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "rpc_examples": {
     "turn_submit_request": {
       "jsonrpc": "2.0",
@@ -225,6 +225,19 @@
         "bot_id": "bot_chief_01",
         "conn_id": "vnc_conn_01",
         "note": "已完成企业 SSO 二次验证登录"
+      }
+    },
+    "takeover_acquire_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_tk_acq_01",
+      "result": {
+        "bot_id": "bot_chief_01",
+        "conn_id": "desk_win_1",
+        "target_url": "https://sso.corp.example.com/login",
+        "active": true,
+        "taken_at_ms": 1765435300000,
+        "last_touch_ms": 1765435300000,
+        "lease_until_ms": 1765435480000
       }
     }
   },

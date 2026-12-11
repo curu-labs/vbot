@@ -94,6 +94,7 @@ func TestGoldenRPCs(t *testing.T) {
 		"turn_submit_response":      &TurnSubmitResult{},
 		"session_history_response":  &SessionHistoryResult{},
 		"session_stream_response":   &SessionStreamResult{},
+		"takeover_acquire_response": &TakeoverLeaseView{},
 		"device_set_grant_response": &DeviceSetGrantResult{},
 	}
 	for name, raw := range g.RPCExamples {

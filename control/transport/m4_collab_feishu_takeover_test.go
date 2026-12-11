@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/curu-labs/vbot-controld/control/agent"
 	"github.com/curu-labs/vbot-controld/control/agent/office"
@@ -303,7 +304,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		"conn_id":    "desk_win_1",
 		"target_url": "https://sso.example.com/login",
 	})
-	if !cp.ensureTakeoverCoordinator().IsTakenOver(sweBot.BotID) {
+	if !cp.ensureTakeoverCoordinator().IsTakenOver(ctx, sweBot.BotID, time.Now()) {
 		t.Fatalf("expected SWE Bot desktop to be marked taken over")
 	}
 	_, _, _, _, prepErr := cp.PrepareBotCloudTool(

@@ -86,6 +86,7 @@ func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
 		})
 	}
 	cp.Agent.Tick(ctx, now)
+	cp.reapIdleTakeovers(ctx, now)
 	return fired
 }
 
