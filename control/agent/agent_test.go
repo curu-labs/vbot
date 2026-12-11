@@ -25,12 +25,15 @@ type fakeHost struct {
 	actions  []Action
 	runs     int
 	spoke    []bool
+	// runnerTools and unsandboxed describe the employee's computer.
+	runnerTools []llm.ToolSpec
+	unsandboxed bool
 }
 
 func (h *fakeHost) Employee(ctx context.Context, s Session) (Employee, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return Employee{BotID: s.BotID, Name: "小助", Provider: h.provider, Model: "test-model", Tools: h.tools}, nil
+	return Employee{BotID: s.BotID, Name: "小助", Provider: h.provider, Model: "test-model", Tools: h.tools, RunnerTools: h.runnerTools, Unsandboxed: h.unsandboxed}, nil
 }
 func (h *fakeHost) BeforeRun(context.Context, Session, string) error        { return nil }
 func (h *fakeHost) RecordUsage(context.Context, Session, string, llm.Usage) {}

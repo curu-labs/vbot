@@ -40,7 +40,9 @@ const (
 	statusProcessing   = "processing"           // claimed by a run, not yet in the stream
 	statusConsumed     = "consumed"             //
 	statusCancelled    = "cancelled"            //
-	statusApproved     = "approved"             //
+	statusApproved     = "approved"             // waiting for the loop to run it
+	statusExecuting    = "executing"            // the loop is running it
+	statusExecuted     = "executed"             // ran (or was refused); the result is in the inbox
 	statusDenied       = "denied"               //
 	statusAnswered     = "answered"             //
 	statusExpired      = "expired"              //
@@ -127,18 +129,26 @@ type ChatMessage struct {
 // Its arguments are frozen; on approval the system runs it and sends the result
 // to the inbox.
 type Action struct {
-	ActionID    string          `json:"action_id"`
-	SessionID   string          `json:"session_id"`
-	RunID       string          `json:"turn_id,omitempty"`
-	Kind        string          `json:"kind"`
-	ToolCallID  string          `json:"tool_call_id"`
-	ToolName    string          `json:"tool_name"`
-	Arguments   json.RawMessage `json:"arguments"`
-	Reason      string          `json:"reason,omitempty"`
-	Preview     json.RawMessage `json:"preview,omitempty"`
-	Tainted     bool            `json:"tainted,omitempty"`
-	Status      string          `json:"status"`
-	CreatedAtMs int64           `json:"created_at_ms"`
+	ActionID   string          `json:"action_id"`
+	SessionID  string          `json:"session_id"`
+	RunID      string          `json:"turn_id,omitempty"`
+	Kind       string          `json:"kind"`
+	ToolCallID string          `json:"tool_call_id"`
+	ToolName   string          `json:"tool_name"`
+	Arguments  json.RawMessage `json:"arguments"`
+	Reason     string          `json:"reason,omitempty"`
+	Preview    json.RawMessage `json:"preview,omitempty"`
+	Tainted    bool            `json:"tainted,omitempty"`
+	// PreconditionHash fingerprints the file an edit targets when it was
+	// asked for (sha256:<hex> or "absent"); the approved edit runs only if the
+	// file is unchanged.
+	PreconditionHash string `json:"precondition_hash,omitempty"`
+	// Feedback is the user's note sent with the decision.
+	Feedback string `json:"feedback,omitempty"`
+	// Patched: the user edited the arguments when approving.
+	Patched     bool   `json:"patched,omitempty"`
+	Status      string `json:"status"`
+	CreatedAtMs int64  `json:"created_at_ms"`
 }
 
 // Task is a background task: a long tool call or a remote job.

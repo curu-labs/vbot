@@ -85,6 +85,31 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 		return statusOf(r.toolTasks(ctx, st, c))
 	}
 
+	g, refused, status := r.gateCall(ctx, st, c)
+	if refused != nil {
+		return *refused, status
+	}
+	ev := policy.Decide(g.in, st.emp.Rules)
+	switch ev.Verdict {
+	case policy.VerdictDeny:
+		return errResult("已拒绝：%s", ev.Reason), string(protocol.ToolStatusDenied)
+	case policy.VerdictAsk:
+		return r.askUser(ctx, st, c, g.kind, ev.Reason, g.preview), "pending_approval"
+	}
+	return statusOf(r.runMaybeBackground(ctx, st, c))
+}
+
+// gated is what the gate knows of a call before the policy decides.
+type gated struct {
+	in      policy.Call
+	kind    string // the action kind if the user must decide
+	preview any
+}
+
+// gateCall prepares a service or computer tool call for the policy. A call
+// refused outright (unknown tool, a service tool's own denial) returns the
+// refusal and its status instead.
+func (r *Runtime) gateCall(ctx context.Context, st *runState, c Call) (gated, *Result, string) {
 	in := policy.Call{Name: c.Name, Args: c.Args, Tainted: st.tainted}
 	kind := ActionApproval
 	var preview any
@@ -93,10 +118,12 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 			pf, err := t.Prepare(ctx, c)
 			var denied *DeniedError
 			if errors.As(err, &denied) {
-				return errResult("已拒绝：%s", denied.Reason), string(protocol.ToolStatusDenied)
+				res := errResult("已拒绝：%s", denied.Reason)
+				return gated{}, &res, string(protocol.ToolStatusDenied)
 			}
 			if err != nil {
-				return statusOf(errResult("%v", err))
+				res := errResult("%v", err)
+				return gated{}, &res, string(protocol.ToolStatusError)
 			}
 			in.Effect, in.Reason, in.AlwaysConfirm, preview = pf.Effect, pf.Reason, pf.AlwaysConfirm, pf.Preview
 			if pf.Kind != "" {
@@ -110,17 +137,10 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 			in.Device = d
 		}
 	} else {
-		return errResult("没有名为 %q 的工具。", c.Name), string(protocol.ToolStatusError)
+		res := errResult("没有名为 %q 的工具。", c.Name)
+		return gated{}, &res, string(protocol.ToolStatusError)
 	}
-
-	ev := policy.Decide(in, st.emp.Rules)
-	switch ev.Verdict {
-	case policy.VerdictDeny:
-		return errResult("已拒绝：%s", ev.Reason), string(protocol.ToolStatusDenied)
-	case policy.VerdictAsk:
-		return r.askUser(ctx, st, c, kind, ev.Reason, preview), "pending_approval"
-	}
-	return statusOf(r.runMaybeBackground(ctx, st, c))
+	return gated{in: in, kind: kind, preview: preview}, nil, ""
 }
 
 func statusOf(res Result) (Result, string) {
@@ -161,6 +181,9 @@ func (r *Runtime) runnerOp(st *runState, name string) (string, bool) {
 // askUser records a pending action with frozen arguments (design R3).
 func (r *Runtime) askUser(ctx context.Context, st *runState, c Call, kind, reason string, preview any) Result {
 	a := Action{SessionID: st.sess.SessionID, RunID: st.runID, Kind: kind, ToolCallID: c.ID, ToolName: c.Name, Arguments: c.Args, Reason: reason, Tainted: st.tainted}
+	if kind == ActionApproval {
+		a.PreconditionHash, _ = r.targetHash(ctx, st, c)
+	}
 	if preview != nil {
 		a.Preview, _ = json.Marshal(preview)
 	}

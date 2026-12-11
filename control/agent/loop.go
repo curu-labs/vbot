@@ -57,6 +57,10 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		r.failRun(ctx, st, err)
 		return
 	}
+	if err := r.recoverExecuting(ctx, sessionID); err != nil {
+		r.failRun(ctx, st, err)
+		return
+	}
 	st.owed = r.store.ReplyOwed(ctx, sessionID)
 	if err := r.host.BeforeRun(ctx, sess, st.runID); err != nil {
 		r.failRun(ctx, st, err)
@@ -70,6 +74,10 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 	for step := 0; ; step++ {
 		if ctx.Err() != nil {
 			r.endRun(st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
+			return
+		}
+		if err := r.runApproved(ctx, st); err != nil {
+			r.failRun(ctx, st, err)
 			return
 		}
 		fresh, err := r.takeInbox(ctx, st)

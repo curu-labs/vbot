@@ -343,17 +343,21 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 	if err != nil {
 		return a, err
 	}
-	status := statusDenied
+	approve := d.Allow && a.Kind != ActionQuestion
 	switch {
+	case approve:
+		err = r.store.ApproveAction(ctx, a.ActionID, d.Args, d.Feedback)
+		a.Status = statusApproved
 	case a.Kind == ActionQuestion:
-		status = statusAnswered
-	case d.Allow:
-		status = statusApproved
+		err = r.store.DecideAction(ctx, a.ActionID, statusAnswered)
+		a.Status = statusAnswered
+	default:
+		err = r.store.DecideAction(ctx, a.ActionID, statusDenied)
+		a.Status = statusDenied
 	}
-	if err := r.store.DecideAction(ctx, a.ActionID, status); err != nil {
+	if err != nil {
 		return a, err
 	}
-	a.Status = status
 	decision := api.DecisionDeny
 	switch {
 	case a.Kind == ActionQuestion:
@@ -381,38 +385,13 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 		}
 		_, err = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: SenderUser, SenderName: defaultUserDisplay, Text: text})
 	default:
-		if len(d.Args) > 0 {
-			a.Arguments = d.Args
+		// The employee's loop runs it: under the session lease, with the
+		// computer awake, on whichever pod picks the session up.
+		if err = r.store.RequestResume(ctx, a.SessionID); err == nil {
+			r.Wake(a.SessionID)
 		}
-		go r.runApproved(a, d.Feedback)
 	}
 	return a, err
-}
-
-func (r *Runtime) runApproved(a Action, feedback string) {
-	ctx := context.Background()
-	sess, err := r.store.GetSession(ctx, a.SessionID)
-	if err != nil {
-		return
-	}
-	text := ""
-	emp, err := r.host.Employee(ctx, sess)
-	var res Result
-	if err != nil {
-		res = Result{Output: "无法执行：" + err.Error(), IsError: true}
-	} else {
-		call := Call{Session: sess, ID: a.ToolCallID, Name: a.ToolName, Args: a.Arguments}
-		res = r.execute(ctx, sess, emp, "", call, r.cfg.ToolTimeout)
-	}
-	status := "成功"
-	if res.IsError {
-		status = "失败"
-	}
-	text = fmt.Sprintf("用户批准了 %s（%s），系统已执行，结果%s：\n%s", a.ToolName, a.ActionID, status, res.Output)
-	if strings.TrimSpace(feedback) != "" {
-		text += "\n用户附言：" + feedback
-	}
-	_, _ = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: SenderUser, SenderName: defaultUserDisplay, Text: text, Taint: res.Taint})
 }
 
 // ResolvePendingTool approves the session's pending actions for toolName whose

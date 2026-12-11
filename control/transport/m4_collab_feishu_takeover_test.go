@@ -391,7 +391,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	if strings.Contains(string(toastBytes), `"success"`) {
 		t.Fatalf("expected a forged Feishu callback for the takeover to fail, got %s", string(toastBytes))
 	}
-	if a, _ := cp.Agent.Store().GetAction(ctx, takeoverGate.ActionID); a.Status != "approved" {
+	if a, _ := cp.Agent.Store().GetAction(ctx, takeoverGate.ActionID); a.Status == "pending" || a.Status == "denied" {
 		t.Fatalf("expected the takeover action to stay resolved by the release, got %+v", a)
 	}
 	if sweCalls := m4Inbound(t, cp, sweBot.SessionID, "bot:"+chiefBot.BotID); len(sweCalls) != 1 {

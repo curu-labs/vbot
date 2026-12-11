@@ -160,6 +160,9 @@ func (s *Store) initSchema() error {
 			reason TEXT NOT NULL DEFAULT '',
 			preview_json TEXT NOT NULL DEFAULT '',
 			tainted INTEGER NOT NULL DEFAULT 0,
+			precondition_hash TEXT NOT NULL DEFAULT '',
+			feedback TEXT NOT NULL DEFAULT '',
+			patched INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL,
 			created_at_ms BIGINT NOT NULL,
 			decided_at_ms BIGINT NOT NULL DEFAULT 0
@@ -178,6 +181,9 @@ func (s *Store) initSchema() error {
 		{"agent_sessions", "fail_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"agent_inbox", "claimed_run_id", "TEXT NOT NULL DEFAULT ''"},
 		{"agent_inbox", "consumed_at_ms", "BIGINT NOT NULL DEFAULT 0"},
+		{"agent_actions", "precondition_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"agent_actions", "feedback", "TEXT NOT NULL DEFAULT ''"},
+		{"agent_actions", "patched", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn(c[0], c[1], c[2]); err != nil {
 			return err
@@ -369,6 +375,14 @@ func (s *Store) NoteFailure(ctx context.Context, sessionID, owner string, maxFai
 // lost its lease does not clear a resume another pod now owns.
 func (s *Store) ClearResume(ctx context.Context, sessionID, owner string) error {
 	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = 0, fail_count = 0 WHERE session_id = ? AND loop_owner = ?`, sessionID, owner)
+	return err
+}
+
+// RequestResume makes the session's loop run now on whichever pod picks it up
+// (approved actions wait for it). It cuts a failure backoff short.
+func (s *Store) RequestResume(ctx context.Context, sessionID string) error {
+	now := nowMs()
+	_, err := s.exec(ctx, `UPDATE agent_sessions SET resume_at_ms = ? WHERE session_id = ? AND (resume_at_ms = 0 OR resume_at_ms > ?)`, now, sessionID, now)
 	return err
 }
 
@@ -886,12 +900,12 @@ func (s *Store) CreateAction(ctx context.Context, a Action) (Action, error) {
 	}
 	a.Status = statusPending
 	a.CreatedAtMs = nowMs()
-	_, err := s.exec(ctx, `INSERT INTO agent_actions (id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ActionID, a.SessionID, a.RunID, a.Kind, a.ToolCallID, a.ToolName, string(a.Arguments), a.Reason, string(a.Preview), boolInt(a.Tainted), a.Status, a.CreatedAtMs)
+	_, err := s.exec(ctx, `INSERT INTO agent_actions (id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, precondition_hash, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ActionID, a.SessionID, a.RunID, a.Kind, a.ToolCallID, a.ToolName, string(a.Arguments), a.Reason, string(a.Preview), boolInt(a.Tainted), a.PreconditionHash, a.Status, a.CreatedAtMs)
 	return a, err
 }
 
-const actionCols = `id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, status, created_at_ms`
+const actionCols = `id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, precondition_hash, feedback, patched, status, created_at_ms`
 
 func (s *Store) queryActions(ctx context.Context, q string, args ...any) ([]Action, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
@@ -903,8 +917,8 @@ func (s *Store) queryActions(ctx context.Context, q string, args ...any) ([]Acti
 	for rows.Next() {
 		var a Action
 		var args, preview string
-		var tainted int
-		if err := rows.Scan(&a.ActionID, &a.SessionID, &a.RunID, &a.Kind, &a.ToolCallID, &a.ToolName, &args, &a.Reason, &preview, &tainted, &a.Status, &a.CreatedAtMs); err != nil {
+		var tainted, patched int
+		if err := rows.Scan(&a.ActionID, &a.SessionID, &a.RunID, &a.Kind, &a.ToolCallID, &a.ToolName, &args, &a.Reason, &preview, &tainted, &a.PreconditionHash, &a.Feedback, &patched, &a.Status, &a.CreatedAtMs); err != nil {
 			return nil, err
 		}
 		if args != "" {
@@ -913,7 +927,7 @@ func (s *Store) queryActions(ctx context.Context, q string, args ...any) ([]Acti
 		if preview != "" {
 			a.Preview = json.RawMessage(preview)
 		}
-		a.Tainted = tainted != 0
+		a.Tainted, a.Patched = tainted != 0, patched != 0
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -942,6 +956,42 @@ func (s *Store) DecideAction(ctx context.Context, id, status string) error {
 	return nil
 }
 
+// ApproveAction moves a pending action to approved, to be run by the
+// session's loop. args (an edit by the user) replace the frozen arguments
+// when non-empty; feedback is the user's note for the employee.
+func (s *Store) ApproveAction(ctx context.Context, id string, args json.RawMessage, feedback string) error {
+	q := `UPDATE agent_actions SET status = ?, feedback = ?, decided_at_ms = ?`
+	params := []any{statusApproved, feedback, nowMs()}
+	if len(args) > 0 {
+		q += `, args_json = ?, patched = 1`
+		params = append(params, string(args))
+	}
+	res, err := s.exec(ctx, q+` WHERE id = ? AND status = ?`, append(params, id, statusPending)...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrActionDecided
+	}
+	return nil
+}
+
+// MoveAction changes an action's status from one value to another; ok is
+// false when it was not in from (another run took it).
+func (s *Store) MoveAction(ctx context.Context, id, from, to string) (bool, error) {
+	res, err := s.exec(ctx, `UPDATE agent_actions SET status = ? WHERE id = ? AND status = ?`, to, id, from)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// ActionsIn lists a session's actions in status, oldest decision first.
+func (s *Store) ActionsIn(ctx context.Context, sessionID, status string) ([]Action, error) {
+	return s.queryActions(ctx, `SELECT `+actionCols+` FROM agent_actions WHERE session_id = ? AND status = ? ORDER BY decided_at_ms ASC, created_at_ms ASC`, sessionID, status)
+}
+
 // PendingActions lists a session's pending actions.
 func (s *Store) PendingActions(ctx context.Context, sessionID string) ([]Action, error) {
 	return s.queryActions(ctx, `SELECT `+actionCols+` FROM agent_actions WHERE session_id = ? AND status = ? ORDER BY created_at_ms ASC`, sessionID, statusPending)
@@ -949,7 +999,7 @@ func (s *Store) PendingActions(ctx context.Context, sessionID string) ([]Action,
 
 // PendingActionsForUser lists every pending action of a user's employees.
 func (s *Store) PendingActionsForUser(ctx context.Context, orgID, userID string) ([]Action, error) {
-	return s.queryActions(ctx, `SELECT a.id, a.session_id, a.run_id, a.kind, a.tool_call_id, a.tool_name, a.args_json, a.reason, a.preview_json, a.tainted, a.status, a.created_at_ms
+	return s.queryActions(ctx, `SELECT a.id, a.session_id, a.run_id, a.kind, a.tool_call_id, a.tool_name, a.args_json, a.reason, a.preview_json, a.tainted, a.precondition_hash, a.feedback, a.patched, a.status, a.created_at_ms
 		FROM agent_actions a JOIN agent_sessions s ON s.session_id = a.session_id
 		WHERE s.org_id = ? AND s.user_id = ? AND a.status = ? ORDER BY a.created_at_ms ASC`, orgID, userID, statusPending)
 }
