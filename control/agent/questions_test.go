@@ -71,6 +71,12 @@ func TestAskUserQuestionRoundTrip(t *testing.T) {
 	if err := CheckAnswers(qs, map[string]string{"plan": "A", "day": "2026-12-15", "x": "?"}); err == nil {
 		t.Fatal("an unknown question id passed")
 	}
+	if err := CheckAnswers(qs, nil); err != nil {
+		t.Fatalf("skipping is allowed: %v", err)
+	}
+	if text := answersText(a, nil, "不用问我"); !strings.Contains(text, "跳过") || !strings.Contains(text, "不用问我") {
+		t.Fatalf("skip text %q", text)
+	}
 	if _, err := h.rt.RespondAction(context.Background(), a.ActionID, Decision{Allow: true, Via: api.ViaDesktop,
 		Answers: map[string]string{"day": "2026-12-15", "plan": "A、B"}, Feedback: "越快越好"}); err != nil {
 		t.Fatal(err)

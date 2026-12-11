@@ -124,8 +124,12 @@ func QuestionsOf(a Action) []api.QuestionSpec {
 }
 
 // CheckAnswers checks answers against the questions: every key is a question
-// id and every required question has a non-empty answer.
+// id and every required question has a non-empty answer. No answers at all
+// means the user skipped the question, which is allowed.
 func CheckAnswers(qs []api.QuestionSpec, answers map[string]string) error {
+	if len(answers) == 0 {
+		return nil
+	}
 	known := map[string]bool{}
 	for _, q := range qs {
 		known[q.ID] = true
@@ -144,6 +148,13 @@ func CheckAnswers(qs []api.QuestionSpec, answers map[string]string) error {
 // answersText tells the employee the answers, in the order of the questions.
 func answersText(a Action, answers map[string]string, feedback string) string {
 	var b strings.Builder
+	if len(answers) == 0 {
+		b.WriteString("用户跳过了你的问题（" + a.ActionID + "），没有作答。")
+		if strings.TrimSpace(feedback) != "" {
+			b.WriteString("\n用户说明：" + feedback)
+		}
+		return b.String()
+	}
 	b.WriteString("用户回答了你的问题（" + a.ActionID + "）：")
 	qs := QuestionsOf(a)
 	done := map[string]bool{}
