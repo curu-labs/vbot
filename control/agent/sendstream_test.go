@@ -152,3 +152,13 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestRecipientFirst(t *testing.T) {
+	got := string(recipientFirst(json.RawMessage(`{"text":"hi \"x\"","to":"user","attachments":[1]}`)))
+	if got != `{"to":"user","attachments":[1],"text":"hi \"x\""}` {
+		t.Fatalf("got %s", got)
+	}
+	if got := string(recipientFirst(json.RawMessage(`{"text":"no recipient"}`))); got != `{"text":"no recipient"}` {
+		t.Fatalf("without to: %s", got)
+	}
+}

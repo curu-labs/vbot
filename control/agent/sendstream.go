@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/json"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -68,6 +71,35 @@ func (s *sendStreamer) messageID(index int) string {
 		return dr.messageID
 	}
 	return ""
+}
+
+// recipientFirst rewrites past send arguments with "to" first. The model
+// copies the key order of its earlier calls, and a send streams only once its
+// recipient is known, so history must not teach it to write the text first.
+func recipientFirst(input json.RawMessage) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(input, &fields) != nil || fields["to"] == nil {
+		return input
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		if k != "to" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b bytes.Buffer
+	b.WriteString(`{"to":`)
+	b.Write(fields["to"])
+	for _, k := range keys {
+		kj, _ := json.Marshal(k)
+		b.WriteByte(',')
+		b.Write(kj)
+		b.WriteByte(':')
+		b.Write(fields[k])
+	}
+	b.WriteByte('}')
+	return b.Bytes()
 }
 
 // toUser reports whether a send recipient means the user.

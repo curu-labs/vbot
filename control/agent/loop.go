@@ -265,6 +265,11 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 	}
 	msgs := make([]llm.Message, 0, len(entries))
 	for _, e := range entries {
+		for i, b := range e.Blocks {
+			if b.Type == "tool_use" && b.ToolName == ToolSend {
+				e.Blocks[i].Input = recipientFirst(b.Input)
+			}
+		}
 		msgs = append(msgs, llm.Message{Role: e.Role, Blocks: e.Blocks})
 	}
 	tools := r.toolSpecs(st)

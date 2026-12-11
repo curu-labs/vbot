@@ -4,6 +4,7 @@ package llm
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -282,20 +283,29 @@ func eachEvent(r io.Reader, fn func(data []byte)) error {
 }
 
 func schemaOf(raw json.RawMessage) any {
-	var v any
-	if json.Unmarshal(raw, &v) != nil || v == nil {
-		return map[string]any{"type": "object"}
+	if obj, ok := rawObject(raw); ok {
+		return obj
 	}
-	return v
+	return map[string]any{"type": "object"}
 }
 
-// objectOf decodes tool input, defaulting to an empty object.
+// objectOf passes tool input on, defaulting to an empty object.
 func objectOf(raw json.RawMessage) any {
-	var v any
-	if json.Unmarshal(raw, &v) != nil || v == nil {
-		return map[string]any{}
+	if obj, ok := rawObject(raw); ok {
+		return obj
 	}
-	return v
+	return map[string]any{}
+}
+
+// rawObject returns raw unchanged when it is a JSON object. Decoding it into a
+// map would sort its keys: a schema's property order is what the model follows
+// when it writes arguments, and send streams only once "to" precedes "text".
+func rawObject(raw json.RawMessage) (json.RawMessage, bool) {
+	var buf bytes.Buffer
+	if json.Compact(&buf, raw) != nil || buf.Len() == 0 || buf.Bytes()[0] != '{' {
+		return nil, false
+	}
+	return json.RawMessage(buf.Bytes()), true
 }
 
 func argsOrEmpty(s string) json.RawMessage {

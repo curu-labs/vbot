@@ -27,7 +27,7 @@ func schema(s string) json.RawMessage { return json.RawMessage(s) }
 
 func builtinSpecs() []llm.ToolSpec {
 	return []llm.ToolSpec{
-		{Name: ToolSend, Description: "对某人说话：发消息给用户（to=\"user\"）或同事（to=同事名字）。这是唯一能让别人看到你说话的方式。",
+		{Name: ToolSend, Description: "对某人说话：发消息给用户（to=\"user\"）或同事（to=同事名字）。这是唯一能让别人看到你说话的方式。参数先写 to 再写 text：发给用户的正文会边写边显示给用户。",
 			InputSchema: schema(`{"type":"object","properties":{"to":{"type":"string","description":"\"user\" 或同事的名字"},"text":{"type":"string"}},"required":["to","text"],"additionalProperties":false}`)},
 		{Name: ToolRemindMe, Description: "给自己定一个提醒：到时间后提醒内容会作为一条消息进入你的收件箱。用于跟进承诺、超时检查和例行事务。at 与 after_minutes 二选一。",
 			InputSchema: schema(`{"type":"object","properties":{"at":{"type":"string","description":"本地时间 YYYY-MM-DD HH:MM 或 RFC3339"},"after_minutes":{"type":"integer","minimum":1},"note":{"type":"string","description":"到时要提醒自己的事"},"promise_to":{"type":"string","description":"这是对谁的承诺（如 \"user\"），用于守信跟进"}},"required":["note"],"additionalProperties":false}`)},

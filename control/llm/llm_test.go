@@ -251,3 +251,24 @@ func TestScriptedProvider(t *testing.T) {
 		t.Fatalf("%v %v %v", r1, r2, got)
 	}
 }
+
+// The tool schema reaches the model with its property order intact: the
+// model writes arguments in that order, and send streams only once "to"
+// precedes "text".
+func TestToolSchemaKeepsPropertyOrder(t *testing.T) {
+	var raw []byte
+	p := NewOpenAI("http://gw", "k")
+	p.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		raw, _ = io.ReadAll(r.Body)
+		body := sse(`{"choices":[{"finish_reason":"stop","delta":{"content":"x"}}]}`)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	schema := `{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}},"required":["to","text"]}`
+	if _, err := p.StreamTurn(context.Background(), StreamRequest{Model: "m", Messages: req.Messages,
+		Tools: []ToolSpec{{Name: "send", InputSchema: json.RawMessage(schema)}}}, StreamCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"properties":{"to":{"type":"string"},"text":{"type":"string"}}`) {
+		t.Fatalf("schema reordered: %s", raw)
+	}
+}
