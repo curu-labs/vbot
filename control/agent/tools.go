@@ -335,8 +335,8 @@ func (r *Runtime) toolSend(ctx context.Context, st *runState, c Call) Result {
 		return errResult("text 不能为空。")
 	}
 	id := st.sess.SessionID
-	if to == "" || to == recipientUser || to == defaultUserDisplay {
-		msg, err := r.store.AppendMessage(ctx, ChatMessage{SessionID: id, Direction: "out", Peer: recipientUser, Text: text})
+	if toUser(to) {
+		msg, err := r.store.AppendMessage(ctx, ChatMessage{ID: c.MessageID, SessionID: id, Direction: "out", Peer: recipientUser, Text: text})
 		if err != nil {
 			return errResult("发送失败：%v", err)
 		}

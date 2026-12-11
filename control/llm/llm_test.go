@@ -64,8 +64,10 @@ func TestAnthropicStream(t *testing.T) {
 	p.BearerAuth = true
 	p.Client = server(200, nil, body, &seen, &sent)
 	var deltas, thoughts []string
+	var inputs []ToolInputDelta
 	res, err := p.StreamTurn(context.Background(), StreamRequest{Model: "m", SystemPrompt: "sys", Messages: req.Messages, MaxTokens: 99},
-		StreamCallbacks{OnTextDelta: func(d string) { deltas = append(deltas, d) }, OnThinkingDelta: func(d string) { thoughts = append(thoughts, d) }})
+		StreamCallbacks{OnTextDelta: func(d string) { deltas = append(deltas, d) }, OnThinkingDelta: func(d string) { thoughts = append(thoughts, d) },
+			OnToolInputDelta: func(d ToolInputDelta) { inputs = append(inputs, d) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +76,10 @@ func TestAnthropicStream(t *testing.T) {
 	}
 	if len(res.ToolCalls) != 2 || res.ToolCalls[0].Name != "Read" || string(res.ToolCalls[0].Arguments) != `{"file_path":"a.go"}` || string(res.ToolCalls[1].Arguments) != "{}" {
 		t.Fatalf("tool calls: %+v", res.ToolCalls)
+	}
+	if res.ToolCalls[0].Index != 2 || res.ToolCalls[1].Index != 3 || len(inputs) != 2 ||
+		inputs[0] != (ToolInputDelta{Index: 2, ID: "t1", Name: "Read", Delta: `{"file_path":`}) || inputs[1].Delta != `"a.go"}` {
+		t.Fatalf("tool input deltas: %+v %+v", inputs, res.ToolCalls)
 	}
 	if res.Usage != (Usage{InputTokens: 120, CacheReadTokens: 100, OutputTokens: 7}) || res.StopReason != "tool_use" {
 		t.Fatalf("usage/stop: %+v %q", res.Usage, res.StopReason)
@@ -121,12 +127,18 @@ func TestOpenAIStream(t *testing.T) {
 	var sent map[string]any
 	p := NewOpenAI("", "k")
 	p.Client = server(200, nil, body, &seen, &sent)
-	res, err := p.StreamTurn(context.Background(), StreamRequest{Model: "m", SystemPrompt: "sys", Messages: req.Messages}, StreamCallbacks{})
+	var inputs []ToolInputDelta
+	res, err := p.StreamTurn(context.Background(), StreamRequest{Model: "m", SystemPrompt: "sys", Messages: req.Messages},
+		StreamCallbacks{OnToolInputDelta: func(d ToolInputDelta) { inputs = append(inputs, d) }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Text != "ok" || res.Thinking != "think" || len(res.ToolCalls) != 1 || res.ToolCalls[0].Name != "Read" || string(res.ToolCalls[0].Arguments) != `{"a":1}` {
 		t.Fatalf("result: %+v", res)
+	}
+	if len(inputs) != 2 || inputs[0] != (ToolInputDelta{Index: 0, ID: "c1", Name: "Re", Delta: `{"a":`}) ||
+		inputs[1] != (ToolInputDelta{Index: 0, ID: "c1", Name: "Read", Delta: "1}"}) {
+		t.Fatalf("tool input deltas: %+v", inputs)
 	}
 	if res.Usage != (Usage{InputTokens: 50, CacheReadTokens: 30, OutputTokens: 5}) {
 		t.Fatalf("usage: %+v", res.Usage)

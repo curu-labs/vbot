@@ -53,6 +53,17 @@ type ToolCall struct {
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+	// Index is the call's position in the provider stream; it matches the
+	// Index of its ToolInputDelta callbacks.
+	Index int `json:"-"`
+}
+
+// ToolInputDelta is a piece of a tool call's JSON arguments as it streams.
+// ID and Name are what is known of the call so far.
+type ToolInputDelta struct {
+	Index    int
+	ID, Name string
+	Delta    string
 }
 
 // Usage of one call. InputTokens is the whole prompt, its cached part included.
@@ -74,6 +85,8 @@ type StreamRequest struct {
 type StreamCallbacks struct {
 	OnTextDelta     func(delta string)
 	OnThinkingDelta func(delta string)
+	// OnToolInputDelta receives tool call arguments as they stream.
+	OnToolInputDelta func(d ToolInputDelta)
 }
 
 type StreamResult struct {

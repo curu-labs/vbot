@@ -64,6 +64,7 @@ func (p *OpenAI) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCal
 		OutputTokens int `json:"output_tokens"`
 	}
 	type pending struct {
+		index    int
 		id, name string
 		args     strings.Builder
 	}
@@ -124,7 +125,7 @@ func (p *OpenAI) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCal
 			for _, tc := range ch.Delta.ToolCalls {
 				c := byIndex[tc.Index]
 				if c == nil {
-					c = &pending{}
+					c = &pending{index: tc.Index}
 					byIndex[tc.Index] = c
 					calls = append(calls, c)
 				}
@@ -133,6 +134,9 @@ func (p *OpenAI) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCal
 				}
 				c.name += tc.Function.Name
 				c.args.WriteString(tc.Function.Arguments)
+				if cb.OnToolInputDelta != nil && tc.Function.Arguments != "" {
+					cb.OnToolInputDelta(ToolInputDelta{Index: tc.Index, ID: c.id, Name: c.name, Delta: tc.Function.Arguments})
+				}
 			}
 			if ch.FinishReason != "" {
 				out.StopReason = ch.FinishReason
@@ -146,7 +150,7 @@ func (p *OpenAI) StreamTurn(ctx context.Context, req StreamRequest, cb StreamCal
 		return StreamResult{}, ErrIncomplete
 	}
 	for _, c := range calls {
-		out.ToolCalls = append(out.ToolCalls, ToolCall{ID: c.id, Name: c.name, Arguments: argsOrEmpty(c.args.String())})
+		out.ToolCalls = append(out.ToolCalls, ToolCall{ID: c.id, Name: c.name, Arguments: argsOrEmpty(c.args.String()), Index: c.index})
 	}
 	out.Text, out.Thinking = text.String(), thinking.String()
 	return out, nil

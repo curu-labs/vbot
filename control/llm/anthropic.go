@@ -136,11 +136,14 @@ func (p *Anthropic) StreamTurn(ctx context.Context, req StreamRequest, cb Stream
 			case "input_json_delta":
 				if c := calls[ev.Index]; c != nil {
 					c.args.WriteString(ev.Delta.PartialJSON)
+					if cb.OnToolInputDelta != nil && ev.Delta.PartialJSON != "" {
+						cb.OnToolInputDelta(ToolInputDelta{Index: ev.Index, ID: c.id, Name: c.name, Delta: ev.Delta.PartialJSON})
+					}
 				}
 			}
 		case "content_block_stop":
 			if c := calls[ev.Index]; c != nil {
-				out.ToolCalls = append(out.ToolCalls, ToolCall{ID: c.id, Name: c.name, Arguments: argsOrEmpty(c.args.String())})
+				out.ToolCalls = append(out.ToolCalls, ToolCall{ID: c.id, Name: c.name, Arguments: argsOrEmpty(c.args.String()), Index: ev.Index})
 				delete(calls, ev.Index)
 			}
 		case "message_delta":

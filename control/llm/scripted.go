@@ -41,5 +41,23 @@ func (s *ScriptedProvider) StreamTurn(_ context.Context, req StreamRequest, cb S
 	if res.Text != "" && cb.OnTextDelta != nil {
 		cb.OnTextDelta(res.Text)
 	}
+	// Stream each call's arguments in small byte chunks, which may split a
+	// UTF-8 character or an escape, as a real provider's deltas may split
+	// JSON anywhere.
+	for i := range res.ToolCalls {
+		tc := &res.ToolCalls[i]
+		tc.Index = i
+		if cb.OnToolInputDelta == nil {
+			continue
+		}
+		args := string(tc.Arguments)
+		for len(args) > 0 {
+			n := min(scriptedChunk, len(args))
+			cb.OnToolInputDelta(ToolInputDelta{Index: i, ID: tc.ID, Name: tc.Name, Delta: args[:n]})
+			args = args[n:]
+		}
+	}
 	return res, nil
 }
+
+const scriptedChunk = 5

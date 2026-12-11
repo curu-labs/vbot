@@ -983,6 +983,14 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID, runID, kind string, 
 	return evt, err
 }
 
+// TurnStartSeq is the seq of the turn_started event of runID, or 0.
+func (s *Store) TurnStartSeq(ctx context.Context, sessionID, runID string) uint64 {
+	var seq int64
+	_ = s.db.QueryRowContext(ctx, s.rebind(`SELECT COALESCE(MIN(seq), 0) FROM agent_events WHERE session_id = ? AND run_id = ? AND kind = ?`),
+		sessionID, runID, api.EventTurnStarted).Scan(&seq)
+	return uint64(seq)
+}
+
 // ListEventsSince merges persisted events with the bus's recent ones.
 func (s *Store) ListEventsSince(ctx context.Context, sessionID string, afterSeq uint64) ([]protocol.SessionEventParams, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT run_id, seq, created_at_ms, kind, payload_json FROM agent_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC`), sessionID, int64(afterSeq))

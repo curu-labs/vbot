@@ -1,6 +1,6 @@
 # VBot 客户端 API 与事件流契约（契约 C2）
 
-- **版本**：`v2.0.1`（2026-12-11 锁定 v2.0.0；v2.0.1 补丁：补全 `session.stream` 返回所用的 `StreamEntryView` / `ContentBlockView` 定义，线上形状不变）
+- **版本**：`v2.0.1`（2026-12-11 锁定 v2.0.0；v2.0.1 补丁：补全 `session.stream` 返回所用的 `StreamEntryView` / `ContentBlockView` 定义，并写明 `message_delta` 草稿在轮次结束未收口时丢弃；线上形状不变）
 - **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
 - **服务端实现**：`vbot-controld`（Go）
 - **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，生成或对齐 TS 类型并跑 `golden_vectors.json` 校验）
@@ -316,13 +316,13 @@ export interface DeviceView {
 
 | `kind` | 持久化 | 主视图消费方 | `payload` 契约 |
 | :--- | :---: | :--- | :--- |
-| `message_delta` | 瞬态（仅总线） | 主聊天框（流式气泡） | `{ message_id: string, delta: string }` —— 模型正在调用 `send(to="user")` 时流式解析出的正文增量 |
+| `message_delta` | 瞬态（仅总线） | 主聊天框（流式气泡） | `{ message_id: string, delta: string }` —— 模型正在调用 `send(to="user")` 时流式解析出的正文增量；同一 `message_id` 的增量按到达顺序拼接为草稿。若该轮结束（`turn_completed` / `turn_failed` / `turn_cancelled`）仍未收到同 id 的 `message`（如发送失败），客户端丢弃该草稿 |
 | `message` | 持久 | 主聊天框（收口/新增气泡） | `{ id: string, inbox_id?: string, direction: "in" \| "out", peer: string, peer_name?: string, text: string, attachments?: AttachmentView[], created_at_ms: number }` —— `direction="out"` 且 `peer="user"` 时，`id` 与前置 `message_delta.message_id` 相同，客户端据此将流式草稿收口为正式气泡 |
 | `activity` | 瞬态（仅总线） | 底部一行状态条 | `{ turn_id: string, step?: string, phase: "working" \| "waiting_approval" \| "waiting_question" \| "waiting_takeover" \| "idle" }` |
 | `turn_started` | 持久 | 会话运行态 | `{ turn_id: string }` |
 | `turn_completed` | 持久 | 会话运行态 & 用量 | `{ turn_id: string, spoke: boolean, usage?: { input_tokens: number, output_tokens: number, cache_read_tokens?: number } }` |
 | `turn_cancelled` | 持久 | 会话运行态 | `{ turn_id: string, reason: string }` |
-| `turn_failed` | 持久 | 错误提示条 | `{ turn_id: string, code?: string, error: string, retry_after_ms?: number }` |
+| `turn_failed` | 持久 | 错误提示条 | `{ turn_id: string, code?: string, error: string, retry_after_ms?: number }` —— `retry_after_ms` 为服务端自动续跑前的退避；`code="retry_exhausted"` 表示连续失败已停止自动重试，用户发新消息即重新开始 |
 | `approval_requested` | 持久 | 审批卡 & 待办箱 | `PendingActionView`（`kind: "approval"`） |
 | `approval_resolved` | 持久 | 审批卡 & 待办箱 | `{ action_id: string, tool_call_id: string, decision: string, via: "desktop" \| "feishu" \| "system" }` |
 | `question_requested` | 持久 | 提问卡（含日期组件）& 待办箱 | `{ action_id: string, kind: "question", tool_call_id: string, questions: QuestionSpec[], created_at_ms: number }` |

@@ -77,11 +77,14 @@ func (cp *ControlPlane) sessionHistory(ctx context.Context, s agent.Session) (ap
 }
 
 // inflight rebuilds the running turn's activity line and the message being
-// streamed, from the events of that turn still on the bus.
+// streamed, from the events of that turn still on the bus. Every streamed
+// delta takes a seq, so it reads from the turn's start, not a fixed window.
 func (cp *ControlPlane) inflight(ctx context.Context, sessionID, turnID string, lastSeq uint64) *api.Inflight {
 	in := &api.Inflight{TurnID: turnID}
 	from := uint64(0)
-	if lastSeq > 500 {
+	if start := cp.Agent.Store().TurnStartSeq(ctx, sessionID, turnID); start > 0 {
+		from = start - 1
+	} else if lastSeq > 500 {
 		from = lastSeq - 500
 	}
 	evs, err := cp.Agent.Store().ListEventsSince(ctx, sessionID, from)

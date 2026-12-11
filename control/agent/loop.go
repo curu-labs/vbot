@@ -269,6 +269,9 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 	}
 	tools := r.toolSpecs(st)
 	id, runID := st.sess.SessionID, st.runID
+	sends := newSendStreamer(func(messageID, delta string) {
+		r.emit(id, runID, api.EventMessageDelta, api.MessageDelta{MessageID: messageID, Delta: delta})
+	})
 	res, err := r.stream(ctx, st, llm.StreamRequest{
 		Model:        st.emp.Model,
 		SystemPrompt: r.systemPrompt(st),
@@ -282,6 +285,7 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 		OnThinkingDelta: func(d string) {
 			r.emit(id, runID, api.EventThinkingDelta, api.ThinkingDelta{Delta: d})
 		},
+		OnToolInputDelta: sends.onDelta,
 	})
 	if err != nil {
 		return false, err
@@ -291,9 +295,13 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 	if strings.TrimSpace(res.Text) != "" {
 		blocks = append(blocks, llm.ContentBlock{Type: "text", Text: res.Text})
 	}
+	streamed := map[string]string{} // tool call id → message id of a streamed send
 	for _, tc := range res.ToolCalls {
 		if tc.ID == "" {
 			tc.ID = newID("call_")
+		}
+		if mid := sends.messageID(tc.Index); mid != "" && tc.Name == ToolSend {
+			streamed[tc.ID] = mid
 		}
 		blocks = append(blocks, llm.ContentBlock{Type: "tool_use", ToolCallID: tc.ID, ToolName: tc.Name, Input: tc.Arguments})
 	}
@@ -309,7 +317,7 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 	var calls []Call
 	for _, b := range blocks {
 		if b.Type == "tool_use" {
-			calls = append(calls, Call{Session: st.sess, RunID: runID, ID: b.ToolCallID, Name: b.ToolName, Args: b.Input})
+			calls = append(calls, Call{Session: st.sess, RunID: runID, ID: b.ToolCallID, Name: b.ToolName, Args: b.Input, MessageID: streamed[b.ToolCallID]})
 		}
 	}
 	if len(calls) == 0 {

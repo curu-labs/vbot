@@ -184,6 +184,9 @@ type Call struct {
 	ID      string
 	Name    string
 	Args    json.RawMessage
+	// MessageID is the id a streamed send to the user was shown under; the
+	// final message must reuse it.
+	MessageID string
 }
 
 // Preflight is a service tool's own view of a call before the gate.
