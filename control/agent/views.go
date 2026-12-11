@@ -83,7 +83,13 @@ func (t Task) View() api.BackgroundTaskView {
 }
 
 func (e Entry) View() api.StreamEntryView {
-	blocks, _ := json.Marshal(e.Blocks)
+	blocks := make([]api.ContentBlockView, 0, len(e.Blocks))
+	for _, b := range e.Blocks {
+		blocks = append(blocks, api.ContentBlockView{
+			Type: b.Type, Text: b.Text, ToolCallID: b.ToolCallID, ToolName: b.ToolName,
+			Input: b.Input, Content: b.Content, IsError: b.IsError,
+		})
+	}
 	return api.StreamEntryView{
 		Seq: e.Seq, TurnID: e.RunID, Role: string(e.Role), Kind: e.Kind, Blocks: blocks,
 		Thinking: e.Thinking, CreatedAtMs: e.CreatedAtMs,

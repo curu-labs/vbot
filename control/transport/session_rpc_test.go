@@ -140,7 +140,11 @@ func TestSessionRPC_TurnSubmitIdempotentAndChatView(t *testing.T) {
 	}
 	found := false
 	for _, e := range stream.Entries {
-		if e.Kind == "inbox" && strings.Contains(string(e.Blocks), "整理一下周报") && strings.Contains(string(e.Blocks), "report.xlsx") {
+		var text strings.Builder
+		for _, b := range e.Blocks {
+			text.WriteString(b.Text)
+		}
+		if e.Kind == "inbox" && strings.Contains(text.String(), "整理一下周报") && strings.Contains(text.String(), "report.xlsx") {
 			found = true
 		}
 	}

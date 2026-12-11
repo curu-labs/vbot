@@ -1,6 +1,6 @@
 # VBot 客户端 API 与事件流契约（契约 C2）
 
-- **版本**：`v2.0.0`（2026-12-11 锁定）
+- **版本**：`v2.0.1`（2026-12-11 锁定 v2.0.0；v2.0.1 补丁：补全 `session.stream` 返回所用的 `StreamEntryView` / `ContentBlockView` 定义，线上形状不变）
 - **唯一权威源**：`vbot-controld/api/`（对应 [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §1.3 C2 与 [`docs/design/digital-employee.md`](../docs/design/digital-employee.md) §7）
 - **服务端实现**：`vbot-controld`（Go）
 - **客户端消费**：`vbot-app`（TypeScript / React 19 工作台，生成或对齐 TS 类型并跑 `golden_vectors.json` 校验）
@@ -245,6 +245,33 @@ export interface SessionHistoryResult {
       text: string;
     };
   };
+}
+
+// session.stream：展开视图的完整消息流（模型可见条目），按 seq 升序。
+export interface ContentBlockView {
+  type: 'text' | 'tool_use' | 'tool_result';
+  text?: string;          // type = text
+  tool_call_id?: string;  // type = tool_use | tool_result
+  tool_name?: string;     // type = tool_use
+  input?: unknown;        // type = tool_use：工具入参（JSON）
+  content?: string;       // type = tool_result：工具结果正文
+  is_error?: boolean;     // type = tool_result
+}
+
+export interface StreamEntryView {
+  seq: number;
+  turn_id?: string;
+  role: 'user' | 'assistant' | 'system';
+  kind: 'inbox' | 'assistant' | 'tool_result' | 'system';
+  blocks: ContentBlockView[];
+  thinking?: string;      // 模型私密思考，仅展开视图展示
+  created_at_ms: number;
+}
+
+export interface SessionStreamResult {
+  entries: StreamEntryView[];
+  tasks: BackgroundTaskView[];
+  window_start_seq: number;  // 当前上下文窗口起点；seq 更小的条目已被压缩出窗口
 }
 ```
 

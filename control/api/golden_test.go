@@ -93,6 +93,7 @@ func TestGoldenRPCs(t *testing.T) {
 	responses := map[string]any{
 		"turn_submit_response":      &TurnSubmitResult{},
 		"session_history_response":  &SessionHistoryResult{},
+		"session_stream_response":   &SessionStreamResult{},
 		"device_set_grant_response": &DeviceSetGrantResult{},
 	}
 	for name, raw := range g.RPCExamples {

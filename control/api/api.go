@@ -7,7 +7,7 @@ package api
 import "encoding/json"
 
 // Version of the C2 contract implemented by this server.
-const Version = "2.0.0"
+const Version = "2.0.1"
 
 // ── Session events (C2 §4) ──────────────────────────────────────────────────
 
@@ -426,17 +426,29 @@ type SessionHistoryResult struct {
 	Inflight       *Inflight            `json:"inflight,omitempty"`
 }
 
+// ContentBlockView is one content block of a stream entry: text, a tool_use
+// (tool_call_id, tool_name, input) or a tool_result (tool_call_id, content,
+// is_error).
+type ContentBlockView struct {
+	Type       string          `json:"type"` // text | tool_use | tool_result
+	Text       string          `json:"text,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	ToolName   string          `json:"tool_name,omitempty"`
+	Input      json.RawMessage `json:"input,omitempty"`
+	Content    string          `json:"content,omitempty"`
+	IsError    bool            `json:"is_error,omitempty"`
+}
+
 // StreamEntryView is one model-visible entry of the full stream, returned by
-// session.stream for the expanded view. Blocks keep the model's content blocks
-// (text, tool_use, tool_result).
+// session.stream for the expanded view.
 type StreamEntryView struct {
-	Seq         int64           `json:"seq"`
-	TurnID      string          `json:"turn_id,omitempty"`
-	Role        string          `json:"role"`
-	Kind        string          `json:"kind"` // inbox | assistant | tool_result | system
-	Blocks      json.RawMessage `json:"blocks"`
-	Thinking    string          `json:"thinking,omitempty"`
-	CreatedAtMs int64           `json:"created_at_ms"`
+	Seq         int64              `json:"seq"`
+	TurnID      string             `json:"turn_id,omitempty"`
+	Role        string             `json:"role"` // user | assistant | system
+	Kind        string             `json:"kind"` // inbox | assistant | tool_result | system
+	Blocks      []ContentBlockView `json:"blocks"`
+	Thinking    string             `json:"thinking,omitempty"`
+	CreatedAtMs int64              `json:"created_at_ms"`
 }
 
 type SessionStreamResult struct {

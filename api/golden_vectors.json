@@ -1,6 +1,6 @@
 {
   "contract": "vbot-client-api-c2",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "rpc_examples": {
     "turn_submit_request": {
       "jsonrpc": "2.0",
@@ -97,6 +97,77 @@
         "notes": "## 在做\n- 汇总 12-11 值班巡检结果\n\n## 答应了谁什么\n- 答应用户下周一提醒复盘\n\n## 在等什么\n- 等用户确认具体提醒时间（act_q_01）\n\n## 下一步\n- 收到时间后调整提醒并归档报告",
         "notes_version": 4,
         "tasks": []
+      }
+    },
+    "session_stream_response": {
+      "jsonrpc": "2.0",
+      "id": "rpc_stream_01",
+      "result": {
+        "entries": [
+          {
+            "seq": 41,
+            "turn_id": "turn_0193b8a0",
+            "role": "user",
+            "kind": "inbox",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "[message from user 张三] 帮我检查今天的值班巡检结果，下周一前提醒我复盘。"
+              }
+            ],
+            "created_at_ms": 1765435200000
+          },
+          {
+            "seq": 42,
+            "turn_id": "turn_0193b8a0",
+            "role": "assistant",
+            "kind": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "先读取今天的巡检报告。"
+              },
+              {
+                "type": "tool_use",
+                "tool_call_id": "call_read_01",
+                "tool_name": "read_file",
+                "input": {
+                  "path": "patrol/2026-12-11.log"
+                }
+              }
+            ],
+            "thinking": "用户要今天的巡检结果，先看日志再汇总。",
+            "created_at_ms": 1765435201500
+          },
+          {
+            "seq": 43,
+            "turn_id": "turn_0193b8a0",
+            "role": "user",
+            "kind": "tool_result",
+            "blocks": [
+              {
+                "type": "tool_result",
+                "tool_call_id": "call_read_01",
+                "content": "open: no such file",
+                "is_error": true
+              }
+            ],
+            "created_at_ms": 1765435202100
+          }
+        ],
+        "tasks": [
+          {
+            "handle": "task_01",
+            "session_id": "sess_chief_01",
+            "kind": "runner_tool",
+            "title": "导出巡检报表",
+            "status": "done",
+            "result": "exported 3 sheets",
+            "started_at_ms": 1765435203000,
+            "ended_at_ms": 1765435209000
+          }
+        ],
+        "window_start_seq": 12
       }
     },
     "device_set_grant_request": {
