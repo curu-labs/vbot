@@ -41,4 +41,4 @@ git diff --check
 
 ## License
 
-By contributing to VBot, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing to VBot, you agree that your contributions will be licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
