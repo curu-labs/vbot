@@ -208,9 +208,11 @@ func TestPatchedApprovalPassesTheGateAgain(t *testing.T) {
 func TestTaintedApprovalResultStaysTainted(t *testing.T) {
 	h := newHarness(t, Config{}, toolStep(call("post", `{}`)), textStep("等"), textStep("好"))
 	h.host.tools = []Tool{{
-		Spec:    llm.ToolSpec{Name: "post"},
-		Prepare: func(context.Context, Call) (Preflight, error) { return Preflight{Effect: protocol.EffectExternal, Reason: "发布"}, nil },
-		Run:     func(context.Context, Call) (Result, error) { return Result{Output: "posted"}, nil },
+		Spec: llm.ToolSpec{Name: "post"},
+		Prepare: func(context.Context, Call) (Preflight, error) {
+			return Preflight{Effect: protocol.EffectExternal, Reason: "发布"}, nil
+		},
+		Run: func(context.Context, Call) (Result, error) { return Result{Output: "posted"}, nil },
 	}}
 	h.rt.Deliver(context.Background(), InboxItem{SessionID: h.sess.SessionID, Sender: "system", Kind: KindSystem, Text: "发", Taint: true})
 	h.waitRuns(1)
