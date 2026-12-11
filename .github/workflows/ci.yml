@@ -30,18 +30,13 @@ jobs:
           go-version-file: vbot-controld/go.mod
           cache-dependency-path: vbot-controld/go.sum
 
-      # Build vcoder-runner from exactly the agent-core version pinned in go.mod, so the
-      # e2e tests always exercise the Go brain and the Rust executor from the same release.
-      - name: Resolve agent-core version
-        id: core
-        working-directory: vbot-controld
-        run: echo "ref=$(go list -m -f '{{.Version}}' github.com/curu-labs/agent-core)" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout agent-core ${{ steps.core.outputs.ref }}
+      # vcoder-runner (the Rust executor) still lives in agent-core; controld no longer
+      # links agent-core, so the runner release used by the e2e tests is pinned here.
+      - name: Checkout agent-core (vcoder-runner)
         uses: actions/checkout@v4
         with:
           repository: curu-labs/agent-core
-          ref: ${{ steps.core.outputs.ref }}
+          ref: v0.3.2
           path: agent-core
 
       - uses: dtolnay/rust-toolchain@stable
