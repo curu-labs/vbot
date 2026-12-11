@@ -357,6 +357,18 @@ func TestSessionHistoryConsistentRecoveryBoundaryAndDedupedSubscribe(t *testing.
 	}
 }
 
+// waitRunnerPublished waits until the hub has published a registered runner.
+// Hub writes the runner.register response before publishing to h.runners, so
+// callers racing right after register can otherwise observe runner offline.
+func waitRunnerPublished(t *testing.T, hub *runner.Hub, runnerID string) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := hub.WaitForRunner(waitCtx, runnerID); err != nil {
+		t.Fatalf("wait for runner %q to be published: %v", runnerID, err)
+	}
+}
+
 func TestSessionRewindBusyGuardAndSelectiveModes(t *testing.T) {
 	store, err := session.NewMemoryStore(), error(nil)
 	if err != nil {
@@ -418,6 +430,7 @@ func TestSessionRewindBusyGuardAndSelectiveModes(t *testing.T) {
 	}, &regRes); err != nil {
 		t.Fatalf("runner.register failed: %v", err)
 	}
+	waitRunnerPublished(t, hub, "runner-rw")
 
 	meta, err := store.CreateSession(ctx, session.SessionMeta{
 		OrgID:    owner.OrgID,
@@ -697,6 +710,7 @@ func TestSessionRewindHoldsExclusiveLeaseAgainstConcurrentSubmit(t *testing.T) {
 	}, &regRes); err != nil {
 		t.Fatal(err)
 	}
+	waitRunnerPublished(t, hub, "runner-lease")
 
 	meta, _ := store.CreateSession(ctx, session.SessionMeta{OrgID: owner.OrgID, UserID: owner.UserID, RunnerID: "runner-lease"})
 	sid := meta.SessionID

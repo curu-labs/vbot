@@ -1,7 +1,7 @@
 # VBot Controld (`vbot-controld`)
 
 [![CI](https://github.com/curu-labs/vbot-controld/actions/workflows/ci.yml/badge.svg)](https://github.com/curu-labs/vbot-controld/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE)
 
 **100% 纯 Go 实现的无状态多租户 AI 同事办公控制面、持久办公沙箱供给器与云桌面伴生守护。**
 
@@ -51,4 +51,4 @@ VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/.
 - **[`vbot-hub`](https://github.com/curu-labs/vbot-hub)**：声明式岗位包（`bots/`）、技能（`skills/`）与 MCP 应用目录（`mcp/*.json`）
 - **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块
 
-基于 [MIT License](LICENSE) 开源。
+基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅限非商业用途。

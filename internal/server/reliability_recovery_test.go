@@ -138,6 +138,7 @@ func TestBotUpdateRebindsSessionRunnerAndSecurityGuards(t *testing.T) {
 		}, &regOut); err != nil {
 			t.Fatalf("register %s: %v", runnerID, err)
 		}
+		waitRunnerPublished(t, h.cp.Runners, runnerID)
 		return func() { _ = c.Close() }
 	}
 	stopCloud := dialRunner("runner-cloud", protocol.RunnerModeCloudVM)
