@@ -17,8 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/vault"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type UserLLMConfig struct {
@@ -122,7 +124,7 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 	if baseURL != "" {
-		if _, err := ValidateExternalEndpoint(baseURL, s.allowPrivate); err != nil {
+		if _, err := ssrf.ValidateExternalEndpoint(baseURL, s.allowPrivate); err != nil {
 			return UserLLMConfig{}, err
 		}
 	}
@@ -139,7 +141,7 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 				return UserLLMConfig{}, err
 			}
 			cipher = enc
-			mask = MaskSecret(rawKey)
+			mask = vault.MaskSecret(rawKey)
 		}
 	}
 	enabled := cur.Enabled
@@ -186,7 +188,7 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 		if base == "" {
 			base = "https://api.openai.com"
 		}
-		p := llm.NewOpenAICompatibleProvider(base, apiKey)
+		p := llm.NewOpenAI(base, apiKey)
 		p.Client = s.httpClient
 		return p, cfg.DefaultModel
 	}
@@ -194,7 +196,7 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 	if base == "" {
 		base = "https://api.anthropic.com"
 	}
-	p := llm.NewAnthropicProvider(base, apiKey)
+	p := llm.NewAnthropic(base, apiKey)
 	p.Client = s.httpClient
 	return p, cfg.DefaultModel
 }
@@ -243,7 +245,7 @@ func (s *AppStore) ProbeLLMModels(ctx context.Context, caller tenant.Principal, 
 			base = "https://api.openai.com"
 		}
 	}
-	if _, err := ValidateExternalEndpoint(base, s.allowPrivate); err != nil {
+	if _, err := ssrf.ValidateExternalEndpoint(base, s.allowPrivate); err != nil {
 		return nil, err
 	}
 	modelsURL := base

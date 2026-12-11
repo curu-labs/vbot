@@ -19,7 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 // Cursor PKCE Login & Grok Bot Link Importer (`VBOT-8` parity with `bot-lite/control/internal/cursor` + `api/{cursor,grok}.go`):

@@ -18,8 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/vault"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -156,7 +158,7 @@ type ResolvedMcpRoute struct {
 type AppStore struct {
 	db              *sql.DB
 	postgres        bool
-	vault           *Vault
+	vault           *vault.Vault
 	allowPrivate    bool
 	trustedCoderURL string
 	httpClient      *http.Client
@@ -181,19 +183,19 @@ type streamableMcpSession struct {
 	cachedAt  time.Time
 }
 
-func NewAppStore(db *sql.DB, postgres bool, vault *Vault, allowPrivate bool) (*AppStore, error) {
+func NewAppStore(db *sql.DB, postgres bool, v *vault.Vault, allowPrivate bool) (*AppStore, error) {
 	if db == nil {
 		return nil, errors.New("app store requires non-nil *sql.DB")
 	}
-	if vault == nil {
-		vault = NewVault("")
+	if v == nil {
+		v = vault.New("")
 	}
 	s := &AppStore{
 		db:           db,
 		postgres:     postgres,
-		vault:        vault,
+		vault:        v,
 		allowPrivate: allowPrivate,
-		httpClient:   NewSafeHTTPClient(45*time.Second, allowPrivate),
+		httpClient:   ssrf.NewSafeHTTPClient(45*time.Second, allowPrivate),
 		sessions:     make(map[string]*streamableMcpSession),
 	}
 	if err := s.migrate(); err != nil {
@@ -314,7 +316,7 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 		endpoint = s.trustedCoderURL
 	}
 	allowPriv := s.allowPrivate || (kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
-	validURL, err := ValidateExternalEndpoint(endpoint, allowPriv)
+	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, allowPriv)
 	if err != nil {
 		return AppConnection{}, err
 	}
@@ -383,7 +385,7 @@ func (s *AppStore) SaveConnection(ctx context.Context, caller tenant.Principal, 
 				return AppConnection{}, eerr
 			}
 			secretCipher = enc
-			secretMask = MaskSecret(trimmedSecret)
+			secretMask = vault.MaskSecret(trimmedSecret)
 		}
 	}
 
@@ -448,7 +450,7 @@ func (s *AppStore) ProbeConnection(ctx context.Context, in SaveConnectionInput, 
 		return ProbeResult{}, ValidationError{Msg: "请填写实际可用的服务地址（当前为示例占位地址）"}
 	}
 	allowPriv := s.allowPrivate || (kind == ConnKindCoder && s.trustedCoderURL != "" && strings.EqualFold(strings.TrimRight(endpoint, "/"), s.trustedCoderURL))
-	validURL, err := ValidateExternalEndpoint(endpoint, allowPriv)
+	validURL, err := ssrf.ValidateExternalEndpoint(endpoint, allowPriv)
 	if err != nil {
 		return ProbeResult{}, ValidationError{Msg: "服务地址不合法：" + err.Error()}
 	}

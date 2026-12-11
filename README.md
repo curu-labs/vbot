@@ -7,37 +7,39 @@
 
 `vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
-Agent 内核（Agent Loop、模型网关、提示词、审批策略、Runner Hub、会话存储）与 `vcoder-runner` 执行器来自共享库 **[`agent-core`](https://github.com/curu-labs/agent-core)**，本仓通过 `loop.BotHooks` 接入办公业务。
+数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vcoder-runner` 执行器来自 **[`agent-core`](https://github.com/curu-labs/agent-core)**。
 
 ## 目录结构
 
 本仓库为开源纯 Go 项目，按三大服务领域划分顶层包（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
-- **`control/`（Bot 与用户管理）**：账号鉴权与企业 OIDC（`sso`）、Bot 生命周期/记忆/技能/调度/市场（`bot`）、办公提示词与工具解析（`office`）、跨同事防环委派（`delegate`）、飞书渠道（`channel`）、凭据金库与 MCP/BYOK 生态（`ecosystem`）、GitHub/Gitea PR 评审（`gitforge`）、人工接管租约（`takeover`）、`vcoder-cloud` 远端桥接（`vcodercloud`）、SQL/Redis 存储（`storage`）及 HTTP/JSON-RPC 控制面编排（`server`）。
-- **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面反向依赖。
+- **`control/`（Bot 与用户管理）**：HTTP/WS/JSON-RPC 控制面编排（`transport`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC（`identity/sso`）、岗位/记忆/技能/调度/市场（`bot`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 目录/BYOK/本地账号（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
+- **`tenant/`**：租户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
+- **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面依赖。
 - **`sandbox-provider/`（沙箱环境供应商）**：沙箱池契约、多租户配额与休眠唤醒状态机（`package sandboxprovider`），以及三种解耦的计算后端实现：独立宿主机 Docker/Podman 容器供给服务与客户端（`sandbox-provider/docker`）、Kubernetes Pod + 持久 PVC 驱动（`sandbox-provider/kubernetes`）、本地子进程开发驱动（`sandbox-provider/local`）。
 
 ## 二进制入口（`cmd/`）
 
 | 二进制 | 职责 | 部署位置 |
 | :--- | :--- | :--- |
-| [`cmd/controld`](cmd/controld/) | 无状态控制面服务（PostgreSQL/SQLite + Redis Streams）：账号鉴权、办公 Agent Loop、`TurnCheckpoint` 挂起恢复、岗位/记忆/技能、Pending 审批、Cron 调度、飞书与 MCP、轻办公 VM 生命周期控制 | K8s / Docker 控制层（`:8787`） |
+| [`cmd/controld`](cmd/controld/) | 无状态控制面服务（PostgreSQL/SQLite + Redis Streams）：账号鉴权、数字员工循环与收件箱、待批动作、岗位/记忆/技能、Pending 审批、Cron 调度、飞书与 MCP、轻办公 VM 生命周期控制 | K8s / Docker 控制层（`:8787`） |
 | [`cmd/provisionerd`](cmd/provisionerd/) | 独立持久办公机器供给进程（唯一持有宿主机容器控制权）：执行每用户办公机器的 `Create / Start / Stop / Destroy / Status` | 机器宿主机 / 供给节点（`:8795`） |
 | [`cmd/sandboxd`](cmd/sandboxd/) | 沙箱内环境服务守护：承载沙箱容器内的本地应用与桌面管理（当前含 CDP 浏览器 `browser_*`、Xvnc 远程桌面与人工接管回环接口，可按应用子包扩展） | 持久办公 VM 容器内（`127.0.0.1:9330`） |
 
 ## 本地构建与启动
 
-需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 `go.mod` 中 agent-core 版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
+需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 CI（`.github/workflows/ci.yml`）中锁定版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
 
 ```bash
-go build -o bin/controld ./cmd/controld
+# -tags devsso enables the dev login (-dev-sso); release builds refuse it.
+go build -tags devsso -o bin/controld ./cmd/controld
 
 mkdir -p data
 ./bin/controld \
   -addr 127.0.0.1:8787 \
   -db ./data/vbot.sqlite \
   -hub-dir ../vbot-hub \
-  -dev-sso
+  -dev-sso   # anyone can log in as anyone; set VBOT_ADMIN_USERS=dev@localhost for admin
 ```
 
 随后启动 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 桌面工作台连接 `http://127.0.0.1:8787`。
@@ -54,7 +56,7 @@ VCODER_RUNNER_BIN=/absolute/path/to/vcoder-runner go test -count=1 -race ./e2e/.
 ## 关联仓库
 
 - **[`vbot-app`](https://github.com/curu-labs/vbot-app)**：Tauri 2 原生桌面工作台客户端与内嵌本地执行器
-- **[`agent-core`](https://github.com/curu-labs/agent-core)**：共享 Go Agent 内核、Rust `vcoder-runner` 执行器与 `agent-rpc` 协议
+- **[`agent-core`](https://github.com/curu-labs/agent-core)**：Rust `vcoder-runner` 执行器与 `agent-rpc` 协议规范
 - **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**：K8s Coder 云端编程控制面
 - **[`vbot-hub`](https://github.com/curu-labs/vbot-hub)**：声明式岗位包（`bots/`）、技能（`skills/`）与 MCP 应用目录（`mcp/*.json`）
 - **[`vbot-deploy`](https://github.com/curu-labs/vbot-deploy)**：Docker 镜像、Helm / K8s 部署清单与 Coder Terraform 模块

@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 
@@ -127,21 +127,6 @@ type Schedule struct {
 	CreatedAtMs     int64  `json:"created_at_ms"`
 }
 
-type Wakeup struct {
-	WakeupID     string `json:"wakeup_id"`
-	BotID        string `json:"bot_id"`
-	SessionID    string `json:"session_id"`
-	OrgID        string `json:"org_id"`
-	UserID       string `json:"user_id"`
-	EventKind    string `json:"event_kind"` // "timer" | "process_exit"
-	TargetID     string `json:"target_id,omitempty"`
-	Note         string `json:"note"`
-	OriginPrompt string `json:"origin_prompt,omitempty"`
-	DeadlineMs   int64  `json:"deadline_ms"`
-	Status       string `json:"status"` // "waiting" | "fired" | "cancelled"
-	CreatedAtMs  int64  `json:"created_at_ms"`
-}
-
 type SQLStore struct {
 	db             *sql.DB
 	postgres       bool
@@ -239,23 +224,6 @@ func (s *SQLStore) initSchema() error {
 			created_at_ms BIGINT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_bot_schedules_due ON bot_schedules(enabled, next_run_ms);`,
-		`CREATE TABLE IF NOT EXISTS bot_wakeups (
-			wakeup_id TEXT PRIMARY KEY,
-			bot_id TEXT NOT NULL,
-			session_id TEXT NOT NULL,
-			org_id TEXT NOT NULL,
-			user_id TEXT NOT NULL,
-			event_kind TEXT NOT NULL,
-			target_id TEXT NOT NULL DEFAULT '',
-			note TEXT NOT NULL,
-			origin_prompt TEXT NOT NULL DEFAULT '',
-			deadline_ms BIGINT NOT NULL,
-			claim_until_ms BIGINT NOT NULL DEFAULT 0,
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			status TEXT NOT NULL DEFAULT 'waiting',
-			created_at_ms BIGINT NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_bot_wakeups_waiting ON bot_wakeups(status, deadline_ms);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -265,8 +233,6 @@ func (s *SQLStore) initSchema() error {
 	// Idempotent migrations for databases created before two-phase schedule/wakeup claim leases.
 	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE bot_schedules ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN claim_until_ms BIGINT NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE bot_wakeups ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE bots ADD COLUMN first_skill TEXT NOT NULL DEFAULT ''`)
 	if err := s.initM5Schema(); err != nil {
 		return err
@@ -609,7 +575,7 @@ func (s *SQLStore) UpdateBot(ctx context.Context, caller tenant.Principal, in Up
 	return cur, nil
 }
 
-// DeleteBot permanently removes a Bot and all its private memories, schedules, and wakeups
+// DeleteBot permanently removes a Bot and all its private memories, and schedules
 // (workspace files in shared `/workspace` remain intact, matching `bot-lite` `0001`).
 func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID string) (sessionID string, err error) {
 	b, err := s.GetBot(ctx, caller, botID)
@@ -626,7 +592,6 @@ func (s *SQLStore) DeleteBot(ctx context.Context, caller tenant.Principal, botID
 		`DELETE FROM bot_memories WHERE bot_id = ?`,
 		`DELETE FROM bot_memory_journal WHERE scope = 'bot' AND bot_id = ?`,
 		`DELETE FROM bot_schedules WHERE bot_id = ?`,
-		`DELETE FROM bot_wakeups WHERE bot_id = ?`,
 		`DELETE FROM bot_deliverables WHERE bot_id = ?`,
 		`DELETE FROM bot_skill_uses WHERE bot_id = ?`,
 		`DELETE FROM bot_shares WHERE bot_id = ?`,
@@ -676,7 +641,6 @@ func (s *SQLStore) DeleteAllUserDataAdmin(ctx context.Context, orgID, userID str
 		`DELETE FROM bot_memories WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_memory_journal WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_schedules WHERE org_id = ? AND user_id = ?`,
-		`DELETE FROM bot_wakeups WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_deliverables WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_budgets WHERE org_id = ? AND user_id = ?`,
 		`DELETE FROM bot_usage_daily WHERE org_id = ? AND user_id = ?`,
