@@ -9,7 +9,7 @@ Thank you for your interest in contributing to **VBot**! This document outlines 
 
 ## Local Development Setup
 
-Follow the [local build section in the README](README.md#本地构建与启动) to build and start `bot-controld`, then connect the [`vbot-app`](https://github.com/curu-labs/vbot-app) desktop workbench.
+Follow the [local build section in the README](README.md#本地构建与启动) to build and start `controld`, then connect the [`vbot-app`](https://github.com/curu-labs/vbot-app) desktop workbench.
 
 Use the checks below to validate your changes before submitting a pull request.
 
@@ -17,8 +17,8 @@ Use the checks below to validate your changes before submitting a pull request.
 
 Before submitting changes, make sure your code respects VBot's core boundaries (see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for full details):
 
-1. **Zero-Secret Sandbox**: Never pass plaintext LLM API keys, GitHub/Gitea PATs, or MCP tokens into `vcoder-runner` environments or tool outputs. All secrets must stay encrypted inside the control plane (`internal/ecosystem.Vault`).
-2. **Stateless Multi-Pod Control Plane**: Do not store cross-request coordination state solely in process memory inside `bot-controld`; persist checkpoints, delegations, and schedules in SQL / Redis so horizontal scaling works out of the box.
+1. **Zero-Secret Sandbox**: Never pass plaintext LLM API keys, GitHub/Gitea PATs, or MCP tokens into `vcoder-runner` environments or tool outputs. All secrets must stay encrypted inside the control plane (`control/ecosystem.Vault`).
+2. **Stateless Multi-Pod Control Plane**: Do not store cross-request coordination state solely in process memory inside `controld`; persist checkpoints, delegations, and schedules in SQL / Redis so horizontal scaling works out of the box.
 3. **Agent core lives in `agent-core`**: The Agent Loop, model gateway, prompts, approval policy, runner hub, session store and the `agent-rpc` contract come from [`github.com/curu-labs/agent-core`](https://github.com/curu-labs/agent-core). Do not copy or patch them here; change agent-core, release, then bump the version in `go.mod`.
 4. **Contract-First RPC**: Any change to JSON-RPC frames or event payloads between Client, Control Plane, and Runner must update `specs/agent-rpc/` in agent-core (Go and Rust sides in the same PR) and maintain backward compatibility.
 

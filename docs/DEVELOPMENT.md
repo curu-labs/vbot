@@ -15,7 +15,7 @@
 | 仓库 | 定位与覆盖范围 | 技术栈 | 演进策略 |
 | :--- | :--- | :--- | :--- |
 | **`curu-labs/vbot-app`** | **VBot 桌面客户端**：Tauri 2 原生壳、`apps/desktop-web` 工作台界面、本机内嵌 `vcoder-runner` 镜像 | TypeScript（React 19 / Vite）+ Rust（Tauri 2） | 按版本（Cargo `git + tag`）引用 `agent-core` 的 `vcoder-runner`；`packages/{core-contracts,shared,ui}`（`@vbot/*`）已收归本仓自主维护，不再同步 `VCoder` |
-| **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面与云电脑伴生守护**：`bot-controld`、`provisionerd`、`vm-browserd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），不内嵌静态前端资产 |
+| **`curu-labs/vbot-controld`（本仓）** | **7×24 轻办公 AI 同事控制面、沙箱环境供应商与沙箱内环境服务**：`controld`、`provisionerd`、`sandboxd` | 100% Go | 无状态多 Pod 水平扩展（PostgreSQL + Redis），不内嵌静态前端资产 |
 | **`curu-labs/vcoder-cloud`** | **K8s Coder 云端 SWE 编程控制面**：`vcoder-cloudd` | 100% Go | 唤醒用户常驻 K8s Coder Workspace，锁定独立 Git Worktree 执行编译单测与受控提 PR |
 | **`curu-labs/agent-core`** | **共享 Agent 内核**：Go Agent Loop / 模型网关 / 提示词 / 审批策略 / Runner Hub / 会话存储，Rust `vcoder-runner` 执行器，`specs/agent-rpc` 协议 | Go + Rust | 唯一可修改源；一个 tag 同时发布 Go module 与 Rust crate，下游按版本引用 |
 | **`curu-labs/vbot-hub`** | **声明式集市**：官方与社区 `bots/*.json`、`skills/*.md`、`mcp/*.json` 与 `catalog.json` | JSON + Markdown | 不编译打入二进制或控制面镜像；通过外部挂载 `VBOT_HUB_DIR` 运行时动态同步与热更新入库 |
@@ -27,11 +27,11 @@
 1. **纯 Tauri 2 桌面端 + 统一云端大脑**：
    - 桌面端由 `crates/vcoder-desktop` 驱动窗口、托盘、安全凭据持久化与本机内嵌 `vcoder-runner`，前端为 `apps/desktop-web`。
    - **不保留兼容 Electron 壳，不打包本地 Node/TS `agent-core`**。
-   - 用户在桌面端可自由选择执行目标：**本地工作区 Runner**（直接读写本机打开的项目目录与终端）或 **云端持久 Machine Runner**（合上电脑仍 7×24 运行）；两者的模型推理与 Agent Loop 均统一由云端 `bot-controld` 驱动。
+   - 用户在桌面端可自由选择执行目标：**本地工作区 Runner**（直接读写本机打开的项目目录与终端）或 **云端持久 Machine Runner**（合上电脑仍 7×24 运行）；两者的模型推理与 Agent Loop 均统一由云端 `controld` 驱动。
 2. **桌面端前端底座自主维护**：
    - `vbot-app/packages/{core-contracts,shared,ui}` 最初从 `VCoder` 单向镜像而来；自 2026-12 起已移除 `pnpm sync:ui` 与 `check:ui-sync`，包名改为 `@vbot/*`，由 `vbot-app` 独立演进，不再与 `VCoder` 保持源码同步。
 3. **1000+ 并发无状态控制面 + 每用户持久云电脑**：
-   - 控制面（`bot-controld`）基于 Go + PostgreSQL + Redis Streams 水平扩展；等待人工审批、提问或桌面接管时，将 `TurnCheckpoint` 与统一 `pending_actions` 落盘并**立即释放 Goroutine**。
+   - 控制面（`controld`）基于 Go + PostgreSQL + Redis Streams 水平扩展；等待人工审批、提问或桌面接管时，将 `TurnCheckpoint` 与统一 `pending_actions` 落盘并**立即释放 Goroutine**。
    - 云端执行环境采用 **一人一机持久 Machine**（空闲 30 分钟 `Stop` 休眠保留 `/workspace` 磁盘卷，有任务或连接时自动 `Start` 唤醒，辅以少量预热池消除首次冷启动）。
 4. **办公（`vbot`）与云端重度研发（`vcoder-cloud` × K8s `Coder`）双仓协同**：
    - **日常办公去 SWE 化（`vbot`）**：常驻 Bot 会话默认采用办公系统提示词（`BuildOfficeBotSystemPrompt`）与精简办公工具集（`OfficeBotToolSpecs`），运行在 `VBot` 独立的轻量办公/浏览器容器池（`1~2C / 2Gi` + `5Gi` 持久办公 PVC，空闲 30 分钟删计算 Pod 保卷）。
@@ -43,24 +43,29 @@
 ### 1.3 与 `agent-core`、`vcoder-cloud` 的代码边界
 
 - **Agent 内核来自 `agent-core`**：`loop`、`llm`、`prompt`、`policy`、`queue`、`runner`、`protocol`、`session`、`cluster`、`tenant`（鉴权原语）与 `ecosystem`（MCP / WebSearch / Hook / 审计）由 [`github.com/curu-labs/agent-core`](https://github.com/curu-labs/agent-core) 提供，版本以 `go.mod` 为准。本仓不保留副本；内核修改先提交到 agent-core 并发版，再在本仓升级版本。本仓通过 `loop.BotHooks` 接入业务，Bot 使用 `Scenario = office`（办公提示词、办公工具集、办公压缩提示词）。
-- **本仓自有**：`internal/ecosystem`（Vault、SSRF 防护、App/MCP 连接、BYOK、本地账号等业务部分）与 `internal/sso`（OIDC 登录）。它们与 agent-core 的同名/相关包同时使用时，以 import 别名区分（例如 `coreeco`）。
+- **本仓自有**：`control/ecosystem`（Vault、SSRF 防护、App/MCP 连接、BYOK、本地账号等业务部分）与 `control/sso`（OIDC 登录）。它们与 agent-core 的同名/相关包同时使用时，以 import 别名区分（例如 `coreeco`）。
 - **协议兼容**：与 `vcoder-runner` 之间的线上协议以 agent-core 的 `specs/agent-rpc/golden_vectors.json` 为准，Go 与 Rust 两侧契约测试在 agent-core 内同提交校验。
-- **与 `vcoder-cloud` 的关系**：仅保留运行时服务调用——`internal/vcodercloud` 通过 HTTP 向 `vcoder-cloudd` 派发编程任务（未配置 `VBOT_VCODER_CLOUD_URL` 时不启用）。两仓之间不存在源码同步、Go module 依赖或 CI 依赖。
+- **与 `vcoder-cloud` 的关系**：仅保留运行时服务调用——`control/vcodercloud` 通过 HTTP 向 `vcoder-cloudd` 派发编程任务（未配置 `VBOT_VCODER_CLOUD_URL` 时不启用）。两仓之间不存在源码同步、Go module 依赖或 CI 依赖。
 - **真实 Runner E2E**：`e2e/` 需要 `VCODER_RUNNER_BIN`，本地未设置时自动跳过；CI 按 `go.mod` 中的 agent-core 版本检出并编译 Runner，始终运行 E2E。只依赖内核的 Runner 场景测试位于 agent-core 的 `e2e/`。
 
 ---
 
 ## 2. 本仓模块职责与代码放置规则
 
+本仓库按三大服务领域拆分为顶层公开包（`control/`、`sandbox/`、`sandbox-provider/`），不使用 `internal/`，保持高内聚与单向低耦合（`sandbox/*` 与 `sandbox-provider/*` 均不反向依赖 `control/*`）：
+
 | 目录 | 职责边界 | 禁止事项 |
 | :--- | :--- | :--- |
-| [`cmd/bot-controld`](../cmd/bot-controld/main.go) | 无状态办公协同控制面入口：装配 OIDC/JWT、Vault、SQLite/PG、Redis Streams、声明式 `vbot-hub/mcp` 同步与飞书/Coder 桥接 | 禁止在 `ControlPlane` 上导出明文主密钥字段；禁止托管前端静态网页 |
-| [`cmd/provisionerd`](../cmd/provisionerd/main.go) | 持久 Office Machine 容器/微虚拟机供给守护（`Create / Start / Stop / Destroy / Status`） | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
-| [`cmd/vm-browserd`](../cmd/vm-browserd/main.go) | 云端 Office Machine 内伴生守护：CDP 可访问性树浏览器工具与 Xvnc 反向隧道接管 | 本地桌面端不打包该守护，仅随云端 Machine 镜像按需启动 |
-| [`internal/server`](../internal/server/) | 按业务域拆分的 JSON-RPC 与 HTTP 处理器（`bot_rpc`、`delegation_rpc`、`feishu_rpc`、`takeover_browser_rpc`、`skills_rpc`、`market_share_rpc`、`app_oauth_rpc`、`workspace_files_rpc`、`llm_admin_rpc`） | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
-| [`internal/ecosystem`](../internal/ecosystem/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲）、防 DNS 重绑定 Streamable HTTP MCP、声明式目录同步与 BYOK 模型网关 | 禁止将明文凭据拼入工具返回值或日志 |
-| [`internal/sso`](../internal/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 agent-core `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
-| [`internal/vcodercloud`](../internal/vcodercloud/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
+| [`cmd/controld`](../cmd/controld/main.go) | 无状态办公协同控制面入口：装配 OIDC/JWT、Vault、SQLite/PG、Redis Streams、声明式 `vbot-hub/mcp` 同步、沙箱池驱动与飞书/Coder 桥接 | 禁止在 `ControlPlane` 上导出明文主密钥字段；禁止托管前端静态网页 |
+| [`cmd/provisionerd`](../cmd/provisionerd/main.go) | 持久 Office Machine 容器供给守护入口：解析参数并启动 `sandbox-provider/docker` HTTP 服务 | 控制面仅通过公开供给 API 调用，不直接耦合底层 `docker.sock` |
+| [`cmd/sandboxd`](../cmd/sandboxd/main.go) | 云端 Office Machine 沙箱内环境服务入口：承载沙箱容器内本地应用与远程桌面回环 API（调用 `sandbox` 包） | 本地桌面端不打包该守护，仅随云端 Machine 镜像按需启动 |
+| [`control/server`](../control/server/) | 按业务域拆分的 JSON-RPC 与 HTTP 处理器（`bot_rpc`、`delegation_rpc`、`feishu_rpc`、`takeover_browser_rpc`、`skills_rpc`、`market_share_rpc`、`app_oauth_rpc`、`workspace_files_rpc`、`llm_admin_rpc`） | 禁止跨请求单机内存锁；禁止在工具列表准备阶段解密 Vault |
+| [`control/bot`](../control/bot/)、[`delegate`](../control/delegate/)、[`office`](../control/office/)、[`channel`](../control/channel/)、[`gitforge`](../control/gitforge/)、[`takeover`](../control/takeover/)、[`storage`](../control/storage/) | Bot 与用户管理核心领域包：岗位/记忆/技能/调度/市场、防环委派、办公提示词、飞书渠道、GitForge PR 评审、桌面接管租约与 SQL/Redis 持久化 | 禁止反向依赖 `control/server` |
+| [`control/ecosystem`](../control/ecosystem/) | AES-256-GCM 凭据金库（构造即擦除原始密钥缓冲）、防 DNS 重绑定 Streamable HTTP MCP、声明式目录同步与 BYOK 模型网关 | 禁止将明文凭据拼入工具返回值或日志 |
+| [`control/sso`](../control/sso/) | 企业 OIDC 登录（授权码 + PKCE、跨 Pod 无状态 state、外部 ID Token 校验），签发 agent-core `tenant` JWT | 禁止在 state 中存放明文令牌；跨 Pod 部署必须共享 `StateSecret`（默认取 JWT secret） |
+| [`control/vcodercloud`](../control/vcodercloud/) | K8s Coder `/api/v2` 客户端与 `vcoder-cloud` 远端 SWE 任务派发桥接 | 仅使用用户授权凭据查询/唤醒既有常驻 Workspace，禁止擅自创建或销毁用户环境 |
+| [`sandbox`](../sandbox/) | Bot 和用户沙箱环境内服务（`package sandbox`）：每 Bot 独立 Xvnc + XFCE 桌面生命周期管理、CDP 可访问性树浏览器控制与 URL 安全边界校验 | 严禁反向依赖 `control/*` 或 `sandbox-provider/*` |
+| [`sandbox-provider`](../sandbox-provider/) + [`docker`](../sandbox-provider/docker/) / [`kubernetes`](../sandbox-provider/kubernetes/) / [`local`](../sandbox-provider/local/) | 沙箱环境供应商：通用沙箱规格/驱动契约、多租户配额与休眠唤醒管理器（`package sandboxprovider`），以及宿主机 Docker 供给服务端与 HTTP 客户端（`docker`）、K8s Pod/PVC 驱动（`kubernetes`）、本地进程驱动（`local`） | 严禁反向依赖 `control/*` 或 `sandbox/*` |
 | [`e2e/`](../e2e/e2e_test.go) | 控制面与真实 `vcoder-runner` 二进制的端到端集成测试（需 `VCODER_RUNNER_BIN`；CI 按 agent-core 版本编译 Runner 后始终运行） | 禁止依赖公网外部服务 |
 
 ---
@@ -147,13 +152,13 @@ cargo build --locked --manifest-path /tmp/agent-core-$v/crates/Cargo.toml -p vco
 VCODER_RUNNER_BIN=/tmp/agent-core-$v/crates/target/debug/vcoder-runner go test -count=1 -race ./...
 
 # 2. 编译三大纯 Go 服务端守护进程
-go build -o bin/bot-controld ./cmd/bot-controld
+go build -o bin/controld ./cmd/controld
 go build -o bin/provisionerd ./cmd/provisionerd
-go build -o bin/vm-browserd ./cmd/vm-browserd
+go build -o bin/sandboxd ./cmd/sandboxd
 
 # 3. 本地单机启动办公控制面（外部挂载相邻 vbot-hub 声明式 bots/skills/mcp 目录并自动热更新）
 mkdir -p data
-./bin/bot-controld \
+./bin/controld \
   -addr 127.0.0.1:8787 \
   -db ./data/controld.sqlite \
   -hub-dir ../vbot-hub \
