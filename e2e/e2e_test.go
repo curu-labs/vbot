@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/internal/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/internal/storage/sqlite"
+	"github.com/curu-labs/vbot-controld/control/office"
+	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"io"
 	"net"
 	"net/http"
@@ -25,7 +25,7 @@ import (
 	"github.com/curu-labs/agent-core/runner"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
-	"github.com/curu-labs/vbot-controld/internal/server"
+	"github.com/curu-labs/vbot-controld/control/server"
 	"github.com/gorilla/websocket"
 )
 
