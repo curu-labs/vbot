@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ type CatalogApp struct {
 	AppID              string            `json:"app_id"`
 	Slug               string            `json:"slug"`
 	Title              string            `json:"title"`
+	Icon               string            `json:"icon,omitempty"` // 内嵌 SVG（data:image/svg+xml;base64,…）；为空时客户端回退显示首字母
 	Description        string            `json:"description"`
 	Kind               string            `json:"kind"`      // github | gitea | mcp_http
 	AuthType           string            `json:"auth_type"` // token | oauth | none
@@ -62,6 +64,7 @@ type SaveCatalogAppInput struct {
 	AppID             string            `json:"app_id,omitempty"`
 	Slug              string            `json:"slug"`
 	Title             string            `json:"title"`
+	Icon              string            `json:"icon,omitempty"` // hub 来源：mcp/icons/ 下的相对路径；管理员来源：data:image/svg+xml;base64,…
 	Description       string            `json:"description"`
 	Kind              string            `json:"kind"`
 	AuthType          string            `json:"auth_type"`
@@ -123,6 +126,7 @@ func (s *AppStore) initCatalogAndUserLLMSchema() error {
 			app_id TEXT PRIMARY KEY,
 			slug TEXT NOT NULL UNIQUE,
 			title TEXT NOT NULL,
+			icon TEXT NOT NULL DEFAULT '',
 			description TEXT NOT NULL DEFAULT '',
 			kind TEXT NOT NULL DEFAULT 'mcp_http',
 			auth_type TEXT NOT NULL DEFAULT 'token',
@@ -149,7 +153,62 @@ func (s *AppStore) initCatalogAndUserLLMSchema() error {
 	}
 	// Idempotent column migration for existing SQLite/PostgreSQL databases.
 	_, _ = s.db.Exec(`ALTER TABLE app_catalog ADD COLUMN source TEXT NOT NULL DEFAULT 'hub'`)
+	_, _ = s.db.Exec(`ALTER TABLE app_catalog ADD COLUMN icon TEXT NOT NULL DEFAULT ''`)
 	return s.initUserLLMSchema()
+}
+
+const (
+	maxCatalogIconBytes = 16 * 1024
+	svgDataURIPrefix    = "data:image/svg+xml;base64,"
+)
+
+// loadHubCatalogIcon 把 hub 里 `icon` 字段的值（hub `mcp/` 目录下的相对路径 `icons/<name>.svg`）
+// 读出来并转成自包含的 data URI，客户端无需再发额外请求即可显示。
+// 路径必须直接落在 `<mcpDir>/icons/` 内，其余一律拒绝（防路径穿越）。
+func loadHubCatalogIcon(mcpDir, rel string) (string, error) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(rel, "data:") {
+		return sanitizeCatalogIconDataURI(rel)
+	}
+	if strings.ContainsAny(rel, "\\") || !strings.HasSuffix(strings.ToLower(rel), ".svg") {
+		return "", fmt.Errorf("icon %q must be a relative .svg path under icons/", rel)
+	}
+	iconsDir := filepath.Join(mcpDir, "icons")
+	abs := filepath.Join(mcpDir, filepath.FromSlash(rel))
+	if filepath.Dir(abs) != filepath.Clean(iconsDir) {
+		return "", fmt.Errorf("icon %q must live directly inside mcp/icons/", rel)
+	}
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 || len(raw) > maxCatalogIconBytes {
+		return "", fmt.Errorf("icon %q must be 1..%d bytes (got %d)", rel, maxCatalogIconBytes, len(raw))
+	}
+	return svgDataURIPrefix + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// sanitizeCatalogIconDataURI 只接受大小在限制内的内嵌 base64 SVG data URI。
+// 有意拒绝远程链接：不能让客户端被引导去加载任意外部地址。
+func sanitizeCatalogIconDataURI(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(v, svgDataURIPrefix) {
+		return "", errors.New("图标只支持 data:image/svg+xml;base64 内嵌 SVG")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(v, svgDataURIPrefix))
+	if err != nil {
+		return "", errors.New("图标 base64 无法解码")
+	}
+	if len(raw) == 0 || len(raw) > maxCatalogIconBytes {
+		return "", fmt.Errorf("图标大小需在 1..%d 字节之间", maxCatalogIconBytes)
+	}
+	return v, nil
 }
 
 // SyncCatalogFromDir loads declarative `mcp/*.json` definitions (from external `vbot-hub/mcp`)
@@ -193,6 +252,11 @@ func (s *AppStore) SyncCatalogFromDir(dir string) (int, error) {
 		if strings.TrimSpace(in.AppID) == "" {
 			in.AppID = "hub-" + in.Slug
 		}
+		icon, ierr := loadHubCatalogIcon(cleanDir, in.Icon)
+		if ierr != nil {
+			log.Printf("[ecosystem] hub mcp %s: ignoring icon: %v", ent.Name(), ierr)
+		}
+		in.Icon = icon
 		changed, uerr := s.upsertHubCatalogApp(context.Background(), in, nowMs)
 		if uerr != nil {
 			return synced, uerr
@@ -236,16 +300,16 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	}
 	src := "hub:" + in.Slug
 
-	var oldSource, oldTitle, oldDesc, oldKind, oldAuth, oldURL, oldTokHdr, oldPrefix, oldHdrs, oldHint, oldAuthURL, oldTokURL, oldTokBody, oldScopes string
+	var oldSource, oldTitle, oldIcon, oldDesc, oldKind, oldAuth, oldURL, oldTokHdr, oldPrefix, oldHdrs, oldHint, oldAuthURL, oldTokURL, oldTokBody, oldScopes string
 	qerr := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT source, title, description, kind, auth_type, endpoint_url,
+		s.rebind(`SELECT source, title, icon, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
 			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes
 			FROM app_catalog WHERE slug = ?`),
 		in.Slug,
 	).Scan(
-		&oldSource, &oldTitle, &oldDesc, &oldKind, &oldAuth, &oldURL,
+		&oldSource, &oldTitle, &oldIcon, &oldDesc, &oldKind, &oldAuth, &oldURL,
 		&oldTokHdr, &oldPrefix, &oldHdrs, &oldHint,
 		&oldAuthURL, &oldTokURL, &oldTokBody, &oldScopes,
 	)
@@ -255,12 +319,12 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		_, ierr := s.db.ExecContext(
 			ctx,
 			s.rebind(`INSERT INTO app_catalog (
-				app_id, slug, title, description, kind, auth_type, endpoint_url,
+				app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
 				token_header, token_prefix, headers_json, token_hint,
 				oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
 				oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`),
-			in.AppID, in.Slug, strings.TrimSpace(in.Title), strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)`),
+			in.AppID, in.Slug, strings.TrimSpace(in.Title), in.Icon, strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
 			tokHdr, prefix, hdrStr, strings.TrimSpace(in.TokenHint),
 			strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
 			src, enabledInt, nowMs,
@@ -276,6 +340,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 	}
 
 	if oldTitle == strings.TrimSpace(in.Title) &&
+		oldIcon == in.Icon &&
 		oldDesc == strings.TrimSpace(in.Description) &&
 		oldKind == kind &&
 		oldAuth == authType &&
@@ -296,6 +361,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 		ctx,
 		s.rebind(`UPDATE app_catalog SET
 			title = ?,
+			icon = ?,
 			description = ?,
 			kind = ?,
 			auth_type = ?,
@@ -311,7 +377,7 @@ func (s *AppStore) upsertHubCatalogApp(ctx context.Context, in SaveCatalogAppInp
 			source = ?,
 			updated_at_ms = ?
 			WHERE slug = ?`),
-		strings.TrimSpace(in.Title), strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
+		strings.TrimSpace(in.Title), in.Icon, strings.TrimSpace(in.Description), kind, authType, in.EndpointURL,
 		tokHdr, prefix, hdrStr, strings.TrimSpace(in.TokenHint),
 		strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
 		src, nowMs, in.Slug,
@@ -384,7 +450,7 @@ func (s *AppStore) notifyAppConnected(ctx context.Context, caller tenant.Princip
 }
 
 func (s *AppStore) ListCatalog(ctx context.Context, includeDisabled bool) ([]CatalogApp, error) {
-	q := `SELECT app_id, slug, title, description, kind, auth_type, endpoint_url,
+	q := `SELECT app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
 		token_header, token_prefix, headers_json, token_hint,
 		oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
 		oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
@@ -434,7 +500,7 @@ func (s *AppStore) GetCatalogApp(ctx context.Context, idOrSlug string) (CatalogA
 	clean := strings.ToLower(strings.TrimSpace(idOrSlug))
 	row := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT app_id, slug, title, description, kind, auth_type, endpoint_url,
+		s.rebind(`SELECT app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
 			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
 			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
@@ -453,7 +519,7 @@ func scanCatalogRow(r interface{ Scan(...any) error }) (CatalogApp, error) {
 	var hdrRaw string
 	var enInt int
 	err := r.Scan(
-		&a.AppID, &a.Slug, &a.Title, &a.Description, &a.Kind, &a.AuthType, &a.EndpointURL,
+		&a.AppID, &a.Slug, &a.Title, &a.Icon, &a.Description, &a.Kind, &a.AuthType, &a.EndpointURL,
 		&a.TokenHeader, &a.TokenPrefix, &hdrRaw, &a.TokenHint,
 		&a.OAuthAuthorizeURL, &a.OAuthTokenURL, &a.OAuthTokenBody, &a.OAuthScopes,
 		&a.OAuthClientID, &a.oauthClientSecretCipher, &a.Source, &enInt, &a.UpdatedAtMs,
@@ -544,6 +610,15 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	if appID == "" {
 		appID = "cat_" + slug
 	}
+	// 编辑器没传图标时沿用原图标，避免管理员只改描述就把图标冲掉。
+	icon := cur.Icon
+	if strings.TrimSpace(in.Icon) != "" {
+		checked, ierr := sanitizeCatalogIconDataURI(in.Icon)
+		if ierr != nil {
+			return CatalogApp{}, ValidationError{Msg: ierr.Error()}
+		}
+		icon = checked
+	}
 	tokHdr := strings.TrimSpace(in.TokenHeader)
 	if tokHdr == "" {
 		tokHdr = "Authorization"
@@ -581,13 +656,14 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	_, err := s.db.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO app_catalog (
-			app_id, slug, title, description, kind, auth_type, endpoint_url,
+			app_id, slug, title, icon, description, kind, auth_type, endpoint_url,
 			token_header, token_prefix, headers_json, token_hint,
 			oauth_authorize_url, oauth_token_url, oauth_token_body, oauth_scopes,
 			oauth_client_id, oauth_client_secret_cipher, source, enabled, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin', ?, ?)
 		ON CONFLICT (slug) DO UPDATE SET
 			title = EXCLUDED.title,
+			icon = EXCLUDED.icon,
 			description = EXCLUDED.description,
 			kind = EXCLUDED.kind,
 			auth_type = EXCLUDED.auth_type,
@@ -605,7 +681,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 			source = 'admin',
 			enabled = EXCLUDED.enabled,
 			updated_at_ms = EXCLUDED.updated_at_ms`),
-		appID, slug, title, strings.TrimSpace(in.Description), kind, authType, endpoint,
+		appID, slug, title, icon, strings.TrimSpace(in.Description), kind, authType, endpoint,
 		tokHdr, tokPrefix, string(hdrJSON), strings.TrimSpace(in.TokenHint),
 		strings.TrimSpace(in.OAuthAuthorizeURL), strings.TrimSpace(in.OAuthTokenURL), tokBody, strings.TrimSpace(in.OAuthScopes),
 		strings.TrimSpace(in.OAuthClientID), secretCipher, enInt, nowMs,

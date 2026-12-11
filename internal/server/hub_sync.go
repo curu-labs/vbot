@@ -75,6 +75,10 @@ func computeHubDigest(botsDir, skillsDir, mcpDir string) string {
 	hashDir("bots", botsDir, ".json")
 	hashDir("skills", skillsDir, ".md")
 	hashDir("mcp", mcpDir, ".json")
+	// MCP 图标存放在 mcp/icons/*.svg，也要计入摘要，这样只换图标、不改 json 时同步照样会触发。
+	if mcpDir != "" {
+		hashDir("mcp-icons", filepath.Join(mcpDir, "icons"), ".svg")
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
