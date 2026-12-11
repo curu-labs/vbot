@@ -14,6 +14,8 @@ type Lease struct {
 	Active      bool   `json:"active"`
 	TakenAtMs   int64  `json:"taken_at_ms"`
 	LastTouchMs int64  `json:"last_touch_ms"`
+	// LeaseUntilMs is when the lease lapses without another touch.
+	LeaseUntilMs int64 `json:"lease_until_ms"`
 }
 
 // Coordinator tracks active human desktop takeovers per Bot (`0007-desktop-takeover.md`).
@@ -76,6 +78,7 @@ func (c *Coordinator) Acquire(botID, connID, targetURL string, now time.Time) Le
 		TakenAtMs:   nowMs,
 		LastTouchMs: nowMs,
 	}
+	l.LeaseUntilMs = nowMs + c.idleTimeout.Milliseconds()
 	c.leases[botID] = l
 	return *l
 }
@@ -88,6 +91,7 @@ func (c *Coordinator) Touch(botID, connID string, now time.Time) bool {
 		return false
 	}
 	l.LastTouchMs = now.UnixMilli()
+	l.LeaseUntilMs = l.LastTouchMs + c.idleTimeout.Milliseconds()
 	return true
 }
 

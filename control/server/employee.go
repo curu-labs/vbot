@@ -11,6 +11,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/policy"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
@@ -235,7 +236,7 @@ func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, runID,
 		return err
 	}
 	if didWake {
-		cp.emitEvent(ctx, sessionID, runID, "machine_woken", map[string]any{"runner_id": runnerID})
+		cp.emitEvent(ctx, sessionID, runID, api.EventMachineWoken, api.MachineWoken{RunnerID: runnerID})
 	}
 	return nil
 }
@@ -289,7 +290,9 @@ func (cp *ControlPlane) SentToUser(ctx context.Context, s agent.Session, botName
 	}
 }
 
-// ActionCreated pushes approval and question cards to Feishu.
+// ActionCreated pushes approval and question cards to Feishu. A takeover can
+// only be completed from the desktop (takeover.release), so Feishu gets a
+// notice instead of a card.
 func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botName string, a agent.Action) {
 	fb := cp.ensureFeishuBridge()
 	if fb == nil {
@@ -298,6 +301,10 @@ func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botN
 	switch a.Kind {
 	case agent.ActionQuestion:
 		_, _ = fb.PushQuestionCard(ctx, s.Principal(), s.SessionID, a.ActionID, botName, a.Arguments)
+	case agent.ActionTakeover:
+		if cfg, err := fb.GetConfig(ctx, s.Principal()); err == nil && cfg.BoundOpenID != "" {
+			_ = fb.SendPrivateText(ctx, s.Principal(), botName, "需要你在桌面端接管云电脑："+a.Reason+"\n完成后在远程桌面窗口点「交还控制」，我会继续。")
+		}
 	default:
 		_, _ = fb.PushApprovalCard(ctx, s.Principal(), s.SessionID, a.ActionID, botName, a.ToolName, a.Reason)
 	}
@@ -344,13 +351,33 @@ func (cp *ControlPlane) authorizedSession(ctx context.Context, caller tenant.Pri
 	return s, nil
 }
 
-// deliverFromUser puts the user's message in an employee's inbox.
-func (cp *ControlPlane) deliverFromUser(ctx context.Context, caller tenant.Principal, sessionID, text string) (agent.InboxItem, error) {
+// deliverFromUser puts the user's message in an employee's inbox. A repeated
+// clientMessageID returns the item already delivered.
+func (cp *ControlPlane) deliverFromUser(ctx context.Context, caller tenant.Principal, sessionID, text string, attachments []api.AttachmentInput, clientMessageID string) (agent.InboxItem, error) {
 	name := caller.DisplayName
 	if name == "" {
 		name = "用户"
 	}
-	return cp.Agent.Deliver(ctx, agent.InboxItem{SessionID: sessionID, Kind: agent.KindMessage, Sender: agent.SenderUser, SenderName: name, Text: text})
+	it := agent.InboxItem{SessionID: sessionID, Kind: agent.KindMessage, Sender: agent.SenderUser, SenderName: name, Text: text}
+	if clientMessageID != "" {
+		it.DedupeKey = "client:" + sessionID + ":" + clientMessageID
+		if prev, ok, err := cp.Agent.Store().FindByDedupe(ctx, it.DedupeKey); err != nil || ok {
+			return prev, err
+		}
+	}
+	if len(attachments) > 0 {
+		views := make([]api.AttachmentView, 0, len(attachments))
+		for _, a := range attachments {
+			kind := a.Kind
+			if kind == "" {
+				kind = "file"
+			}
+			views = append(views, api.AttachmentView{Kind: kind, Name: a.Name, Path: a.Path, DeliverableID: a.DeliverableID, URL: a.URL, MimeType: a.MimeType, SizeBytes: a.SizeBytes})
+		}
+		raw, _ := json.Marshal(views)
+		it.Data = rawJSON(agent.MessageData{Attachments: raw})
+	}
+	return cp.Agent.Deliver(ctx, it)
 }
 
 func rawJSON(v any) json.RawMessage {

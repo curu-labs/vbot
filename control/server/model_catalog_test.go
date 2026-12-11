@@ -11,14 +11,17 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 // Clients list the platform's models with llm.models, and a model the platform
-// gateway does not serve is refused where it is chosen instead of failing every
-// turn later. A user on their own gateway picks any model.
+// gateway does not serve is refused where it is chosen (bot.create, bot.update,
+// user.llm.save) instead of failing every turn later. A user on their own
+// gateway picks any model. The chat no longer picks a model (session.set_model
+// is removed, contract C2 §2.1).
 func TestPlatformModelCatalogue(t *testing.T) {
 	authn := tenant.NewAuthenticator("catalogue-secret")
 	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
@@ -57,13 +60,19 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	_ = json.Unmarshal(call("bot.list", map[string]any{"auto_bootstrap": true}).Result, &list)
 	primary := list.Bots[0]
 
-	refused("session.set_model", call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-haiku-4-5"}))
+	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-haiku-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
+		t.Fatalf("session.set_model: want -32601, got %+v", resp.Error)
+	}
 	refused("bot.create", call("bot.create", map[string]any{"name": "B", "model": "default"}))
 	refused("bot.update", call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "gpt-4.1"}))
 	refused("user.llm.save", call("user.llm.save", map[string]any{"provider_kind": "openai", "default_model": "gpt-4.1", "enabled": false}))
 
-	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "Claude-Opus-5-5"}); resp.Error != nil {
-		t.Fatalf("session.set_model with a catalogue alias: %+v", resp.Error)
+	var updated bot.Bot
+	if resp := call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "Claude-Opus-5-5"}); resp.Error != nil || json.Unmarshal(resp.Result, &updated) != nil {
+		t.Fatalf("bot.update with a catalogue alias: %+v", resp.Error)
+	}
+	if updated.Model != "claude-opus-5.5" {
+		t.Fatalf("bot model = %q, want the catalogue ID", updated.Model)
 	}
 	if meta, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); meta.Model != "claude-opus-5.5" {
 		t.Fatalf("session model = %q, want the catalogue ID", meta.Model)
@@ -75,8 +84,11 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	if resp := call("user.llm.save", map[string]any{"provider_kind": "openai", "base_url": byok.URL, "api_key": "sk-own", "default_model": "deepseek-v4.1-flash", "enabled": true}); resp.Error != nil {
 		t.Fatalf("user.llm.save with an own gateway: %+v", resp.Error)
 	}
-	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "deepseek-v4.1-flash"}); resp.Error != nil {
-		t.Fatalf("session.set_model on an own gateway: %+v", resp.Error)
+	if resp := call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "deepseek-v4.1-flash"}); resp.Error != nil {
+		t.Fatalf("bot.update on an own gateway: %+v", resp.Error)
+	}
+	if meta, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); meta.Model != "deepseek-v4.1-flash" {
+		t.Fatalf("session model = %q, want the own gateway's model", meta.Model)
 	}
 	// Turning the own gateway off with a model only it serves is refused.
 	refused("user.llm.save disabling", call("user.llm.save", map[string]any{"provider_kind": "openai", "base_url": byok.URL, "default_model": "deepseek-v4.1-flash", "enabled": false}))

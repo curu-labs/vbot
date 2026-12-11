@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/policy"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
@@ -29,7 +30,7 @@ func builtinSpecs() []llm.ToolSpec {
 		{Name: ToolSend, Description: "对某人说话：发消息给用户（to=\"user\"）或同事（to=同事名字）。这是唯一能让别人看到你说话的方式。",
 			InputSchema: schema(`{"type":"object","properties":{"to":{"type":"string","description":"\"user\" 或同事的名字"},"text":{"type":"string"}},"required":["to","text"],"additionalProperties":false}`)},
 		{Name: ToolRemindMe, Description: "给自己定一个提醒：到时间后提醒内容会作为一条消息进入你的收件箱。用于跟进承诺、超时检查和例行事务。at 与 after_minutes 二选一。",
-			InputSchema: schema(`{"type":"object","properties":{"at":{"type":"string","description":"本地时间 YYYY-MM-DD HH:MM 或 RFC3339"},"after_minutes":{"type":"integer","minimum":1},"note":{"type":"string","description":"到时要提醒自己的事"}},"required":["note"],"additionalProperties":false}`)},
+			InputSchema: schema(`{"type":"object","properties":{"at":{"type":"string","description":"本地时间 YYYY-MM-DD HH:MM 或 RFC3339"},"after_minutes":{"type":"integer","minimum":1},"note":{"type":"string","description":"到时要提醒自己的事"},"promise_to":{"type":"string","description":"这是对谁的承诺（如 \"user\"），用于守信跟进"}},"required":["note"],"additionalProperties":false}`)},
 		{Name: ToolHistory, Description: "查看与某人（\"user\" 或同事名字）的往来消息，或按关键词搜索更早的消息。",
 			InputSchema: schema(`{"type":"object","properties":{"with":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}`)},
 		{Name: ToolNotesUpdate, Description: "用新内容整体替换你的笔记。笔记四节：在做 / 答应了谁什么 / 在等什么 / 下一步。",
@@ -47,15 +48,11 @@ func errResult(format string, args ...any) Result {
 func (r *Runtime) dispatch(ctx context.Context, st *runState, c Call) Result {
 	id := st.sess.SessionID
 	execID := newID("exec_")
-	r.emit(id, st.runID, "tool_started", map[string]any{"execution_id": execID, "tool_call_id": c.ID, "tool_name": c.Name, "arguments": c.Args})
-	r.activity(id, st.runID, r.stepLine(c), protocol.ActivityWorking)
+	r.emit(id, st.runID, api.EventToolStarted, api.ToolStarted{ExecutionID: execID, ToolCallID: c.ID, ToolName: c.Name, Arguments: c.Args})
+	r.activity(id, st.runID, r.stepLine(c), api.PhaseWorking)
 
 	res, status := r.dispatchCall(ctx, st, c)
-	payload := map[string]any{"execution_id": execID, "tool_call_id": c.ID, "tool_name": c.Name, "status": status, "output": res.Output}
-	if p := filePath(c.Args); p != "" {
-		payload["file_path"] = p
-	}
-	r.emit(id, st.runID, "tool_finished", payload)
+	r.emit(id, st.runID, api.EventToolFinished, api.ToolFinished{ExecutionID: execID, ToolCallID: c.ID, ToolName: c.Name, Status: status, Output: res.Output, FilePath: filePath(c.Args)})
 	return res
 }
 
@@ -163,7 +160,7 @@ func (r *Runtime) runnerOp(st *runState, name string) (string, bool) {
 
 // askUser records a pending action with frozen arguments (design R3).
 func (r *Runtime) askUser(ctx context.Context, st *runState, c Call, kind, reason string, preview any) Result {
-	a := Action{SessionID: st.sess.SessionID, Kind: kind, ToolCallID: c.ID, ToolName: c.Name, Arguments: c.Args, Reason: reason, Tainted: st.tainted}
+	a := Action{SessionID: st.sess.SessionID, RunID: st.runID, Kind: kind, ToolCallID: c.ID, ToolName: c.Name, Arguments: c.Args, Reason: reason, Tainted: st.tainted}
 	if preview != nil {
 		a.Preview, _ = json.Marshal(preview)
 	}
@@ -171,16 +168,32 @@ func (r *Runtime) askUser(ctx context.Context, st *runState, c Call, kind, reaso
 	if err != nil {
 		return errResult("无法提交审批：%v", err)
 	}
-	payload := map[string]any{
-		"approval_id": a.ActionID, "gate_kind": a.Kind, "tool_call_id": c.ID, "tool_name": c.Name,
-		"arguments": c.Args, "reason": reason, "tainted": st.tainted,
-	}
-	if len(a.Preview) > 0 {
-		payload["outbound_request"] = a.Preview
-	}
-	r.emit(st.sess.SessionID, st.runID, "approval_requested", payload)
+	r.emitRequested(st.sess, a)
 	r.host.ActionCreated(ctx, st.sess, st.emp.Name, a)
 	return Result{Output: fmt.Sprintf("已提交用户审批（%s），原因：%s。批准后系统会按这次的参数执行，并把结果作为消息发给你；拒绝也会通知你。不要等待，继续做别的事或休眠。", a.ActionID, reason)}
+}
+
+// emitRequested tells clients an action waits for the user, with the event of
+// its kind.
+func (r *Runtime) emitRequested(sess Session, a Action) {
+	switch a.Kind {
+	case ActionQuestion:
+		var qs []api.QuestionSpec
+		if p := a.PreviewView(); p != nil {
+			qs = p.Questions
+		}
+		r.emit(sess.SessionID, a.RunID, api.EventQuestionRequested, api.QuestionRequested{
+			ActionID: a.ActionID, Kind: a.Kind, ToolCallID: a.ToolCallID, Questions: qs, CreatedAtMs: a.CreatedAtMs})
+	case ActionTakeover:
+		url := ""
+		if p := a.PreviewView(); p != nil {
+			url = p.TargetURL
+		}
+		r.emit(sess.SessionID, a.RunID, api.EventTakeoverRequested, api.TakeoverRequested{
+			ActionID: a.ActionID, Kind: a.Kind, ToolCallID: a.ToolCallID, BotID: sess.BotID, Reason: a.Reason, URL: url, CreatedAtMs: a.CreatedAtMs})
+	default:
+		r.emit(sess.SessionID, a.RunID, api.EventApprovalRequested, a.View())
+	}
 }
 
 // runMaybeBackground runs an approved call; past ForegroundWait it moves to the
@@ -204,7 +217,7 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 	}
 
 	title := protocol.ShortLine(r.stepLine(c), 80)
-	t, err := r.store.CreateTask(context.Background(), Task{SessionID: sess.SessionID, Kind: "tool", Title: title, TimeoutMs: r.cfg.ToolTimeout.Milliseconds()})
+	t, err := r.store.CreateTask(context.Background(), Task{SessionID: sess.SessionID, Kind: api.TaskRunnerTool, Title: title, TimeoutMs: r.cfg.ToolTimeout.Milliseconds()})
 	if err != nil {
 		tcancel()
 		return errResult("无法转入后台：%v", err)
@@ -212,7 +225,7 @@ func (r *Runtime) runMaybeBackground(ctx context.Context, st *runState, c Call) 
 	r.mu.Lock()
 	r.tasks[t.Handle] = tcancel
 	r.mu.Unlock()
-	r.emit(sess.SessionID, st.runID, "task_started", map[string]any{"handle": t.Handle, "title": title, "tool_call_id": c.ID})
+	r.emit(sess.SessionID, st.runID, api.EventTaskStarted, api.TaskStarted{Handle: t.Handle, Kind: t.Kind, Title: title, ToolCallID: c.ID})
 	go func() {
 		res := <-done
 		tcancel()
@@ -266,7 +279,7 @@ func (r *Runtime) runOnComputer(ctx context.Context, sess Session, runID, callID
 		Arguments:      args,
 		TimeoutMs:      uint64(timeout.Milliseconds()),
 	}, func(chunk protocol.ToolStreamParams) {
-		r.emit(sess.SessionID, runID, "tool_stream", map[string]any{"execution_id": execID, "tool_call_id": callID, "stream": chunk.Stream, "seq": chunk.Seq, "chunk": chunk.Chunk})
+		r.emit(sess.SessionID, runID, api.EventToolStream, api.ToolStream{ExecutionID: execID, ToolCallID: callID, Stream: chunk.Stream, Seq: chunk.Seq, Chunk: chunk.Chunk})
 	})
 }
 
@@ -298,7 +311,7 @@ func (r *Runtime) finishTaskTainted(ctx context.Context, t Task, status, result 
 	if err != nil || !ok {
 		return
 	}
-	r.emit(t.SessionID, "", "task_finished", map[string]any{"handle": t.Handle, "title": t.Title, "status": status})
+	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: status})
 	_, _ = r.Deliver(ctx, InboxItem{SessionID: t.SessionID, Kind: KindTaskDone, Sender: senderSystem, Taint: true,
 		Text: fmt.Sprintf("后台任务 %s（%s）%s。\n%s", t.Handle, t.Title, taskLabel(status), result), DedupeKey: "task:" + t.Handle})
 }
@@ -327,7 +340,7 @@ func (r *Runtime) toolSend(ctx context.Context, st *runState, c Call) Result {
 		if err != nil {
 			return errResult("发送失败：%v", err)
 		}
-		r.emit(id, st.runID, "message", map[string]any{"id": msg.ID, "direction": "out", "to": recipientUser, "text": text})
+		r.emit(id, st.runID, api.EventMessage, msg.Event(""))
 		st.spoke, st.owed = true, false
 		r.host.SentToUser(ctx, st.sess, st.emp.Name, text)
 		return Result{Output: "已发送给用户。"}
@@ -346,7 +359,7 @@ func (r *Runtime) toolSend(ctx context.Context, st *runState, c Call) Result {
 		return errResult("发送失败：%v", err)
 	}
 	msg, _ := r.store.AppendMessage(ctx, ChatMessage{SessionID: id, Direction: "out", Peer: BotRef(botID), PeerName: botName, Text: text})
-	r.emit(id, st.runID, "message", map[string]any{"id": msg.ID, "direction": "out", "to": BotRef(botID), "to_name": botName, "text": text})
+	r.emit(id, st.runID, api.EventMessage, msg.Event(""))
 	return Result{Output: fmt.Sprintf("已发送给 %s。对方回复会作为消息进入你的收件箱。", botName)}
 }
 
@@ -355,6 +368,7 @@ func (r *Runtime) toolRemindMe(ctx context.Context, st *runState, c Call) Result
 		At           string `json:"at"`
 		AfterMinutes int    `json:"after_minutes"`
 		Note         string `json:"note"`
+		PromiseTo    string `json:"promise_to"`
 	}
 	if err := json.Unmarshal(c.Args, &p); err != nil {
 		return errResult("参数无效：%v", err)
@@ -383,11 +397,15 @@ func (r *Runtime) toolRemindMe(ctx context.Context, st *runState, c Call) Result
 	if r.store.CountFuture(ctx, st.sess.SessionID, now.UnixMilli()) >= r.cfg.MaxReminders {
 		return errResult("待触发的提醒已达 %d 条上限。", r.cfg.MaxReminders)
 	}
-	it, _, err := r.store.Enqueue(ctx, InboxItem{SessionID: st.sess.SessionID, Kind: KindReminder, Sender: senderSystem, Text: p.Note, DeliverAtMs: at.UnixMilli()})
+	var data json.RawMessage
+	if p.PromiseTo = strings.TrimSpace(p.PromiseTo); p.PromiseTo != "" {
+		data, _ = json.Marshal(reminderData{PromiseTo: p.PromiseTo})
+	}
+	it, _, err := r.store.Enqueue(ctx, InboxItem{SessionID: st.sess.SessionID, Kind: KindReminder, Sender: senderSystem, Text: p.Note, Data: data, DeliverAtMs: at.UnixMilli()})
 	if err != nil {
 		return errResult("设置失败：%v", err)
 	}
-	r.emit(st.sess.SessionID, st.runID, "reminder_set", map[string]any{"id": it.ID, "deliver_at_ms": it.DeliverAtMs, "note": p.Note})
+	r.emit(st.sess.SessionID, st.runID, api.EventReminderSet, it.ReminderView())
 	return Result{Output: fmt.Sprintf("已设置提醒（%s），将在 %s 提醒你。", it.ID, at.Format("2006-01-02 15:04"))}
 }
 
@@ -447,11 +465,12 @@ func (r *Runtime) toolNotes(ctx context.Context, st *runState, c Call) Result {
 	if n := len([]rune(p.Notes)); n > r.cfg.NotesMaxChars {
 		return errResult("笔记 %d 字，超过上限 %d 字，请精简后重试。", n, r.cfg.NotesMaxChars)
 	}
-	if err := r.store.SaveNotes(ctx, st.sess.SessionID, p.Notes); err != nil {
+	version, err := r.store.SaveNotes(ctx, st.sess.SessionID, p.Notes)
+	if err != nil {
 		return errResult("保存失败：%v", err)
 	}
-	st.sess.Notes = p.Notes
-	r.emit(st.sess.SessionID, st.runID, "notes_updated", map[string]any{"reason": "tool"})
+	st.sess.Notes, st.sess.NotesVersion = p.Notes, version
+	r.emit(st.sess.SessionID, st.runID, api.EventNotesUpdated, api.NotesUpdated{NotesVersion: version, Reason: "tool"})
 	return Result{Output: "笔记已更新。"}
 }
 
@@ -503,6 +522,6 @@ func (r *Runtime) CancelTask(ctx context.Context, t Task) bool {
 	if cancel != nil {
 		cancel()
 	}
-	r.emit(t.SessionID, "", "task_finished", map[string]any{"handle": t.Handle, "title": t.Title, "status": taskCancelled})
+	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: taskCancelled})
 	return true
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/control/sso"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/policy"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
@@ -41,7 +42,7 @@ func (cp *ControlPlane) autoResolvePendingToolGate(ctx context.Context, caller t
 				continue
 			}
 		}
-		_ = cp.respondAction(ctx, caller, a.ActionID, agent.Decision{Allow: true, Via: "app_connect"})
+		_ = cp.respondAction(ctx, a.ActionID, agent.Decision{Allow: true, Via: api.ViaSystem})
 	}
 }
 

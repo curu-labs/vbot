@@ -155,7 +155,7 @@ func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Reques
 		cp.serveBotMemoriesHTTP(w, r)
 		return
 	}
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -190,7 +190,7 @@ func (cp *ControlPlane) serveBotUploadHTTP(w http.ResponseWriter, r *http.Reques
 }
 
 func (cp *ControlPlane) serveDeliverableContentHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return

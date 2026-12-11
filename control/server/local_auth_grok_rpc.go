@@ -37,7 +37,7 @@ func writeHTTPErrorJSON(w http.ResponseWriter, status int, msg string) {
 
 // serveLocalLoginHTTP handles `POST /auth/local/login` and `POST /api/auth/login` (`VBOT-9`).
 func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -76,14 +76,10 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 		DisplayName: acc.Username,
 	}
 	isAdmin := acc.IsAdmin || cp.isAdminPrincipal(r.Context(), prin)
-	token := prin.OrgID + ":" + prin.UserID
-	if cp.Authn != nil && cp.Authn.Enabled() {
-		signed, serr := cp.Authn.SignToken(prin)
-		if serr != nil {
-			writeHTTPErrorJSON(w, http.StatusInternalServerError, "签发登录凭证失败")
-			return
-		}
-		token = signed
+	token, serr := cp.Authn.SignToken(prin)
+	if serr != nil {
+		writeHTTPErrorJSON(w, http.StatusInternalServerError, "签发登录凭证失败")
+		return
 	}
 	writeJSON(w, map[string]any{
 		"token":    token,
@@ -96,7 +92,7 @@ func (cp *ControlPlane) serveLocalLoginHTTP(w http.ResponseWriter, r *http.Reque
 
 // serveLocalPasswordHTTP handles `POST /api/auth/password` (`VBOT-9`).
 func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -140,7 +136,7 @@ func (cp *ControlPlane) serveLocalPasswordHTTP(w http.ResponseWriter, r *http.Re
 
 // serveAdminUsersHTTP handles `POST /api/admin/users` (`VBOT-9`).
 func (cp *ControlPlane) serveAdminUsersHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return

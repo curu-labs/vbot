@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/takeover"
 	"github.com/curu-labs/vbot-controld/control/vcodercloud"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -32,9 +34,11 @@ import (
 )
 
 const (
-	CodeUnauthorized  = -32001
-	CodeForbidden     = -32003
-	CodeQuotaExceeded = -32029
+	CodeUnauthorized  = api.CodeUnauthorized
+	CodeForbidden     = api.CodeForbidden
+	CodeNotFound      = api.CodeNotFound
+	CodeConflict      = api.CodeConflict
+	CodeQuotaExceeded = api.CodeQuotaExceeded
 )
 
 // ControlPlane exposes `/ws/runner`, `/ws/client`, `/rpc`, `/internal/runner-rpc`, `/auth/*`, `/healthz`,
@@ -46,8 +50,10 @@ type ControlPlane struct {
 	IsPostgres bool
 	Runners    *runner.Hub
 	// Provider is the platform model provider for users without their own.
-	Provider              llm.Provider
-	Authn                 *tenant.Authenticator
+	Provider llm.Provider
+	Authn    *tenant.Authenticator
+	// verifyBearer replaces Authn's token check; only tests set it.
+	verifyBearer          func(token string) (tenant.Principal, error)
 	WebSearch             *websearch.Search
 	Catalog               *llm.ModelCatalog
 	DefaultModel          string
@@ -94,11 +100,9 @@ type ControlPlane struct {
 	upgrader              websocket.Upgrader
 }
 
-func NewControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider) *ControlPlane {
-	return NewAuthenticatedControlPlane(rt, runners, provider, tenant.NewAuthenticator(""))
-}
-
 // NewAuthenticatedControlPlane wires the control plane as the runtime's host.
+// Without an authenticator (or with one lacking a secret) every client request
+// is refused.
 func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider, authn *tenant.Authenticator) *ControlPlane {
 	if authn == nil {
 		authn = tenant.NewAuthenticator("")
@@ -111,9 +115,10 @@ func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provid
 		Authn:        authn,
 		Catalog:      cat,
 		DefaultModel: defModel,
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
+	}
+	cp.upgrader = websocket.Upgrader{
+		CheckOrigin:  func(r *http.Request) bool { return cp.originAllowed(r, r.Header.Get("Origin")) },
+		Subprotocols: []string{clientSubprotocol},
 	}
 	if rt != nil {
 		rt.SetHost(cp)
@@ -149,7 +154,7 @@ func (cp *ControlPlane) credentialVault() *ecosystem.Vault {
 func (cp *ControlPlane) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w)
+		cp.setCORS(w, r)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -208,8 +213,40 @@ func (cp *ControlPlane) Handler() http.Handler {
 	return mux
 }
 
-func setCORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+// DefaultAllowedOrigins are the browser origins of the Tauri desktop app,
+// always allowed (C2 §1.1).
+var DefaultAllowedOrigins = []string{"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}
+
+// originAllowed reports whether a browser origin may call the client API: the
+// desktop app, an origin listed in AllowedOrigins (VBOT_ALLOWED_ORIGINS), or
+// the server's own origin (the web app it serves). Requests without an Origin
+// header come from non-browser clients and are not subject to it.
+func (cp *ControlPlane) originAllowed(r *http.Request, origin string) bool {
+	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
+	if origin == "" {
+		return true
+	}
+	for _, list := range [][]string{DefaultAllowedOrigins, cp.AllowedOrigins} {
+		for _, o := range list {
+			if strings.EqualFold(strings.TrimRight(strings.TrimSpace(o), "/"), origin) {
+				return true
+			}
+		}
+	}
+	if u, err := url.Parse(origin); err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	return false
+}
+
+// setCORS allows the request's origin when it is on the allowlist.
+func (cp *ControlPlane) setCORS(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if origin == "" || !cp.originAllowed(r, origin) {
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Add("Vary", "Origin")
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 }
@@ -237,12 +274,21 @@ func (cp *ControlPlane) serveWebBotSPA(distDir string) http.Handler {
 	})
 }
 
+// authenticateRequest authenticates a client request by its Authorization
+// header. Tokens are never accepted in the URL.
 func (cp *ControlPlane) authenticateRequest(r *http.Request) (tenant.Principal, error) {
-	hdr := r.Header.Get("Authorization")
-	if hdr == "" {
-		hdr = r.URL.Query().Get("token")
+	return cp.authenticateToken(r.Header.Get("Authorization"))
+}
+
+func (cp *ControlPlane) authenticateToken(token string) (tenant.Principal, error) {
+	verify := cp.verifyBearer
+	if verify == nil {
+		if cp.Authn == nil {
+			return tenant.Principal{}, tenant.ErrUnauthorized
+		}
+		verify = cp.Authn.VerifyBearer
 	}
-	prin, err := cp.Authn.VerifyBearer(hdr)
+	prin, err := verify(token)
 	if err != nil {
 		return tenant.Principal{}, err
 	}
@@ -341,7 +387,7 @@ func inferRequestOrigin(r *http.Request) string {
 }
 
 func (cp *ControlPlane) serveAuthConfig(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -419,16 +465,10 @@ func (cp *ControlPlane) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 			DisplayName: strings.Split(user, "@")[0],
 			ExpUnix:     time.Now().Add(24 * time.Hour).Unix(),
 		}
-		var tok string
-		if cp.Authn != nil && cp.Authn.Enabled() {
-			var err error
-			tok, err = cp.Authn.SignToken(prin)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-		} else {
-			tok = prin.OrgID + ":" + prin.UserID
+		tok, err := cp.Authn.SignToken(prin)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
 		http.Redirect(w, r, buildClientTokenFragmentRedirect(safeOrigin, tok, prin), http.StatusFound)
 		return
@@ -459,7 +499,7 @@ func (cp *ControlPlane) serveAuthCallback(w http.ResponseWriter, r *http.Request
 }
 
 func (cp *ControlPlane) serveAuthTokenExchange(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -506,8 +546,35 @@ func buildClientTokenFragmentRedirect(origin, vcoderJWT string, prin tenant.Prin
 	return fmt.Sprintf("%s#%s", base, frag.Encode())
 }
 
+// WebSocket subprotocols of the client API (C2 §1.1): a browser announces
+// "vbot.v2" and passes its JWT as "vbot.jwt.<jwt>", since it cannot set headers.
+const (
+	clientSubprotocol    = "vbot.v2"
+	jwtSubprotocolPrefix = "vbot.jwt."
+)
+
+// wsToken finds the client's credentials on a WebSocket upgrade: the JWT
+// subprotocol, else the Authorization header (non-browser clients).
+func wsToken(r *http.Request) string {
+	for _, p := range websocket.Subprotocols(r) {
+		if strings.HasPrefix(p, jwtSubprotocolPrefix) {
+			return strings.TrimPrefix(p, jwtSubprotocolPrefix)
+		}
+	}
+	return r.Header.Get("Authorization")
+}
+
 func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
-	caller, err := cp.authenticateRequest(r)
+	if origin := r.Header.Get("Origin"); !cp.originAllowed(r, origin) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	offered := websocket.Subprotocols(r)
+	if len(offered) > 0 && !slices.Contains(offered, clientSubprotocol) {
+		http.Error(w, "unsupported client protocol; this server speaks "+clientSubprotocol, http.StatusBadRequest)
+		return
+	}
+	caller, err := cp.authenticateToken(wsToken(r))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
@@ -615,7 +682,7 @@ func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cp *ControlPlane) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -744,9 +811,9 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		}
 		return map[string]any{"released": true}, nil
 
-	case "session.get", "session.list", "session.history", "session.delete", "session.set_model",
-		"turn.submit", "turn.cancel", "queue.remove", "queue.clear", "queue.steer", "queue.update",
-		"approval.respond", "question.respond", "session.notes":
+	case "session.get", "session.list", "session.history", "session.notes", "session.stream",
+		"turn.submit", "turn.cancel", "queue.remove", "queue.clear", "queue.update", "tasks.cancel",
+		"approval.respond", "question.respond":
 		return cp.handleSessionRPC(ctx, caller, method, params)
 
 	case "runner.list":
@@ -816,6 +883,10 @@ func mapDomainError(err error) *protocol.RpcError {
 		return &protocol.RpcError{Code: CodeForbidden, Message: err.Error()}
 	case errors.Is(err, tenant.ErrQuotaExceeded):
 		return &protocol.RpcError{Code: CodeQuotaExceeded, Message: err.Error()}
+	case errors.Is(err, agent.ErrSessionNotFound), errors.Is(err, agent.ErrActionNotFound), errors.Is(err, agent.ErrTaskNotFound):
+		return &protocol.RpcError{Code: CodeNotFound, Message: err.Error()}
+	case errors.Is(err, agent.ErrActionDecided):
+		return &protocol.RpcError{Code: CodeConflict, Message: err.Error()}
 	case ecosystem.IsValidationError(err):
 		return &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}
 	default:

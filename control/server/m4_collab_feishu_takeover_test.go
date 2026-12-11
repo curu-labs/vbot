@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -232,16 +233,16 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	postFeishuEvent("ev_task_1", "请检查并修复 auth.go 的并发问题")
 
 	// 4. Wait until SWE's `request_takeover` is a pending takeover action (and a Feishu card is pushed!)
-	var takeoverGate PendingInboxItem
+	var takeoverGate api.PendingActionItem
 	waitFor(t, "SWE takeover action", func() bool {
 		rawInbox := rpcCall("pending.list", map[string]any{})
 		var wrap struct {
-			Items []PendingInboxItem `json:"items"`
+			Items []api.PendingActionItem `json:"items"`
 		}
 		_ = json.Unmarshal(rawInbox, &wrap)
-		if len(wrap.Items) == 1 && wrap.Items[0].GateKind == agent.ActionTakeover {
+		if len(wrap.Items) == 1 && wrap.Items[0].Kind == api.ActionTakeover {
 			takeoverGate = wrap.Items[0]
-			return feishuCardPushed.Load() >= 1
+			return true
 		}
 		return false
 	})
@@ -250,14 +251,24 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	if !chiefGotReviewerReply.Load() {
 		t.Fatalf("expected Chief Bot to receive the PR Reviewer's reply in its inbox")
 	}
-	if takeoverGate.GateID == "" || takeoverGate.BotID != sweBot.BotID || takeoverGate.ToolName != "request_takeover" {
+	if takeoverGate.ActionID == "" || takeoverGate.BotID != sweBot.BotID || takeoverGate.SessionID != sweBot.SessionID || takeoverGate.ToolName != "request_takeover" {
 		t.Fatalf("expected SWE Bot takeover action after Chief delegation, got %+v", takeoverGate)
 	}
 	if sess, _ := cp.Agent.Store().GetSession(context.Background(), sweBot.SessionID); sess.Status != agent.SessionWaiting {
 		t.Fatalf("expected SWE session waiting on the takeover, got %q", sess.Status)
 	}
-	if feishuCardPushed.Load() < 1 {
-		t.Fatalf("expected interactive card to be pushed to Feishu")
+	// A takeover can only be completed from the desktop: Feishu gets a notice, not a card.
+	if n := feishuCardPushed.Load(); n != 0 {
+		t.Fatalf("expected no approval card on Feishu for a takeover, got %d", n)
+	}
+	feishuTextsMu.Lock()
+	notified := false
+	for _, txt := range feishuTexts {
+		notified = notified || strings.Contains(txt, "接管")
+	}
+	feishuTextsMu.Unlock()
+	if !notified {
+		t.Fatalf("expected a Feishu notice asking the user to take over the desktop, got %q", feishuTexts)
 	}
 
 	// The duplicate Feishu event reached the chief once; colleague messages carry the sender bot.
@@ -273,6 +284,17 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}
 	if got := sentToUser(t, cp, chiefBot.SessionID); len(got) != 1 {
 		t.Fatalf("expected the chief to acknowledge the user once so far, got %q", got)
+	}
+
+	// A takeover is not an approval or a question: only takeover.release completes it.
+	for method, params := range map[string]map[string]any{
+		"approval.respond": {"action_id": takeoverGate.ActionID, "decision": "allow_once"},
+		"question.respond": {"action_id": takeoverGate.ActionID, "answers": map[string]string{"default": "ok"}},
+	} {
+		resp := callRPC(t, srv.Config.Handler, "acme:m4-user", method, params)
+		if resp.Error == nil || resp.Error.Code != api.CodeInvalidParams {
+			t.Fatalf("expected %s on a takeover action to be -32602, got %+v", method, resp.Error)
+		}
 	}
 
 	// 5. Acquire Desktop Takeover -> verify `browser_*` is blocked while user controls screen -> Release Takeover -> verify auto-resume & Feishu card sync!
@@ -301,7 +323,11 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		"bot_id":  sweBot.BotID,
 		"conn_id": "desk_win_1",
 	})
-	if !strings.Contains(string(rawRel), `"resumed_gate":true`) {
+	var rel struct {
+		Released          bool     `json:"released"`
+		ResolvedActionIDs []string `json:"resolved_action_ids"`
+	}
+	if err := json.Unmarshal(rawRel, &rel); err != nil || !rel.Released || len(rel.ResolvedActionIDs) != 1 || rel.ResolvedActionIDs[0] != takeoverGate.ActionID {
 		t.Fatalf("expected takeover.release to resolve the pending takeover action, got %s", string(rawRel))
 	}
 
@@ -316,15 +342,37 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	if acts, _ := cp.Agent.Store().PendingActions(ctx, sweBot.SessionID); len(acts) != 0 {
 		t.Fatalf("expected no pending actions after handback, got %+v", acts)
 	}
-	if patched, _ := feishuCardPatched.Load().(string); !strings.Contains(patched, "桌面端") {
-		t.Fatalf("expected Feishu card to be patched as resolved on Desktop, got %q", patched)
+	// The SWE stream tells clients about the takeover with its own event kinds.
+	sweEvents, _ := cp.Agent.Store().ListEventsSince(ctx, sweBot.SessionID, 0)
+	seen := map[string]bool{}
+	for _, e := range sweEvents {
+		switch e.Kind {
+		case api.EventTakeoverRequested:
+			var p api.TakeoverRequested
+			seen[e.Kind] = json.Unmarshal(e.Payload, &p) == nil && p.ActionID == takeoverGate.ActionID &&
+				p.Kind == api.ActionTakeover && p.BotID == sweBot.BotID && p.ToolCallID == takeoverGate.ToolCallID
+		case api.EventTakeoverResolved:
+			var p api.TakeoverResolved
+			seen[e.Kind] = json.Unmarshal(e.Payload, &p) == nil && p.ActionID == takeoverGate.ActionID &&
+				p.BotID == sweBot.BotID && p.Decision == "released" && p.Via == api.ViaDesktop
+		case api.EventDesktopTaken, api.EventDesktopReleased:
+			var p api.DesktopTakeover
+			seen[e.Kind] = json.Unmarshal(e.Payload, &p) == nil && p.BotID == sweBot.BotID && p.ConnID == "desk_win_1"
+		case api.EventApprovalRequested, api.EventApprovalResolved:
+			t.Fatalf("a takeover must not be reported as an approval, got %s %s", e.Kind, e.Payload)
+		}
+	}
+	for _, kind := range []string{api.EventTakeoverRequested, api.EventTakeoverResolved, api.EventDesktopTaken, api.EventDesktopReleased} {
+		if !seen[kind] {
+			t.Fatalf("expected a well-formed %s event in the SWE stream, got %+v", kind, sweEvents)
+		}
 	}
 
 	// 6. Verify late duplicate Feishu button callback on already-resolved action is a safe no-op!
 	dupCardBody, _ := json.Marshal(map[string]any{
 		"action": map[string]any{
 			"value": map[string]any{
-				"approval_id": takeoverGate.GateID,
+				"approval_id": takeoverGate.ActionID,
 				"session_id":  sweBot.SessionID,
 				"decision":    "allow_once",
 			},
@@ -338,8 +386,13 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	_ = json.NewDecoder(dupResp.Body).Decode(&dupOut)
 	_ = dupResp.Body.Close()
 	toastBytes, _ := json.Marshal(dupOut)
-	if !strings.Contains(string(toastBytes), "已在桌面端或其他入口处理完毕") {
-		t.Fatalf("expected idempotent already-resolved toast on duplicate Feishu callback, got %s", string(toastBytes))
+	// A takeover is only completed by takeover.release (C2 §2.2 (2)) and has no
+	// Feishu card: a forged approval callback on it must not succeed.
+	if strings.Contains(string(toastBytes), `"success"`) {
+		t.Fatalf("expected a forged Feishu callback for the takeover to fail, got %s", string(toastBytes))
+	}
+	if a, _ := cp.Agent.Store().GetAction(ctx, takeoverGate.ActionID); a.Status != "approved" {
+		t.Fatalf("expected the takeover action to stay resolved by the release, got %+v", a)
 	}
 	if sweCalls := m4Inbound(t, cp, sweBot.SessionID, "bot:"+chiefBot.BotID); len(sweCalls) != 1 {
 		t.Fatalf("duplicate callback must not re-deliver work, got %q", sweCalls)

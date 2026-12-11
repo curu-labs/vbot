@@ -67,7 +67,7 @@ func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller t
 
 // serveSessionExportHTTP serves `GET /api/sessions/{id}/export.md` as a downloadable `.md` attachment.
 func (cp *ControlPlane) serveSessionExportHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return

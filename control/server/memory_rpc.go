@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/curu-labs/vbot-controld/control/office"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"log"
 	"net/http"
 	"strings"
@@ -88,13 +89,7 @@ func resolveBotWriteScope(rawScope string, b bot.Bot) (string, error) {
 }
 
 func (cp *ControlPlane) emitMemoryChanged(ctx context.Context, sessionID, turnID, scope, botID, action, memoryID string, demoted int) {
-	cp.emitEvent(ctx, sessionID, turnID, "memory_changed", map[string]any{
-		"scope":     scope,
-		"bot_id":    botID,
-		"action":    action,
-		"memory_id": memoryID,
-		"demoted":   demoted,
-	})
+	cp.emitEvent(ctx, sessionID, turnID, api.EventMemoryChanged, api.MemoryChanged{BotID: botID, Scope: scope})
 }
 
 // ExecuteScopedMemoryTool implements `office.ScopedMemoryHooks` (`VBOT-1`, `VBOT-2`, `VBOT-4`, `VBOT-30`).
@@ -1006,7 +1001,7 @@ func (cp *ControlPlane) serveScopedMemoriesHTTP(w http.ResponseWriter, r *http.R
 }
 
 func (cp *ControlPlane) serveBotMemoriesHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1026,7 +1021,7 @@ func (cp *ControlPlane) serveBotMemoriesHTTP(w http.ResponseWriter, r *http.Requ
 }
 
 func (cp *ControlPlane) serveTeamMemoriesHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1041,7 +1036,7 @@ func (cp *ControlPlane) serveTeamMemoriesHTTP(w http.ResponseWriter, r *http.Req
 }
 
 func (cp *ControlPlane) serveMemoryJournalHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return

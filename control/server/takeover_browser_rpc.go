@@ -10,6 +10,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/takeover"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox"
@@ -103,10 +104,7 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 			return nil, mapDomainError(err), true
 		}
 		lease := cp.ensureTakeoverCoordinator().Acquire(b.BotID, p.ConnID, p.TargetURL, time.Now())
-		cp.emitEvent(ctx, b.SessionID, "", "desktop_taken", map[string]any{
-			"bot_id":  b.BotID,
-			"conn_id": lease.ConnID,
-		})
+		cp.emitEvent(ctx, b.SessionID, "", api.EventDesktopTaken, api.DesktopTakeover{BotID: b.BotID, ConnID: lease.ConnID})
 		return lease, nil, true
 
 	case "takeover.touch":
@@ -117,14 +115,17 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
-		ok := cp.ensureTakeoverCoordinator().Touch(p.BotID, p.ConnID, time.Now())
-		return map[string]any{"ok": ok}, nil, true
+		if bots := cp.ensureBotStore(); bots != nil {
+			if _, err := bots.GetBot(ctx, caller, p.BotID); err != nil {
+				return nil, mapDomainError(err), true
+			}
+		}
+		coord := cp.ensureTakeoverCoordinator()
+		ok := coord.Touch(p.BotID, p.ConnID, time.Now())
+		return map[string]any{"ok": ok, "lease_until_ms": coord.Status(p.BotID).LeaseUntilMs}, nil, true
 
 	case "takeover.release":
-		var p struct {
-			BotID  string `json:"bot_id"`
-			ConnID string `json:"conn_id"`
-		}
+		var p api.TakeoverReleaseParams
 		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" {
 			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing bot_id"}, true
 		}
@@ -137,24 +138,22 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 			return nil, mapDomainError(err), true
 		}
 		released := cp.ensureTakeoverCoordinator().Release(b.BotID, p.ConnID)
-		cp.emitEvent(ctx, b.SessionID, "", "desktop_released", map[string]any{
-			"bot_id": b.BotID,
-			"reason": "manual",
-		})
-		resumedGate := false
+		cp.emitEvent(ctx, b.SessionID, "", api.EventDesktopReleased, api.DesktopTakeover{BotID: b.BotID, ConnID: p.ConnID, Reason: "manual"})
+		// Handing the desktop back is the only way a takeover action completes.
+		resolved := []string{}
 		if cp.Agent != nil {
 			if pending, perr := cp.Agent.Store().PendingActions(ctx, b.SessionID); perr == nil {
 				for _, a := range pending {
 					if a.Kind != agent.ActionTakeover {
 						continue
 					}
-					if cp.respondAction(ctx, caller, a.ActionID, agent.Decision{Allow: true, Via: "desktop"}) == nil {
-						resumedGate = true
+					if cp.respondAction(ctx, a.ActionID, agent.Decision{Allow: true, Via: api.ViaDesktop, Feedback: p.Note}) == nil {
+						resolved = append(resolved, a.ActionID)
 					}
 				}
 			}
 		}
-		return map[string]any{"released": released, "resumed_gate": resumedGate}, nil, true
+		return map[string]any{"released": released, "resolved_action_ids": resolved}, nil, true
 	}
 	return nil, nil, false
 }

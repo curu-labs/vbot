@@ -9,18 +9,11 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider"
 )
-
-type PendingInboxItem struct {
-	pendingGateView
-	SessionID string `json:"session_id"`
-	BotID     string `json:"bot_id,omitempty"`
-	BotName   string `json:"bot_name,omitempty"`
-	BotAvatar string `json:"bot_avatar,omitempty"`
-}
 
 func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	cp.botsMu.Lock()
@@ -407,7 +400,18 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return map[string]any{"schedules": scheds, "wakeups": []any{}}, nil, true
+		reminders := []api.ReminderView{}
+		if b, err := st.GetBot(ctx, caller, p.BotID); err == nil && b.SessionID != "" && cp.Agent != nil {
+			if items, err := cp.Agent.Store().PendingInbox(ctx, b.SessionID); err == nil {
+				now := time.Now().UnixMilli()
+				for _, it := range items {
+					if it.Kind == agent.KindReminder && it.DeliverAtMs > now {
+						reminders = append(reminders, it.ReminderView())
+					}
+				}
+			}
+		}
+		return map[string]any{"schedules": scheds, "reminders": reminders}, nil, true
 
 	case "bot.schedules.save":
 		var in bot.SaveScheduleInput
@@ -580,7 +584,7 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		return created, nil, true
 
 	case "pending.list":
-		items := []PendingInboxItem{}
+		items := []api.PendingActionItem{}
 		botBySession := make(map[string]bot.Bot)
 		if st != nil {
 			if bots, err := st.ListBots(ctx, caller); err == nil {
@@ -595,7 +599,7 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 				return nil, mapDomainError(err), true
 			}
 			for _, a := range acts {
-				item := PendingInboxItem{pendingGateView: gateOf(a), SessionID: a.SessionID}
+				item := api.PendingActionItem{PendingActionView: a.View()}
 				if b, ok := botBySession[a.SessionID]; ok {
 					item.BotID, item.BotName, item.BotAvatar = b.BotID, b.Name, b.Avatar
 				}

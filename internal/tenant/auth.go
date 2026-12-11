@@ -30,10 +30,6 @@ type Principal struct {
 	ExpUnix     int64  `json:"exp,omitempty"`
 }
 
-func DefaultDevPrincipal() Principal {
-	return Principal{OrgID: "org_default", UserID: "user_default"}
-}
-
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
 	return context.WithValue(ctx, ctxKey{}, p)
 }
@@ -52,7 +48,7 @@ type TokenVerifier interface {
 }
 
 // Authenticator verifies HMAC-SHA256 signed JWTs (for Web/Desktop/CLI users and Runner devices).
-// When `secret` is empty (local dev/single-user mode), unauthenticated requests map to `DefaultDevPrincipal()`.
+// It fails closed: without a secret every token is rejected.
 type Authenticator struct {
 	secret []byte
 }
@@ -87,17 +83,7 @@ func (a *Authenticator) VerifyBearer(rawAuthHeaderOrToken string) (Principal, er
 	if strings.HasPrefix(strings.ToLower(tok), "bearer ") {
 		tok = strings.TrimSpace(tok[7:])
 	}
-	if !a.Enabled() {
-		if tok == "" {
-			return DefaultDevPrincipal(), nil
-		}
-		// Allow lightweight `org:user` test tokens when HMAC secret is unset, or static runner tokens.
-		if parts := strings.SplitN(tok, ":", 2); len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-			return Principal{OrgID: parts[0], UserID: parts[1]}, nil
-		}
-		return DefaultDevPrincipal(), nil
-	}
-	if tok == "" {
+	if !a.Enabled() || tok == "" {
 		return Principal{}, ErrUnauthorized
 	}
 

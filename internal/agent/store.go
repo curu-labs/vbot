@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/cluster"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/google/uuid"
@@ -146,6 +147,7 @@ func (s *Store) initSchema() error {
 		`CREATE TABLE IF NOT EXISTS agent_actions (
 			id TEXT PRIMARY KEY,
 			session_id TEXT NOT NULL,
+			run_id TEXT NOT NULL DEFAULT '',
 			kind TEXT NOT NULL,
 			tool_call_id TEXT NOT NULL DEFAULT '',
 			tool_name TEXT NOT NULL,
@@ -302,10 +304,14 @@ func (s *Store) SetStatus(ctx context.Context, sessionID, status, runID string) 
 	return err
 }
 
-// SaveNotes replaces the employee's notes.
-func (s *Store) SaveNotes(ctx context.Context, sessionID, notes string) error {
-	_, err := s.exec(ctx, `UPDATE agent_sessions SET notes_md = ?, notes_version = notes_version + 1, updated_at_ms = ? WHERE session_id = ?`, notes, nowMs(), sessionID)
-	return err
+// SaveNotes replaces the employee's notes and returns the new notes version.
+func (s *Store) SaveNotes(ctx context.Context, sessionID, notes string) (int64, error) {
+	if _, err := s.exec(ctx, `UPDATE agent_sessions SET notes_md = ?, notes_version = notes_version + 1, updated_at_ms = ? WHERE session_id = ?`, notes, nowMs(), sessionID); err != nil {
+		return 0, err
+	}
+	var v int64
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT notes_version FROM agent_sessions WHERE session_id = ?`), sessionID).Scan(&v)
+	return v, err
 }
 
 func (s *Store) SetWindowStart(ctx context.Context, sessionID string, seq int64) error {
@@ -364,6 +370,53 @@ func (s *Store) ListEntries(ctx context.Context, sessionID string, fromSeq, toSe
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// ListEntriesBefore pages the stream backwards: up to limit entries with seq
+// below beforeSeq (0 = from the end), optionally of one run, oldest first.
+func (s *Store) ListEntriesBefore(ctx context.Context, sessionID string, beforeSeq int64, runID string, limit int) ([]Entry, error) {
+	q := `SELECT seq FROM agent_entries WHERE session_id = ?`
+	args := []any{sessionID}
+	if beforeSeq > 0 {
+		q += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	if runID != "" {
+		q += ` AND run_id = ?`
+		args = append(args, runID)
+	}
+	q += ` ORDER BY seq DESC LIMIT ` + strconv.Itoa(limit)
+	var from, to int64
+	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if to == 0 {
+			to = seq
+		}
+		from = seq
+	}
+	rows.Close()
+	if to == 0 {
+		return nil, rows.Err()
+	}
+	entries, err := s.ListEntries(ctx, sessionID, from, to, 0)
+	if err != nil || runID == "" {
+		return entries, err
+	}
+	out := entries[:0]
+	for _, e := range entries {
+		if e.RunID == runID {
+			out = append(out, e)
+		}
+	}
+	return out, nil
 }
 
 // ── Chat messages ───────────────────────────────────────────────────────────
@@ -497,6 +550,15 @@ func (s *Store) ClaimDue(ctx context.Context, sessionID string, at int64) ([]Inb
 		}
 	}
 	return out, nil
+}
+
+// FindByDedupe returns the inbox item holding a dedupe key.
+func (s *Store) FindByDedupe(ctx context.Context, key string) (InboxItem, bool, error) {
+	items, err := s.queryInbox(ctx, `SELECT `+inboxCols+` FROM agent_inbox WHERE dedupe_key = ? LIMIT 1`, key)
+	if err != nil || len(items) == 0 {
+		return InboxItem{}, false, err
+	}
+	return items[0], true, nil
 }
 
 // HasDue reports whether the session has due pending items.
@@ -633,7 +695,7 @@ func (s *Store) GetTask(ctx context.Context, handle string) (Task, error) {
 		return Task{}, err
 	}
 	if len(ts) == 0 {
-		return Task{}, sql.ErrNoRows
+		return Task{}, ErrTaskNotFound
 	}
 	return ts[0], nil
 }
@@ -660,12 +722,12 @@ func (s *Store) CreateAction(ctx context.Context, a Action) (Action, error) {
 	}
 	a.Status = statusPending
 	a.CreatedAtMs = nowMs()
-	_, err := s.exec(ctx, `INSERT INTO agent_actions (id, session_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ActionID, a.SessionID, a.Kind, a.ToolCallID, a.ToolName, string(a.Arguments), a.Reason, string(a.Preview), boolInt(a.Tainted), a.Status, a.CreatedAtMs)
+	_, err := s.exec(ctx, `INSERT INTO agent_actions (id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, status, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ActionID, a.SessionID, a.RunID, a.Kind, a.ToolCallID, a.ToolName, string(a.Arguments), a.Reason, string(a.Preview), boolInt(a.Tainted), a.Status, a.CreatedAtMs)
 	return a, err
 }
 
-const actionCols = `id, session_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, status, created_at_ms`
+const actionCols = `id, session_id, run_id, kind, tool_call_id, tool_name, args_json, reason, preview_json, tainted, status, created_at_ms`
 
 func (s *Store) queryActions(ctx context.Context, q string, args ...any) ([]Action, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(q), args...)
@@ -678,7 +740,7 @@ func (s *Store) queryActions(ctx context.Context, q string, args ...any) ([]Acti
 		var a Action
 		var args, preview string
 		var tainted int
-		if err := rows.Scan(&a.ActionID, &a.SessionID, &a.Kind, &a.ToolCallID, &a.ToolName, &args, &a.Reason, &preview, &tainted, &a.Status, &a.CreatedAtMs); err != nil {
+		if err := rows.Scan(&a.ActionID, &a.SessionID, &a.RunID, &a.Kind, &a.ToolCallID, &a.ToolName, &args, &a.Reason, &preview, &tainted, &a.Status, &a.CreatedAtMs); err != nil {
 			return nil, err
 		}
 		if args != "" {
@@ -723,7 +785,7 @@ func (s *Store) PendingActions(ctx context.Context, sessionID string) ([]Action,
 
 // PendingActionsForUser lists every pending action of a user's employees.
 func (s *Store) PendingActionsForUser(ctx context.Context, orgID, userID string) ([]Action, error) {
-	return s.queryActions(ctx, `SELECT a.id, a.session_id, a.kind, a.tool_call_id, a.tool_name, a.args_json, a.reason, a.preview_json, a.tainted, a.status, a.created_at_ms
+	return s.queryActions(ctx, `SELECT a.id, a.session_id, a.run_id, a.kind, a.tool_call_id, a.tool_name, a.args_json, a.reason, a.preview_json, a.tainted, a.status, a.created_at_ms
 		FROM agent_actions a JOIN agent_sessions s ON s.session_id = a.session_id
 		WHERE s.org_id = ? AND s.user_id = ? AND a.status = ? ORDER BY a.created_at_ms ASC`, orgID, userID, statusPending)
 }
@@ -736,9 +798,7 @@ func (s *Store) StaleActions(ctx context.Context, cutoffMs int64) ([]Action, err
 // ── Client events ───────────────────────────────────────────────────────────
 
 // transientEvent kinds stream through the bus only.
-func transientEvent(kind string) bool {
-	return kind == "thinking_delta" || kind == "tool_stream" || kind == protocol.EventActivity
-}
+func transientEvent(kind string) bool { return api.Transient(kind) }
 
 // AppendEvent publishes a client event and persists the non-transient ones.
 func (s *Store) AppendEvent(ctx context.Context, sessionID, runID, kind string, payload any) (protocol.SessionEventParams, error) {

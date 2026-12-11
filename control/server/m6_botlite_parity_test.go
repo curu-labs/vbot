@@ -20,6 +20,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -178,12 +179,14 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 	}
 
 	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
-		"session_id":  aliceBot.SessionID,
-		"approval_id": act.ActionID,
-		"decision":    "allow_once",
+		"action_id": act.ActionID,
+		"decision":  "allow_once",
 	})
 	if appResp.Error != nil {
 		t.Fatalf("approval.respond failed: %+v", appResp.Error)
+	}
+	if r := m6Respond(t, appResp); !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
+		t.Fatalf("approval.respond = %+v", r)
 	}
 	m6WaitSent(t, h, aliceBot.SessionID, "已保存技能 weekly-sync")
 	waitSessionIdle(t, h.cp, aliceBot.SessionID)
@@ -746,12 +749,14 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	}
 
 	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
-		"session_id":  revBot.SessionID,
-		"approval_id": act.ActionID,
-		"decision":    "allow_once",
+		"action_id": act.ActionID,
+		"decision":  "allow_once",
 	})
 	if appResp.Error != nil {
 		t.Fatalf("approval.respond failed: %+v", appResp.Error)
+	}
+	if r := m6Respond(t, appResp); !r.OK || r.ActionID != act.ActionID || r.Status != "approved" {
+		t.Fatalf("approval.respond = %+v", r)
 	}
 	m6WaitSent(t, h, revBot.SessionID, "已复查并标记线程 9001 已解决")
 	waitSessionIdle(t, h.cp, revBot.SessionID)
@@ -1112,4 +1117,14 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 	if bobBlocked.Error == nil || bobBlocked.Error.Code != CodeForbidden {
 		t.Fatalf("expected disabled user Bob blocked with CodeForbidden, got %+v", bobBlocked.Error)
 	}
+}
+
+// m6Respond decodes an approval.respond / question.respond result.
+func m6Respond(t *testing.T, f protocol.RawFrame) api.ActionRespondResult {
+	t.Helper()
+	var r api.ActionRespondResult
+	if err := json.Unmarshal(f.Result, &r); err != nil {
+		t.Fatalf("decode respond result %s: %v", f.Result, err)
+	}
+	return r
 }

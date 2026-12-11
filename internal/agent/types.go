@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/policy"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
@@ -18,38 +19,39 @@ var (
 	ErrSessionNotFound = errors.New("session not found")
 	ErrActionNotFound  = errors.New("pending action not found")
 	ErrActionDecided   = errors.New("pending action already decided")
+	ErrTaskNotFound    = errors.New("background task not found")
 )
 
 // Inbox item kinds.
 const (
-	KindMessage        = "message"         // from the user, a colleague bot or a channel
-	KindTaskDone       = "task_done"       // a background task finished
-	KindActionResult   = "action_result"   // an approval, question or takeover was resolved
-	KindReminder       = "reminder"        // remind_me or a routine
-	KindSystem         = "system"          // onboarding and other system notes
-	SenderUser         = "user"            // the employee's owner
-	senderSystem       = "system"          //
-	senderBotPrefix    = "bot:"            // bot:<bot_id>
-	recipientUser      = "user"            //
-	ActionApproval     = "approval"        // pending action kinds
-	ActionQuestion     = "question"        //
-	ActionTakeover     = "takeover"        //
-	statusPending      = "pending"         // inbox / action statuses
-	statusConsumed     = "consumed"        //
-	statusCancelled    = "cancelled"       //
-	statusApproved     = "approved"        //
-	statusDenied       = "denied"          //
-	statusAnswered     = "answered"        //
-	statusExpired      = "expired"         //
-	taskRunning        = "running"         // background task statuses
-	taskDone           = "done"            //
-	taskFailed         = "failed"          //
-	taskUnknown        = "unknown"         //
-	taskCancelled      = "cancelled"       //
-	SessionIdle        = "idle"            // session loop statuses shown to clients
-	SessionRunning     = "running"         //
-	SessionWaiting     = "awaiting_action" // idle but with a pending approval/question
-	defaultUserDisplay = "用户"              //
+	KindMessage        = "message"              // from the user, a colleague bot or a channel
+	KindTaskDone       = "task_done"            // a background task finished
+	KindActionResult   = "action_result"        // an approval, question or takeover was resolved
+	KindReminder       = "reminder"             // remind_me or a routine
+	KindSystem         = "system"               // onboarding and other system notes
+	SenderUser         = "user"                 // the employee's owner
+	senderSystem       = "system"               //
+	senderBotPrefix    = "bot:"                 // bot:<bot_id>
+	recipientUser      = "user"                 //
+	ActionApproval     = api.ActionApproval     // pending action kinds
+	ActionQuestion     = api.ActionQuestion     //
+	ActionTakeover     = api.ActionTakeover     //
+	statusPending      = "pending"              // inbox / action statuses
+	statusConsumed     = "consumed"             //
+	statusCancelled    = "cancelled"            //
+	statusApproved     = "approved"             //
+	statusDenied       = "denied"               //
+	statusAnswered     = "answered"             //
+	statusExpired      = "expired"              //
+	taskRunning        = "running"              // background task statuses
+	taskDone           = "done"                 //
+	taskFailed         = "failed"               //
+	taskUnknown        = "unknown"              //
+	taskCancelled      = "cancelled"            //
+	SessionIdle        = api.TurnIdle           // session loop statuses shown to clients
+	SessionRunning     = api.TurnRunning        //
+	SessionWaiting     = api.TurnAwaitingAction // idle but with a pending action
+	defaultUserDisplay = "用户"                   //
 )
 
 // BotRef returns the sender/recipient reference of a bot.
@@ -124,14 +126,15 @@ type ChatMessage struct {
 // Its arguments are frozen; on approval the system runs it and sends the result
 // to the inbox.
 type Action struct {
-	ActionID    string          `json:"approval_id"`
+	ActionID    string          `json:"action_id"`
 	SessionID   string          `json:"session_id"`
-	Kind        string          `json:"gate_kind"`
+	RunID       string          `json:"turn_id,omitempty"`
+	Kind        string          `json:"kind"`
 	ToolCallID  string          `json:"tool_call_id"`
 	ToolName    string          `json:"tool_name"`
 	Arguments   json.RawMessage `json:"arguments"`
 	Reason      string          `json:"reason,omitempty"`
-	Preview     json.RawMessage `json:"outbound_request,omitempty"`
+	Preview     json.RawMessage `json:"preview,omitempty"`
 	Tainted     bool            `json:"tainted,omitempty"`
 	Status      string          `json:"status"`
 	CreatedAtMs int64           `json:"created_at_ms"`
@@ -141,7 +144,7 @@ type Action struct {
 type Task struct {
 	Handle      string `json:"handle"`
 	SessionID   string `json:"session_id"`
-	Kind        string `json:"kind"` // tool | <remote kind, e.g. vcoder>
+	Kind        string `json:"kind"` // api.TaskRunnerTool | api.TaskVCoder
 	Title       string `json:"title"`
 	RemoteID    string `json:"remote_id,omitempty"`
 	Status      string `json:"status"`

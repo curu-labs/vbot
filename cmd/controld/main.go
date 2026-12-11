@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -91,7 +92,8 @@ func main() {
 	webSearchBaseURL := flag.String("websearch-base-url", "", "Anthropic-compatible WebSearch gateway base URL")
 	webSearchModel := flag.String("websearch-model", "", "WebSearch orchestration model")
 	webSearchMaxResults := flag.Int("websearch-max-results", 0, "Maximum results per WebSearch call")
-	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials")
+	vaultMasterKey := flag.String("vault-key", "", "AES-256-GCM master key material for encrypting stored user credentials (required, distinct from -jwt-secret)")
+	oidcStateSecret := flag.String("oidc-state-secret", "", "HMAC key for OIDC/OAuth login state (required with OIDC, distinct from -jwt-secret)")
 	allowPrivateMCP := flag.Bool("allow-private-mcp", false, "Allow private/internal IPs for self-hosted Gitea/MCP in trusted networks")
 	vcoderCloudURL := flag.String("vcoder-cloud-url", "", "VCoder Cloud SWE control-plane URL (e.g. http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788)")
 	vcoderServiceToken := flag.String("vcoder-service-token", "", "Shared service token between controld and vcoder-cloudd")
@@ -151,7 +153,8 @@ func main() {
 	applyEnvString("redis-pass", redisPass, "VCODER_REDIS_PASS")
 	applyEnvString("pod-id", podID, "POD_NAME")
 	applyEnvString("pod-peer-url", podPeerURL, "VCODER_POD_PEER_URL")
-	applyEnvString("jwt-secret", jwtSecret, "VCODER_JWT_SECRET")
+	applyEnvString("jwt-secret", jwtSecret, "VBOT_JWT_SECRET", "VCODER_JWT_SECRET")
+	applyEnvString("oidc-state-secret", oidcStateSecret, "VBOT_OIDC_STATE_SECRET")
 	applyEnvString("internal-secret", internalSecret, "VCODER_INTERNAL_SECRET")
 	applyEnvString("runner-token", runnerToken, "VCODER_RUNNER_TOKEN")
 	applyEnvString("llm-base-url", baseURL, "VBOT_LLM_BASE_URL", "VCODER_LLM_BASE_URL")
@@ -191,7 +194,7 @@ func main() {
 	applyEnvString("websearch-backend", webSearchBackend, "VCODER_WEBSEARCH_BACKEND")
 	applyEnvString("websearch-base-url", webSearchBaseURL, "VCODER_WEBSEARCH_BASE_URL")
 	applyEnvString("websearch-model", webSearchModel, "VCODER_WEBSEARCH_MODEL")
-	applyEnvString("vault-key", vaultMasterKey, "VCODER_MASTER_KEY")
+	applyEnvString("vault-key", vaultMasterKey, "VBOT_VAULT_KEY", "VCODER_MASTER_KEY")
 	applyEnvString("vcoder-cloud-url", vcoderCloudURL, "VBOT_VCODER_CLOUD_URL")
 	applyEnvString("vcoder-service-token", vcoderServiceToken, "VCODER_SERVICE_TOKEN")
 	applyEnvString("coder-url", trustedCoderURL, "VBOT_CODER_URL", "VCODER_CODER_URL")
@@ -298,6 +301,9 @@ func main() {
 		}
 	}
 
+	if err := checkSecrets(*jwtSecret, *vaultMasterKey, *oidcStateSecret, *oidcClientID != ""); err != nil {
+		log.Fatalf("[controld] %v", err)
+	}
 	authn := tenant.NewAuthenticator(*jwtSecret)
 	var oidcProv *sso.OIDCProvider
 	if *oidcClientID != "" && (*oidcIssuer != "" || (*oidcAuthURL != "" && *oidcTokenURL != "")) {
@@ -329,13 +335,9 @@ func main() {
 			SkipIssuerCheck:    *oidcSkipIssuerCheck,
 			CACertPath:         *oidcCACert,
 			InsecureSkipVerify: *oidcInsecureTLS,
-			// Same seed as before the sso/tenant split: the cluster-shared JWT secret.
-			StateSecret: *jwtSecret,
+			StateSecret:        *oidcStateSecret,
 		}, authn)
 		oidcProv.AttachSQLStore(rawDB, isPostgres)
-		if !authn.Enabled() {
-			log.Printf("[controld] warning: OIDC is configured without -jwt-secret (VCODER_JWT_SECRET); configure a 32+ byte secret in production")
-		}
 	}
 
 	hub := runner.NewClusterHub(*runnerToken, runner.HubOptions{
@@ -407,11 +409,7 @@ func main() {
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
 	cp.WebDistDir = *webDist
-	vKey := strings.TrimSpace(*vaultMasterKey)
-	if vKey == "" {
-		vKey = strings.TrimSpace(*jwtSecret)
-	}
-	cp.SetVault(ecosystem.NewVault(vKey))
+	cp.SetVault(ecosystem.NewVault(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
 			log.Printf("[controld] warning: bootstrap local admin %q failed: %v", *adminUsername, berr)
@@ -545,4 +543,32 @@ func parseDotEnvFile(path string) (map[string]string, error) {
 		}
 	}
 	return out, scanner.Err()
+}
+
+// minSecretBytes is the shortest accepted JWT, vault or state secret.
+const minSecretBytes = 32
+
+// checkSecrets fails closed: the server does not start without its secrets,
+// and each secret protects one thing only (JWTs, the credential vault, login
+// state), so one leak does not open the others.
+func checkSecrets(jwtSecret, vaultKey, stateSecret string, oidc bool) error {
+	jwtSecret, vaultKey, stateSecret = strings.TrimSpace(jwtSecret), strings.TrimSpace(vaultKey), strings.TrimSpace(stateSecret)
+	if len(jwtSecret) < minSecretBytes {
+		return fmt.Errorf("-jwt-secret (VBOT_JWT_SECRET) must be at least %d bytes", minSecretBytes)
+	}
+	if len(vaultKey) < minSecretBytes {
+		return fmt.Errorf("-vault-key (VBOT_VAULT_KEY) must be at least %d bytes", minSecretBytes)
+	}
+	if vaultKey == jwtSecret {
+		return errors.New("-vault-key must differ from -jwt-secret")
+	}
+	if oidc {
+		if len(stateSecret) < minSecretBytes {
+			return fmt.Errorf("-oidc-state-secret (VBOT_OIDC_STATE_SECRET) must be at least %d bytes when OIDC is configured", minSecretBytes)
+		}
+		if stateSecret == jwtSecret || stateSecret == vaultKey {
+			return errors.New("-oidc-state-secret must differ from -jwt-secret and -vault-key")
+		}
+	}
+	return nil
 }

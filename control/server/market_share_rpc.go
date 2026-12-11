@@ -95,7 +95,7 @@ func (cp *ControlPlane) importBotPackage(
 			if len(notes) > 4000 {
 				notes = append(notes[:4000], []rune("…")...)
 			}
-			_ = st.SaveNotes(ctx, created.SessionID, string(notes))
+			_, _ = st.SaveNotes(ctx, created.SessionID, string(notes))
 		}
 	}
 
@@ -163,11 +163,6 @@ func (cp *ControlPlane) executeMarketShareTool(
 		if derr != nil {
 			return true, "", true, false, derr
 		}
-		cp.emitEvent(ctx, sessionID, turnID, "export_ready", map[string]any{
-			"draft_id":   draft.DraftID,
-			"bot_id":     prof.BotID,
-			"share_code": draft.ShareCode,
-		})
 		return true, fmt.Sprintf("已生成岗位导出草稿（Draft ID: %s），用户可在抽屉一键下载 JSON 或生成 XXXX-XXXX 分享码。", draft.DraftID), false, false, nil
 
 	case office.ToolBotUpdateProfile:
@@ -259,10 +254,6 @@ func (cp *ControlPlane) executeMarketShareTool(
 			return true, "", true, false, cerr
 		}
 		_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
-		cp.emitEvent(ctx, sessionID, turnID, "bot_created", map[string]any{
-			"bot_id": created.BotID,
-			"name":   created.Name,
-		})
 		return true, fmt.Sprintf("已新建专职同事「%s %s」（ID: %s），已出现在左侧同事花名册中。", created.Avatar, created.Name, created.BotID), false, false, nil
 	}
 	return false, "", false, false, nil

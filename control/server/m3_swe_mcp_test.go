@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -328,11 +329,11 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	waitFor(t, "first run to sleep", func() bool { return len(sentToUser(t, cp, sweBot.SessionID)) == 1 })
 	waitSessionIdle(t, cp, sweBot.SessionID)
 
-	var inbox []PendingInboxItem
+	var inbox []api.PendingActionItem
 	{
 		res := rpcCall("pending.list", map[string]any{})
 		var wrap struct {
-			Items []PendingInboxItem `json:"items"`
+			Items []api.PendingActionItem `json:"items"`
 		}
 		_ = json.Unmarshal(res, &wrap)
 		inbox = wrap.Items
@@ -340,7 +341,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	if len(inbox) != 1 || inbox[0].ToolName != "swe_propose_pr" {
 		t.Fatalf("expected swe_propose_pr in Pending Inbox, got %+v", inbox)
 	}
-	if inbox[0].GateKind != agent.ActionApproval || inbox[0].BotID != sweBot.BotID {
+	if inbox[0].Kind != api.ActionApproval || inbox[0].ActionID == "" || inbox[0].BotID != sweBot.BotID || inbox[0].SessionID != sweBot.SessionID {
 		t.Fatalf("expected an approval action of the SWE bot, got %+v", inbox[0])
 	}
 	if sess, _ := cp.Agent.Store().GetSession(context.Background(), sweBot.SessionID); sess.Status != agent.SessionWaiting {
@@ -353,15 +354,20 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	if len(prov.Reqs) < 2 || !strings.Contains(m3ToolResults(prov.Reqs[1]), "TICKET-101: Open") || !strings.Contains(m3ToolResults(prov.Reqs[1]), "Fix token refresh race") {
 		t.Fatalf("expected MCP list_tickets and pr_fetch results in the next model call")
 	}
-	if !strings.Contains(string(inbox[0].OutboundRequest), ".github/workflows/ci.yml") {
-		t.Fatalf("expected sensitive workflow path warning in outbound_request, got %s", string(inbox[0].OutboundRequest))
+	// The sensitive-path warning is kept on the stored action's preview (the
+	// wire preview only carries the C2 ActionPreview fields).
+	stored, err := cp.Agent.Store().GetAction(context.Background(), inbox[0].ActionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stored.Preview), ".github/workflows/ci.yml") {
+		t.Fatalf("expected sensitive workflow path warning in the action preview, got %s", string(stored.Preview))
 	}
 
 	// 8. Approve with patch (`allow_with_patch` modifying branch_name & PR title)
-	rpcCall("approval.respond", map[string]any{
-		"session_id":  sweBot.SessionID,
-		"approval_id": inbox[0].GateID,
-		"decision":    "allow_with_patch",
+	approved := rpcCall("approval.respond", map[string]any{
+		"action_id": inbox[0].ActionID,
+		"decision":  "allow_with_patch",
 		"modified_arguments": map[string]any{
 			"repo":        "acme/vbot",
 			"branch_name": "verified-auth-fix",
@@ -369,6 +375,10 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 			"body":        "Reviewed & approved in VBot Pending Inbox",
 		},
 	})
+	var respond api.ActionRespondResult
+	if err := json.Unmarshal(approved, &respond); err != nil || !respond.OK || respond.ActionID != inbox[0].ActionID || respond.Status != "approved" {
+		t.Fatalf("approval.respond = %s (%v)", approved, err)
+	}
 
 	waitFor(t, "approved PR to be created", func() bool { return createdPRTitle.Load() != nil })
 

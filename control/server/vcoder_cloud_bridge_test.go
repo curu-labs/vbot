@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/vcodercloud"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
@@ -237,12 +238,14 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *
 	}
 	sawFinished := false
 	for _, ev := range events {
-		if ev.Kind == "task_finished" {
+		var p api.TaskFinished
+		if ev.Kind == api.EventTaskFinished && json.Unmarshal(ev.Payload, &p) == nil &&
+			p.Handle == tk.Handle && p.Kind == api.TaskVCoder && p.Status == "done" {
 			sawFinished = true
 		}
 	}
 	if !sawFinished {
-		t.Fatalf("expected a task_finished event, got %+v", events)
+		t.Fatalf("expected task_finished{kind: vcoder, status: done} for %s, got %+v", tk.Handle, events)
 	}
 
 	// A later tick must not report the same task again.

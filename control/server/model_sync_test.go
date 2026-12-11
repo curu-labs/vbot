@@ -10,6 +10,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
@@ -116,20 +117,27 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	}
 	assertModel(submit("hello with user default model"), "claude-sonnet-5.5")
 
-	// 3. Select a session model in chat dialog (`session.set_model`) -> must sync both session.model & bot.model.
-	setResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{
-		"session_id": primary.SessionID,
-		"model":      "claude-opus-5.5",
+	// 3. The chat cannot pick a model any more (session.set_model is removed);
+	// choosing the employee's model with `bot.update` syncs session.model too.
+	if resp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": primary.SessionID, "model": "claude-opus-5.5"}); resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
+		t.Fatalf("expected session.set_model to be removed (-32601), got %+v", resp.Error)
+	}
+	setResp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{
+		"bot_id": primary.BotID,
+		"model":  "claude-opus-5.5",
 	})
 	if setResp.Error != nil {
-		t.Fatalf("session.set_model failed: %+v", setResp.Error)
+		t.Fatalf("bot.update model failed: %+v", setResp.Error)
 	}
 	listAfterSet := callRPC(t, handler, aliceTok, "bot.list", map[string]any{})
 	_ = json.Unmarshal(listAfterSet.Result, &listOut)
 	if listOut.Bots[0].Model != "claude-opus-5.5" {
-		t.Fatalf("expected bot.model synced to 'claude-opus-5.5', got %q", listOut.Bots[0].Model)
+		t.Fatalf("expected bot.model 'claude-opus-5.5', got %q", listOut.Bots[0].Model)
 	}
-	assertModel(submit("hello with explicit session model"), "claude-opus-5.5")
+	if s, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); s.Model != "claude-opus-5.5" {
+		t.Fatalf("expected session.model synced to 'claude-opus-5.5', got %q", s.Model)
+	}
+	assertModel(submit("hello with explicit bot model"), "claude-opus-5.5")
 
 	// 4. Clear Bot model back to "" ("留空使用系统默认") via `bot.update` -> must clear session.model too.
 	updResp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{

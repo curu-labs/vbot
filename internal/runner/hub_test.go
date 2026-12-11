@@ -270,26 +270,6 @@ func TestDeviceTokenWorkspaceIdentity(t *testing.T) {
 	}
 }
 
-// Without a JWT secret, an "org:user" token binds the runner to that user.
-func TestDevTokenBindsOwner(t *testing.T) {
-	hub := NewClusterHub("", HubOptions{Authenticator: tenant.NewAuthenticator("")})
-	if _, err := connect(t, hub, nil).register(protocol.RunnerRegisterParams{RunnerID: "dev", WorkspaceRoot: "/workspace", Mode: protocol.RunnerModeDesktopLocal, AuthToken: "acme:local-user"}); err != nil {
-		t.Fatal(err)
-	}
-	mustPublished(t, hub, "dev")
-	ctx := context.Background()
-	owner := tenant.Principal{OrgID: "acme", UserID: "local-user"}
-	if err := hub.AuthorizeRunnerAccess(ctx, owner, "dev"); err != nil {
-		t.Fatal(err)
-	}
-	if list := hub.ListRunners(ctx, owner); len(list) != 1 || list[0].RunnerID != "dev" {
-		t.Fatalf("%+v", list)
-	}
-	if err := hub.AuthorizeRunnerAccess(ctx, tenant.DefaultDevPrincipal(), "dev"); err == nil {
-		t.Fatal("another user must be refused")
-	}
-}
-
 // Peer-pod forwarding fails closed without the shared secret.
 func TestInternalForwardNeedsSecret(t *testing.T) {
 	call := func(hub *Hub, secret string) int {

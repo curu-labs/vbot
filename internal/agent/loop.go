@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
 )
 
 func roleOf(s string) llm.Role {
@@ -37,6 +37,8 @@ type runState struct {
 	// owed: a human message has not been answered with send yet.
 	owed   bool
 	nudged bool
+	// usage sums the model calls of this run.
+	usage api.Usage
 }
 
 // run is one wake of the employee's loop: it drains the inbox step by step and
@@ -54,13 +56,13 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		return
 	}
 	_ = r.store.SetStatus(ctx, sessionID, SessionRunning, st.runID)
-	r.emit(sessionID, st.runID, "turn_started", map[string]any{"turn_id": st.runID})
-	r.activity(sessionID, st.runID, "", protocol.ActivityWorking)
+	r.emit(sessionID, st.runID, api.EventTurnStarted, api.TurnStarted{TurnID: st.runID})
+	r.activity(sessionID, st.runID, "", api.PhaseWorking)
 
 	calledTools := true
 	for step := 0; ; step++ {
 		if ctx.Err() != nil {
-			r.endRun(st, "turn_cancelled", map[string]any{"reason": "cancelled"})
+			r.endRun(st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 			return
 		}
 		fresh, err := r.takeInbox(ctx, st)
@@ -93,7 +95,7 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		calledTools, err = r.step(ctx, st)
 		if err != nil {
 			if ctx.Err() != nil {
-				r.endRun(st, "turn_cancelled", map[string]any{"reason": "cancelled"})
+				r.endRun(st, api.EventTurnCancelled, api.TurnCancelled{TurnID: st.runID, Reason: "cancelled"})
 				return
 			}
 			r.failRun(ctx, st, err)
@@ -101,7 +103,8 @@ func (r *Runtime) run(ctx context.Context, cancel context.CancelFunc, sessionID 
 		}
 	}
 	r.clearFailure(sessionID)
-	r.endRun(st, "turn_completed", map[string]any{"turn_id": st.runID})
+	usage := st.usage
+	r.endRun(st, api.EventTurnCompleted, api.TurnCompleted{TurnID: st.runID, Spoke: st.spoke, Usage: &usage})
 }
 
 func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sessionID string) {
@@ -123,23 +126,19 @@ func (r *Runtime) keepLease(ctx context.Context, cancel context.CancelFunc, sess
 
 func (r *Runtime) failRun(ctx context.Context, st *runState, err error) {
 	log.Printf("agent: session %s run %s: %v", st.sess.SessionID, st.runID, err)
-	r.noteFailure(st.sess.SessionID)
-	r.endRun(st, "turn_failed", map[string]any{"error": err.Error()})
+	backoff := r.noteFailure(st.sess.SessionID)
+	r.endRun(st, api.EventTurnFailed, api.TurnFailed{TurnID: st.runID, Error: err.Error(), RetryAfterMs: backoff.Milliseconds()})
 }
 
-func (r *Runtime) endRun(st *runState, kind string, payload map[string]any) {
+func (r *Runtime) endRun(st *runState, kind string, payload any) {
 	ctx := context.Background()
 	id := st.sess.SessionID
-	status := SessionIdle
+	status, phase := SessionIdle, api.PhaseIdle
 	if acts, _ := r.store.PendingActions(ctx, id); len(acts) > 0 {
-		status = SessionWaiting
+		status, phase = SessionWaiting, waitingPhase(acts[0].Kind)
 	}
 	_ = r.store.SetStatus(ctx, id, status, "")
 	r.emit(id, st.runID, kind, payload)
-	phase := protocol.ActivityIdle
-	if status == SessionWaiting {
-		phase = protocol.ActivityWaitingApproval
-	}
 	r.activity(id, st.runID, "", phase)
 	seq, _ := r.store.LatestEventSeq(ctx, id)
 	r.host.RunEnded(ctx, st.sess, seq, st.spoke)
@@ -183,7 +182,7 @@ func formatInbox(it InboxItem) string {
 			return fmt.Sprintf("[%s] 同事 %s 发来消息（回复请 send 给 %q）：\n%s", at, from, from, it.Text)
 		}
 		if it.Sender == SenderUser {
-			return fmt.Sprintf("[%s] 用户发来消息：\n%s", at, it.Text)
+			return fmt.Sprintf("[%s] 用户发来消息：\n%s%s", at, it.Text, attachmentLines(it))
 		}
 		return fmt.Sprintf("[%s] %s 发来消息：\n%s", at, from, it.Text)
 	case KindReminder:
@@ -195,6 +194,27 @@ func formatInbox(it InboxItem) string {
 	default:
 		return fmt.Sprintf("[%s] 系统：%s", at, it.Text)
 	}
+}
+
+// attachmentLines lists the files sent with a message for the model.
+func attachmentLines(it InboxItem) string {
+	atts := attachmentsOf(it.messageData().Attachments)
+	if len(atts) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n附件：")
+	for _, a := range atts {
+		ref := a.Path
+		if ref == "" {
+			ref = a.URL
+		}
+		if ref == "" {
+			ref = a.DeliverableID
+		}
+		fmt.Fprintf(&b, "\n- %s（%s）", a.Name, ref)
+	}
+	return b.String()
 }
 
 func (r *Runtime) appendText(ctx context.Context, st *runState, kind, text string) (Entry, error) {
@@ -227,10 +247,10 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 		MaxTokens:    r.maxOutput(st.emp.Model),
 	}, llm.StreamCallbacks{
 		OnTextDelta: func(d string) {
-			r.emit(id, runID, "thinking_delta", map[string]any{"delta": d})
+			r.emit(id, runID, api.EventThinkingDelta, api.ThinkingDelta{Delta: d})
 		},
 		OnThinkingDelta: func(d string) {
-			r.emit(id, runID, "thinking_delta", map[string]any{"delta": d})
+			r.emit(id, runID, api.EventThinkingDelta, api.ThinkingDelta{Delta: d})
 		},
 	})
 	if err != nil {
@@ -254,7 +274,7 @@ func (r *Runtime) step(ctx context.Context, st *runState) (bool, error) {
 		return false, err
 	}
 	if strings.TrimSpace(res.Text) != "" {
-		r.emit(id, runID, "thought", map[string]any{"text": res.Text})
+		r.emit(id, runID, api.EventThought, api.Thought{Text: res.Text})
 	}
 	var calls []Call
 	for _, b := range blocks {
@@ -294,6 +314,9 @@ func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamReques
 		res, err := st.emp.Provider.StreamTurn(ctx, req, cb)
 		if err == nil {
 			r.host.RecordUsage(context.Background(), st.sess, req.Model, res.Usage)
+			st.usage.InputTokens += res.Usage.InputTokens
+			st.usage.OutputTokens += res.Usage.OutputTokens
+			st.usage.CacheReadTokens += res.Usage.CacheReadTokens
 			return res, nil
 		}
 		lastErr = err
@@ -304,7 +327,7 @@ func (r *Runtime) stream(ctx context.Context, st *runState, req llm.StreamReques
 		if after <= 0 {
 			after = time.Duration(1<<attempt) * time.Second
 		}
-		r.emit(st.sess.SessionID, st.runID, "model_retry", map[string]any{"attempt": attempt + 1, "error": err.Error()})
+		r.emit(st.sess.SessionID, st.runID, api.EventModelRetry, api.ModelRetry{Attempt: attempt + 1, Error: err.Error()})
 		select {
 		case <-ctx.Done():
 			return llm.StreamResult{}, ctx.Err()
@@ -408,20 +431,21 @@ func (r *Runtime) slideWindow(ctx context.Context, st *runState) error {
 	if cut == 0 {
 		return nil
 	}
-	r.activity(st.sess.SessionID, st.runID, "整理笔记", protocol.ActivityWorking)
+	r.activity(st.sess.SessionID, st.runID, "整理笔记", api.PhaseWorking)
 	notes, err := r.foldIntoNotes(ctx, st, entries[:cut])
 	if err != nil {
 		return err
 	}
-	if err := r.store.SaveNotes(ctx, st.sess.SessionID, notes); err != nil {
+	version, err := r.store.SaveNotes(ctx, st.sess.SessionID, notes)
+	if err != nil {
 		return err
 	}
 	start := entries[cut].Seq
 	if err := r.store.SetWindowStart(ctx, st.sess.SessionID, start); err != nil {
 		return err
 	}
-	st.sess.Notes, st.sess.WindowStartSeq = notes, start
-	r.emit(st.sess.SessionID, st.runID, "notes_updated", map[string]any{"reason": "window"})
+	st.sess.Notes, st.sess.NotesVersion, st.sess.WindowStartSeq = notes, version, start
+	r.emit(st.sess.SessionID, st.runID, api.EventNotesUpdated, api.NotesUpdated{NotesVersion: version, Reason: "window"})
 	return nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -43,12 +44,45 @@ func newTestRuntime(t *testing.T, runners agent.RunnerClient) *agent.Runtime {
 	return agent.New(st, nil, runners, agent.Config{})
 }
 
+// testJWTSecret signs the tokens of control planes built without an
+// authenticator in tests.
+const testJWTSecret = "controld-test-jwt-secret-0123456789abcdef"
+
+// testPrincipal is the caller of requests without credentials in dev-auth tests.
+var testPrincipal = tenant.Principal{OrgID: "org_default", UserID: "user_default"}
+
+// withDevAuth lets tests authenticate with short "org:user" bearer tokens, or
+// none at all (testPrincipal), besides tokens signed by the control plane.
+// Production verifies signed JWTs only.
+func withDevAuth(cp *ControlPlane) *ControlPlane {
+	strict := cp.Authn
+	cp.verifyBearer = func(raw string) (tenant.Principal, error) {
+		tok := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "Bearer "))
+		if tok == "" {
+			return testPrincipal, nil
+		}
+		if org, user, ok := strings.Cut(tok, ":"); ok && org != "" && user != "" && !strings.Contains(tok, ".") {
+			return tenant.Principal{OrgID: org, UserID: user}, nil
+		}
+		return strict.VerifyBearer(raw)
+	}
+	return cp
+}
+
+// NewControlPlane builds a dev-auth control plane (see withDevAuth).
+func NewControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider) *ControlPlane {
+	return withDevAuth(NewAuthenticatedControlPlane(rt, runners, provider, tenant.NewAuthenticator(testJWTSecret)))
+}
+
 // newTestCP wires a control plane on a fresh runtime. runners defaults to the
-// hub when nil.
+// hub when nil; an authn without a secret gives a dev-auth control plane.
 func newTestCP(t *testing.T, provider llm.Provider, hub *runner.Hub, runners agent.RunnerClient, authn *tenant.Authenticator) *ControlPlane {
 	t.Helper()
 	if runners == nil && hub != nil {
 		runners = hub
+	}
+	if authn == nil || !authn.Enabled() {
+		return NewControlPlane(newTestRuntime(t, runners), hub, provider)
 	}
 	return NewAuthenticatedControlPlane(newTestRuntime(t, runners), hub, provider, authn)
 }

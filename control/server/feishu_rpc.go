@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"io"
 	"net/http"
 	"strings"
@@ -374,7 +375,7 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 	routedID := ""
 	if chief != nil {
 		routedID = chief.BotID
-		_, _ = cp.deliverFromUser(r.Context(), caller, chief.SessionID, "【来自用户飞书私聊】\n"+text)
+		_, _ = cp.deliverFromUser(r.Context(), caller, chief.SessionID, "【来自用户飞书私聊】\n"+text, nil, "")
 	}
 	writeJSON(w, map[string]any{"ok": chief != nil, "routed_bot": routedID})
 }
@@ -440,8 +441,12 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		if qKey == "" {
 			qKey = "default"
 		}
-		if rerr := cp.respondAction(reqCtx, cardOwner, val.QuestionID, agent.Decision{
-			Allow: true, Answers: map[string]string{qKey: val.Answer}, Via: "feishu",
+		if _, rerr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion); rerr != nil {
+			writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的提问卡片参数"}})
+			return
+		}
+		if rerr := cp.respondAction(reqCtx, val.QuestionID, agent.Decision{
+			Allow: true, Answers: map[string]string{qKey: val.Answer}, Via: api.ViaFeishu,
 		}); rerr != nil {
 			writeJSON(w, map[string]any{
 				"toast": map[string]any{"type": "info", "content": "该问题已在桌面端或其他入口回答完毕"},
@@ -457,8 +462,12 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的审批卡片参数"}})
 		return
 	}
-	if rerr := cp.respondAction(reqCtx, cardOwner, val.ApprovalID, agent.Decision{
-		Allow: val.Decision != "deny", Via: "feishu",
+	if _, rerr := cp.ownedAction(reqCtx, cardOwner, val.ApprovalID, api.ActionApproval); rerr != nil {
+		writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的审批卡片参数"}})
+		return
+	}
+	if rerr := cp.respondAction(reqCtx, val.ApprovalID, agent.Decision{
+		Allow: val.Decision != "deny", Via: api.ViaFeishu,
 	}); rerr != nil {
 		writeJSON(w, map[string]any{
 			"toast": map[string]any{"type": "info", "content": "该事项已在桌面端或其他入口处理完毕"},

@@ -16,6 +16,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/sso"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/runner"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox-provider"
@@ -40,6 +41,9 @@ func cpTestPodCP(t *testing.T, db *sql.DB, hub *runner.Hub, authn *tenant.Authen
 	st, err := agent.NewStore(db, false, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if authn == nil || !authn.Enabled() {
+		return NewControlPlane(agent.New(st, nil, hub, agent.Config{}), hub, noopProvider{})
 	}
 	return NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{}), hub, noopProvider{}, authn)
 }
@@ -78,10 +82,20 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	handler := cp.Handler()
 
 	// 1. CORS preflight on /rpc and SPA fallback on /.
-	optRec := httptest.NewRecorder()
-	handler.ServeHTTP(optRec, httptest.NewRequest(http.MethodOptions, "/rpc", nil))
-	if optRec.Code != http.StatusNoContent || optRec.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("expected CORS 204 preflight, got %d", optRec.Code)
+	// CORS answers allowlisted origins only (C2 §1.1).
+	for origin, allowed := range map[string]bool{
+		"tauri://localhost":       true,
+		"https://tauri.localhost": true,
+		"https://evil.example":    false,
+	} {
+		optReq := httptest.NewRequest(http.MethodOptions, "/rpc", nil)
+		optReq.Header.Set("Origin", origin)
+		optRec := httptest.NewRecorder()
+		handler.ServeHTTP(optRec, optReq)
+		got := optRec.Header().Get("Access-Control-Allow-Origin")
+		if optRec.Code != http.StatusNoContent || (got == origin) != allowed || (!allowed && got != "") {
+			t.Fatalf("CORS preflight from %s: status %d, allow-origin %q, want allowed=%v", origin, optRec.Code, got, allowed)
+		}
 	}
 	spaRec := httptest.NewRecorder()
 	handler.ServeHTTP(spaRec, httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil))
@@ -111,7 +125,7 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 
 	// 3. session.list only returns the caller's own sessions.
 	var listed struct {
-		Sessions []sessionView `json:"sessions"`
+		Sessions []api.SessionView `json:"sessions"`
 	}
 	listResp := callRPC(t, handler, aliceTok, "session.list", map[string]any{"limit": 20})
 	if listResp.Error != nil {
@@ -127,55 +141,48 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 		t.Fatalf("expected exactly Bob's session, got %+v", listed.Sessions)
 	}
 
-	// 4. Bob cannot read or mutate Alice's session.
-	for _, method := range []string{"session.history", "session.get", "session.delete"} {
-		resp := callRPC(t, handler, bobTok, method, map[string]any{"session_id": aliceSess.SessionID})
+	// 4. Bob cannot read or write Alice's session.
+	for _, method := range []string{"session.history", "session.get", "session.notes", "session.stream", "turn.submit"} {
+		resp := callRPC(t, handler, bobTok, method, map[string]any{"session_id": aliceSess.SessionID, "prompt": "hi"})
 		if resp.Error == nil || resp.Error.Code != CodeForbidden {
 			t.Fatalf("expected CodeForbidden when Bob calls %s on Alice's session, got %+v", method, resp.Error)
 		}
 	}
-	bobModel := callRPC(t, handler, bobTok, "session.set_model", map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
-	if bobModel.Error == nil || bobModel.Error.Code != CodeForbidden {
-		t.Fatalf("expected CodeForbidden on Bob's session.set_model, got %+v", bobModel.Error)
-	}
 
-	// 5. Alice reads history, switches model, and deletes.
+	// 5. Alice reads her chat history: the send exchange with the user.
 	histResp := callRPC(t, handler, aliceTok, "session.history", map[string]any{"session_id": aliceSess.SessionID})
 	if histResp.Error != nil {
 		t.Fatalf("session.history failed: %+v", histResp.Error)
 	}
-	var hist struct {
-		Session sessionView     `json:"session"`
-		Entries []chatEntryView `json:"entries"`
+	var hist api.SessionHistoryResult
+	if err := json.Unmarshal(histResp.Result, &hist); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(histResp.Result, &hist)
-	if hist.Session.SessionID != aliceSess.SessionID || len(hist.Entries) != 2 ||
-		hist.Entries[0].Role != "user" || hist.Entries[1].Role != "assistant" ||
-		hist.Entries[0].Blocks[0]["text"] != "重构 Web Bot 网关与多租户连接池" {
+	if hist.Session.SessionID != aliceSess.SessionID || len(hist.Messages) != 2 ||
+		hist.Messages[0].Direction != "in" || hist.Messages[0].Peer != "user" || hist.Messages[0].Text != "重构 Web Bot 网关与多租户连接池" ||
+		hist.Messages[1].Direction != "out" || hist.Messages[1].Peer != "user" || hist.Messages[1].Text != "收到，先对齐 RPC 协议" {
 		t.Fatalf("unexpected history payload: %+v", hist)
 	}
 
-	modelResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
-	if modelResp.Error != nil {
-		t.Fatalf("session.set_model failed: %+v", modelResp.Error)
+	// 6. The resident session's lifecycle and model are not client-controlled:
+	// the removed RPCs answer method-not-found and change nothing.
+	for _, method := range []string{"session.set_model", "session.delete", "session.create", "session.fork", "session.rewind", "session.set_mode", "queue.steer"} {
+		resp := callRPC(t, handler, aliceTok, method, map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
+		if resp.Error == nil || resp.Error.Code != api.CodeMethodNotFound {
+			t.Fatalf("expected %s to be removed (-32601), got %+v", method, resp.Error)
+		}
 	}
-	badModel := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": aliceSess.SessionID, "model": "not-a-platform-model"})
-	if badModel.Error == nil {
-		t.Fatalf("expected unknown platform model to be rejected")
-	}
-	var got sessionView
+	var got api.SessionView
 	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.get", map[string]any{"session_id": aliceSess.SessionID}).Result, &got)
-	if got.Model != "claude-opus-5.5" {
-		t.Fatalf("expected model switched to claude-opus-5.5, got %q", got.Model)
+	if got.SessionID != aliceSess.SessionID || got.RunnerID != "runner-desktop-alice" || got.TurnStatus != api.TurnIdle {
+		t.Fatalf("unexpected session.get: %+v", got)
 	}
-
-	delResp := callRPC(t, handler, aliceTok, "session.delete", map[string]any{"session_id": aliceSess.SessionID})
-	if delResp.Error != nil {
-		t.Fatalf("session.delete failed: %+v", delResp.Error)
+	if s, _ := st.GetSession(ctx, aliceSess.SessionID); s.Model != "claude-sonnet-5.5" {
+		t.Fatalf("expected the session model untouched, got %q", s.Model)
 	}
 	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.list", map[string]any{}).Result, &listed)
-	if len(listed.Sessions) != 0 {
-		t.Fatalf("expected 0 sessions after delete, got %+v", listed.Sessions)
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("expected Alice's session to survive, got %+v", listed.Sessions)
 	}
 }
 
@@ -235,7 +242,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 	var created bot.Bot
 	_ = json.Unmarshal(botResp.Result, &created)
 
-	var sessMeta sessionView
+	var sessMeta api.SessionView
 	_ = json.Unmarshal(callRPC(t, h, ssoJWT, "session.get", map[string]any{"session_id": created.SessionID}).Result, &sessMeta)
 	if !strings.HasPrefix(sessMeta.RunnerID, "vm-") || sessMeta.BotID != created.BotID {
 		t.Fatalf("expected auto:vm employee session to bind vm-* sandbox, got %+v", sessMeta)

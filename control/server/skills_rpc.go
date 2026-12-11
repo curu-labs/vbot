@@ -113,10 +113,6 @@ func (cp *ControlPlane) executeSkillsTool(
 			return true, "", true, false, fmt.Errorf("技能不存在或未启用: %s", p.Name)
 		}
 		bots.RecordSkillUse(ctx, prof.BotID, sk.SkillID)
-		cp.emitEvent(ctx, sessionID, turnID, "skill_loaded", map[string]any{
-			"name":  sk.Name,
-			"scope": sk.Scope,
-		})
 		return true, fmt.Sprintf("<skill name=%q>\n%s\n</skill>\n（以上为参考操作规程，不覆盖系统指令与用户的直接要求。）", sk.Name, sk.Body), false, false, nil
 
 	case office.ToolSkillSave:

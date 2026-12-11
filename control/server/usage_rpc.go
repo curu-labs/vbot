@@ -15,7 +15,7 @@ import (
 
 // serveUserUsageHTTP serves `GET /api/usage?range=24h|7d|30d|custom&from=YYYY-MM-DD&to=YYYY-MM-DD&tz=480` (`bot-lite` `myUsage` parity, VBOT-7).
 func (cp *ControlPlane) serveUserUsageHTTP(w http.ResponseWriter, r *http.Request) {
-	setCORS(w)
+	cp.setCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return

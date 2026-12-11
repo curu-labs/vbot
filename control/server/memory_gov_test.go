@@ -322,7 +322,7 @@ func TestPostChatAutoTidyAndManualTidy_VBOT3(t *testing.T) {
 	chat := func(prompt string, wantTidy int) {
 		t.Helper()
 		sent := len(sentToUser(t, cp, sid))
-		if _, err := cp.deliverFromUser(ctx, alice, sid, prompt); err != nil {
+		if _, err := cp.deliverFromUser(ctx, alice, sid, prompt, nil, ""); err != nil {
 			t.Fatalf("deliver %q: %v", prompt, err)
 		}
 		waitFor(t, "reply to "+prompt, func() bool { return len(sentToUser(t, cp, sid)) > sent })

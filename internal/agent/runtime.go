@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
 )
 
 // Config tunes the runtime; zero values take the defaults.
@@ -103,15 +103,17 @@ type failure struct {
 	until time.Time
 }
 
-// noteFailure backs a session off after a failed run (1m doubling, up to 30m).
-func (r *Runtime) noteFailure(sessionID string) {
+// noteFailure backs a session off after a failed run (1m doubling, up to 30m)
+// and returns the backoff.
+func (r *Runtime) noteFailure(sessionID string) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	f := r.failed[sessionID]
 	f.count++
-	d := time.Minute << min(f.count-1, 5)
-	f.until = time.Now().Add(min(d, 30*time.Minute))
+	d := min(time.Minute<<min(f.count-1, 5), 30*time.Minute)
+	f.until = time.Now().Add(d)
 	r.failed[sessionID] = f
+	return d
 }
 
 func (r *Runtime) clearFailure(sessionID string) {
@@ -156,11 +158,10 @@ func (r *Runtime) Deliver(ctx context.Context, it InboxItem) (InboxItem, error) 
 	}
 	if it.Kind == KindMessage {
 		msg, _ := r.store.AppendMessage(ctx, ChatMessage{
-			ID: "m_" + it.ID, SessionID: it.SessionID, Direction: "in", Peer: it.Sender, PeerName: it.SenderName, Text: it.Text, CreatedAtMs: it.CreatedAtMs,
+			ID: MessageIDOf(it.ID), SessionID: it.SessionID, Direction: "in", Peer: it.Sender, PeerName: it.SenderName,
+			Text: it.Text, Attachments: it.messageData().Attachments, CreatedAtMs: it.CreatedAtMs,
 		})
-		_, _ = r.store.AppendEvent(ctx, it.SessionID, "", "message", map[string]any{
-			"id": msg.ID, "inbox_id": it.ID, "direction": "in", "from": it.Sender, "from_name": it.SenderName, "text": it.Text,
-		})
+		_, _ = r.store.AppendEvent(ctx, it.SessionID, "", api.EventMessage, msg.Event(it.ID))
 	}
 	if it.DeliverAtMs <= nowMs() {
 		if it.Kind == KindMessage {
@@ -246,7 +247,7 @@ func (r *Runtime) pollTasks(ctx context.Context, now time.Time) {
 		return
 	}
 	for _, t := range tasks {
-		if t.Kind == "tool" {
+		if t.Kind == api.TaskRunnerTool {
 			r.mu.Lock()
 			_, local := r.tasks[t.Handle]
 			r.mu.Unlock()
@@ -283,8 +284,8 @@ func (r *Runtime) finishTask(ctx context.Context, t Task, status, result string)
 	if err != nil || !ok {
 		return
 	}
-	label := map[string]string{taskDone: "完成", taskFailed: "失败", taskUnknown: "状态未知", taskCancelled: "已取消"}[status]
-	_, _ = r.store.AppendEvent(ctx, t.SessionID, "", "task_finished", map[string]any{"handle": t.Handle, "title": t.Title, "status": status})
+	label := taskLabel(status)
+	r.emit(t.SessionID, "", api.EventTaskFinished, api.TaskFinished{Handle: t.Handle, Kind: t.Kind, Title: t.Title, Status: status})
 	_, _ = r.Deliver(ctx, InboxItem{
 		SessionID: t.SessionID,
 		Kind:      KindTaskDone,
@@ -297,7 +298,11 @@ func (r *Runtime) finishTask(ctx context.Context, t Task, status, result string)
 // TrackRemoteTask records a job running elsewhere (e.g. a VCoder task); Tick
 // polls it through Host.PollTask and reports completion to the inbox.
 func (r *Runtime) TrackRemoteTask(ctx context.Context, sessionID, kind, remoteID, title string, timeout time.Duration) (Task, error) {
-	return r.store.CreateTask(ctx, Task{SessionID: sessionID, Kind: kind, RemoteID: remoteID, Title: title, TimeoutMs: timeout.Milliseconds()})
+	t, err := r.store.CreateTask(ctx, Task{SessionID: sessionID, Kind: kind, RemoteID: remoteID, Title: title, TimeoutMs: timeout.Milliseconds()})
+	if err == nil {
+		r.emit(sessionID, "", api.EventTaskStarted, api.TaskStarted{Handle: t.Handle, Kind: t.Kind, Title: t.Title, RemoteID: t.RemoteID})
+	}
+	return t, err
 }
 
 // CompleteRemoteTask reports a remote job's end pushed by a webhook.
@@ -326,17 +331,28 @@ func (r *Runtime) expireActions(ctx context.Context, now time.Time) {
 		if r.store.DecideAction(ctx, a.ActionID, statusExpired) != nil {
 			continue
 		}
-		_, _ = r.store.AppendEvent(ctx, a.SessionID, "", resolvedEvent(a.Kind), map[string]any{"approval_id": a.ActionID, "question_id": a.ActionID, "decision": "expired"})
+		r.emitResolved(ctx, a, statusExpired, nil, api.ViaSystem)
 		_, _ = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: senderSystem,
 			Text: fmt.Sprintf("你发起的 %s（%s）长时间无人处理，已过期，未执行。", a.ToolName, a.ActionID)})
 	}
 }
 
-func resolvedEvent(kind string) string {
-	if kind == ActionQuestion {
-		return "question_answered"
+// emitResolved tells clients a pending action left the pending state.
+// decision is an approval decision (allow_once, deny…), "answered", "released"
+// or "expired".
+func (r *Runtime) emitResolved(ctx context.Context, a Action, decision string, answers map[string]string, via string) {
+	switch a.Kind {
+	case ActionQuestion:
+		r.emit(a.SessionID, a.RunID, api.EventQuestionAnswered, api.QuestionAnswered{ActionID: a.ActionID, ToolCallID: a.ToolCallID, Answers: answers, Decision: decision, Via: via})
+	case ActionTakeover:
+		botID := ""
+		if s, err := r.store.GetSession(ctx, a.SessionID); err == nil {
+			botID = s.BotID
+		}
+		r.emit(a.SessionID, a.RunID, api.EventTakeoverResolved, api.TakeoverResolved{ActionID: a.ActionID, ToolCallID: a.ToolCallID, BotID: botID, Decision: decision, Via: via})
+	default:
+		r.emit(a.SessionID, a.RunID, api.EventApprovalResolved, api.ApprovalResolved{ActionID: a.ActionID, ToolCallID: a.ToolCallID, Decision: decision, Via: via})
 	}
-	return "approval_resolved"
 }
 
 // Decision answers a pending action.
@@ -348,6 +364,9 @@ type Decision struct {
 	Answers map[string]string
 	// Via names where the user answered (desktop, feishu…), for the event.
 	Via string
+	// Decision is the approval decision reported to clients (allow_once,
+	// allow_with_patch, allow_always); empty means allow_once or deny by Allow.
+	Decision string
 }
 
 // RespondAction decides a pending action. An allowed call runs now with its
@@ -368,13 +387,18 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 		return a, err
 	}
 	a.Status = status
-	decision := "deny"
-	if d.Allow {
-		decision = "allow_once"
+	decision := api.DecisionDeny
+	switch {
+	case a.Kind == ActionQuestion:
+		decision = statusAnswered
+	case a.Kind == ActionTakeover && d.Allow:
+		decision = "released"
+	case d.Allow && d.Decision != "":
+		decision = d.Decision
+	case d.Allow:
+		decision = api.DecisionAllowOnce
 	}
-	_, _ = r.store.AppendEvent(ctx, a.SessionID, "", resolvedEvent(a.Kind), map[string]any{
-		"approval_id": a.ActionID, "question_id": a.ActionID, "decision": decision, "answers": d.Answers, "via": d.Via,
-	})
+	r.emitResolved(ctx, a, decision, d.Answers, d.Via)
 	switch {
 	case a.Kind == ActionQuestion:
 		var b strings.Builder
@@ -465,6 +489,9 @@ func (r *Runtime) maxOutput(model string) int {
 }
 
 // activity sends the one-line progress for clients (transient).
-func (r *Runtime) activity(sessionID, runID, step string, phase protocol.ActivityPhase) {
-	r.emit(sessionID, runID, protocol.EventActivity, protocol.ActivityPayload{TurnID: runID, Step: step, Phase: phase})
+func (r *Runtime) activity(sessionID, runID, step string, phase api.ActivityPhase) {
+	r.emit(sessionID, runID, api.EventActivity, api.Activity{TurnID: runID, Step: step, Phase: phase})
 }
+
+// MessageIDOf is the chat message id of an incoming inbox message.
+func MessageIDOf(inboxID string) string { return "m_" + inboxID }

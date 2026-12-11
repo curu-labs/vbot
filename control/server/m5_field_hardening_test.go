@@ -15,6 +15,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -226,11 +227,15 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 	_ = json.Unmarshal(rawImported, &impBot)
 	rawImpScheds := mustRPC("bot.schedules.list", map[string]any{"bot_id": impBot.BotID})
 	var schedWrap struct {
-		Schedules []bot.Schedule `json:"schedules"`
+		Schedules []bot.Schedule      `json:"schedules"`
+		Reminders *[]api.ReminderView `json:"reminders"`
 	}
 	_ = json.Unmarshal(rawImpScheds, &schedWrap)
 	if len(schedWrap.Schedules) != 1 || schedWrap.Schedules[0].Enabled {
 		t.Fatalf("expected imported routine to start disabled until Dry Run, got %+v", schedWrap.Schedules)
+	}
+	if schedWrap.Reminders == nil || len(*schedWrap.Reminders) != 0 || strings.Contains(string(rawImpScheds), `"wakeups"`) {
+		t.Fatalf("expected bot.schedules.list to carry an empty reminders list (no wakeups), got %s", rawImpScheds)
 	}
 
 	// 5. Unanswered pending actions expire on the scheduler tick and the employee is told (`G7`).
@@ -253,8 +258,23 @@ func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *tes
 		t.Fatalf("expected stale action to leave pending, got %+v", a)
 	}
 	waitSessionIdle(t, cp, revBot.SessionID)
-	if _, rerr := rpcCall("approval.respond", map[string]any{"approval_id": stale.ActionID, "decision": "allow_once"}); rerr == nil {
-		t.Fatalf("expected approving an expired action to fail")
+	evs, _ := cp.Agent.Store().ListEventsSince(ctx, revBot.SessionID, 0)
+	expiredEvent := false
+	for _, e := range evs {
+		var p api.ApprovalResolved
+		if e.Kind == api.EventApprovalResolved && json.Unmarshal(e.Payload, &p) == nil &&
+			p.ActionID == stale.ActionID && p.Decision == "expired" && p.Via == api.ViaSystem {
+			expiredEvent = true
+		}
+	}
+	if !expiredEvent {
+		t.Fatalf("expected approval_resolved{decision: expired, via: system} for %s", stale.ActionID)
+	}
+	if _, rerr := rpcCall("approval.respond", map[string]any{"action_id": stale.ActionID, "decision": "allow_once"}); rerr == nil || rerr.Code != api.CodeConflict {
+		t.Fatalf("expected approving an expired action to be a conflict (-32009), got %+v", rerr)
+	}
+	if _, rerr := rpcCall("approval.respond", map[string]any{"action_id": "act_missing", "decision": "allow_once"}); rerr == nil || rerr.Code != api.CodeNotFound {
+		t.Fatalf("expected an unknown action to be -32004, got %+v", rerr)
 	}
 }
 
@@ -296,7 +316,11 @@ func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
 	waitFor(t, "budget breaker turn_failed", func() bool {
 		evs, _ := cp.Agent.Store().ListEventsSince(ctx, created.SessionID, seq)
 		for _, e := range evs {
-			if e.Kind == "turn_failed" && strings.Contains(string(e.Payload), "预算") {
+			var p api.TurnFailed
+			if e.Kind == api.EventTurnFailed && json.Unmarshal(e.Payload, &p) == nil && strings.Contains(p.Error, "预算") {
+				if p.TurnID == "" || p.TurnID != e.TurnID || p.RetryAfterMs <= 0 {
+					t.Fatalf("unexpected turn_failed payload: %s", e.Payload)
+				}
 				return true
 			}
 		}
@@ -311,7 +335,7 @@ func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
 	evs, _ := cp.Agent.Store().ListEventsSince(ctx, created.SessionID, seq)
 	failed := 0
 	for _, e := range evs {
-		if e.Kind == "turn_failed" {
+		if e.Kind == api.EventTurnFailed {
 			failed++
 		}
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -67,7 +68,7 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 	if err := st.SetStatus(ctx, sid, agent.SessionRunning, "run_crashed_1"); err != nil {
 		t.Fatal(err)
 	}
-	lost, err := st.CreateTask(ctx, agent.Task{SessionID: sid, Kind: "tool", Title: "sleep 30", TimeoutMs: 60_000})
+	lost, err := st.CreateTask(ctx, agent.Task{SessionID: sid, Kind: api.TaskRunnerTool, Title: "sleep 30", TimeoutMs: 60_000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +83,20 @@ func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
 	waitSessionIdle(t, cp, sid)
 
 	tasks, _ := st.ListTasks(ctx, sid, 10)
-	if len(tasks) != 1 || tasks[0].Handle != lost.Handle || tasks[0].Status != "unknown" {
+	if len(tasks) != 1 || tasks[0].Handle != lost.Handle || tasks[0].Status != "unknown" || tasks[0].Kind != api.TaskRunnerTool {
 		t.Fatalf("expected the lost background task to be marked unknown, got %+v", tasks)
+	}
+	evs, _ := st.ListEventsSince(ctx, sid, 0)
+	finished := false
+	for _, e := range evs {
+		var p api.TaskFinished
+		if e.Kind == api.EventTaskFinished && json.Unmarshal(e.Payload, &p) == nil &&
+			p.Handle == lost.Handle && p.Kind == api.TaskRunnerTool && p.Status == "unknown" && p.Title == "sleep 30" {
+			finished = true
+		}
+	}
+	if !finished {
+		t.Fatalf("expected task_finished{kind: runner_tool, status: unknown} for %s, got %+v", lost.Handle, evs)
 	}
 	sess, _ := st.GetSession(ctx, sid)
 	if sess.Status != agent.SessionIdle {

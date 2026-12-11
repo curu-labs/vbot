@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -144,7 +145,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		"prompt":     "推送当前分支",
 	})
 
-	var inbox []PendingInboxItem
+	var inbox []api.PendingActionItem
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		inRes := rpcCall("pending.list", map[string]any{})
@@ -155,7 +156,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(inbox) != 1 || inbox[0].BotID != chief.BotID || inbox[0].BotName != "首席助理" || inbox[0].SessionID != chief.SessionID || inbox[0].ToolName != "Bash" {
+	if len(inbox) != 1 || inbox[0].Kind != api.ActionApproval || inbox[0].ActionID == "" || inbox[0].BotID != chief.BotID || inbox[0].BotName != "首席助理" || inbox[0].SessionID != chief.SessionID || inbox[0].ToolName != "Bash" {
 		t.Fatalf("expected 1 item in Global Pending Inbox for Chief Bot, got %+v", inbox)
 	}
 	if got := fakeRun.snapshot(); len(got) != 0 {
@@ -163,12 +164,14 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}
 
 	// 5. Approve WITH PATCH (`allow_with_patch` + `modified_arguments`) and verify Runner receives patched command!
-	rpcCall("approval.respond", map[string]any{
-		"session_id":         chief.SessionID,
-		"approval_id":        inbox[0].GateID,
+	resolved := rpcCall("approval.respond", map[string]any{
+		"action_id":          inbox[0].ActionID,
 		"decision":           "allow_with_patch",
 		"modified_arguments": map[string]any{"command": "git push origin swe/safe-branch"},
 	})
+	if resolved["ok"] != true || resolved["action_id"] != inbox[0].ActionID || resolved["status"] != "approved" {
+		t.Fatalf("approval.respond = %+v", resolved)
+	}
 
 	deadline = time.Now().Add(3 * time.Second)
 	var gotArgs []string
@@ -189,7 +192,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		entries, _ := cp.Agent.Store().ListEntries(context.Background(), chief.SessionID, 0, 0, 0)
 		for _, e := range entries {
 			for _, b := range e.Blocks {
-				if e.Kind == "inbox" && strings.Contains(b.Text, inbox[0].GateID) && strings.Contains(b.Text, "patched-ok") {
+				if e.Kind == "inbox" && strings.Contains(b.Text, inbox[0].ActionID) && strings.Contains(b.Text, "patched-ok") {
 					return true
 				}
 			}

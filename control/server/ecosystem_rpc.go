@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"strings"
 	"time"
 
@@ -402,12 +403,8 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		if derr != nil {
 			return "", true, false, derr
 		}
-		cp.emitEvent(ctx, sessionID, turnID, "file_delivered", map[string]any{
-			"deliverable_id": deliv.DeliverableID,
-			"bot_id":         prof.BotID,
-			"name":           deliv.Name,
-			"path":           deliv.TargetRef,
-			"note":           deliv.Note,
+		cp.emitEvent(ctx, sessionID, turnID, api.EventDeliverableAdded, api.DeliverableAdded{
+			DeliverableID: deliv.DeliverableID, Kind: "file", Name: deliv.Name, TargetRef: deliv.TargetRef, Note: deliv.Note,
 		})
 		return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), false, false, nil
 

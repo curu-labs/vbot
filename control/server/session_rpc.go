@@ -3,150 +3,158 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
-// Client view of an employee's resident session. The chat view is the send
-// exchange between the user and the employee; thoughts, tools and colleague
-// messages stay in the stream (design §7).
-
-type sessionView struct {
-	SessionID      string `json:"session_id"`
-	Title          string `json:"title"`
-	BotID          string `json:"bot_id,omitempty"`
-	RunnerID       string `json:"runner_id"`
-	Model          string `json:"model"`
-	PermissionMode string `json:"permission_mode"`
-	TurnStatus     string `json:"turn_status"`
-	ActiveTurnID   string `json:"active_turn_id,omitempty"`
-	CreatedAtMs    int64  `json:"created_at_ms"`
-	UpdatedAtMs    int64  `json:"updated_at_ms"`
-}
-
-func viewOf(s agent.Session) sessionView {
-	return sessionView{
-		SessionID: s.SessionID, BotID: s.BotID, RunnerID: s.RunnerID, Model: s.Model,
-		PermissionMode: "default", TurnStatus: s.Status, ActiveTurnID: s.ActiveRunID,
-		CreatedAtMs: s.CreatedAtMs, UpdatedAtMs: s.UpdatedAtMs,
-	}
-}
-
-// pendingGateView is one action waiting for the user, in the client's gate shape.
-type pendingGateView struct {
-	GateID          string          `json:"gate_id"`
-	GateKind        string          `json:"gate_kind"`
-	TurnID          string          `json:"turn_id"`
-	ToolCallID      string          `json:"tool_call_id"`
-	ToolName        string          `json:"tool_name"`
-	Reason          string          `json:"reason,omitempty"`
-	Tainted         bool            `json:"tainted,omitempty"`
-	Arguments       json.RawMessage `json:"arguments,omitempty"`
-	OutboundRequest json.RawMessage `json:"outbound_request,omitempty"`
-	CreatedAtMs     int64           `json:"created_at_ms"`
-}
-
-func gateOf(a agent.Action) pendingGateView {
-	return pendingGateView{
-		GateID: a.ActionID, GateKind: a.Kind, ToolCallID: a.ToolCallID, ToolName: a.ToolName, Reason: a.Reason,
-		Tainted: a.Tainted, Arguments: a.Arguments, OutboundRequest: a.Preview, CreatedAtMs: a.CreatedAtMs,
-	}
-}
-
-type queuedView struct {
-	ID       string `json:"id"`
-	Prompt   string `json:"prompt"`
-	Priority string `json:"priority"`
-}
-
-type chatEntryView struct {
-	ID          string           `json:"id"`
-	SessionID   string           `json:"session_id"`
-	Role        string           `json:"role"`
-	Blocks      []map[string]any `json:"blocks"`
-	Attachments json.RawMessage  `json:"attachments,omitempty"`
-	CreatedAtMs int64            `json:"created_at_ms"`
-}
+// Client RPCs on an employee's resident session (contract C2 §2.2 (1)–(2)).
+// The chat view is the send exchange between the user and the employee;
+// thoughts, tools and colleague messages stay in the stream (design §7).
 
 // historyLimit bounds the chat messages returned by session.history.
 const historyLimit = 300
 
-func (cp *ControlPlane) sessionHistory(ctx context.Context, s agent.Session) (map[string]any, error) {
+// streamLimit bounds the entries returned by one session.stream page.
+const streamLimit = 200
+
+func (cp *ControlPlane) sessionHistory(ctx context.Context, s agent.Session) (api.SessionHistoryResult, error) {
 	st := cp.Agent.Store()
 	id := s.SessionID
+	out := api.SessionHistoryResult{
+		Session: s.View(), Notes: s.Notes, NotesVersion: s.NotesVersion,
+		Messages: []api.ChatMessageView{}, PendingActions: []api.PendingActionView{},
+		Queue: []api.QueuedInboxView{}, Reminders: []api.ReminderView{}, Tasks: []api.BackgroundTaskView{},
+	}
 	lastSeq, err := st.LatestEventSeq(ctx, id)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
+	out.LastSeq = lastSeq
 	msgs, err := st.ListMessages(ctx, id, agent.SenderUser, "", 0, historyLimit)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
-	entries := make([]chatEntryView, 0, len(msgs))
 	for _, m := range msgs {
-		role := "user"
-		if m.Direction == "out" {
-			role = "assistant"
-		}
-		entries = append(entries, chatEntryView{
-			ID: m.ID, SessionID: id, Role: role, Attachments: m.Attachments, CreatedAtMs: m.CreatedAtMs,
-			Blocks: []map[string]any{{"type": "text", "text": m.Text}},
-		})
+		out.Messages = append(out.Messages, m.View())
 	}
-
-	queue := []queuedView{}
-	if items, err := st.PendingInbox(ctx, id); err == nil {
-		for _, it := range items {
-			if it.Kind == agent.KindMessage && it.Sender == agent.SenderUser {
-				queue = append(queue, queuedView{ID: it.ID, Prompt: it.Text, Priority: "next"})
-			}
+	items, err := st.PendingInbox(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	now := time.Now().UnixMilli()
+	for _, it := range items {
+		switch {
+		case it.Kind == agent.KindReminder && it.DeliverAtMs > now:
+			out.Reminders = append(out.Reminders, it.ReminderView())
+		case it.Kind == agent.KindMessage && it.Sender == agent.SenderUser:
+			out.Queue = append(out.Queue, api.QueuedInboxView{InboxID: it.ID, Prompt: it.Text, CreatedAtMs: it.CreatedAtMs})
 		}
 	}
-	gates := []pendingGateView{}
-	var gate *pendingGateView
-	if acts, err := st.PendingActions(ctx, id); err == nil {
-		for _, a := range acts {
-			gates = append(gates, gateOf(a))
-		}
-		if len(gates) > 0 {
-			gate = &gates[0]
-		}
+	acts, err := st.PendingActions(ctx, id)
+	if err != nil {
+		return out, err
 	}
-	tasks, _ := st.ListTasks(ctx, id, 20)
-	if tasks == nil {
-		tasks = []agent.Task{}
+	for _, a := range acts {
+		out.PendingActions = append(out.PendingActions, a.View())
 	}
-
-	inflight := []protocol.SessionEventParams{}
+	tasks, err := st.ListTasks(ctx, id, 20)
+	if err != nil {
+		return out, err
+	}
+	for _, t := range tasks {
+		out.Tasks = append(out.Tasks, t.View())
+	}
 	if s.Status == agent.SessionRunning && s.ActiveRunID != "" {
-		from := uint64(0)
-		if lastSeq > 500 {
-			from = lastSeq - 500
+		out.Inflight = cp.inflight(ctx, id, s.ActiveRunID, lastSeq)
+	}
+	return out, nil
+}
+
+// inflight rebuilds the running turn's activity line and the message being
+// streamed, from the events of that turn still on the bus.
+func (cp *ControlPlane) inflight(ctx context.Context, sessionID, turnID string, lastSeq uint64) *api.Inflight {
+	in := &api.Inflight{TurnID: turnID}
+	from := uint64(0)
+	if lastSeq > 500 {
+		from = lastSeq - 500
+	}
+	evs, err := cp.Agent.Store().ListEventsSince(ctx, sessionID, from)
+	if err != nil {
+		return in
+	}
+	var draft *api.StreamingMessage
+	for _, e := range evs {
+		if e.TurnID != turnID {
+			continue
 		}
-		if evs, err := st.ListEventsSince(ctx, id, from); err == nil {
-			for _, e := range evs {
-				if e.Seq <= lastSeq && e.TurnID == s.ActiveRunID && e.Kind != "message" {
-					inflight = append(inflight, e)
-				}
+		switch e.Kind {
+		case api.EventActivity:
+			var a api.Activity
+			if json.Unmarshal(e.Payload, &a) == nil {
+				in.Activity = &api.InflightActivity{TurnID: a.TurnID, Step: a.Step, Phase: a.Phase}
+			}
+		case api.EventMessageDelta:
+			var d api.MessageDelta
+			if json.Unmarshal(e.Payload, &d) != nil {
+				continue
+			}
+			if draft == nil || draft.MessageID != d.MessageID {
+				draft = &api.StreamingMessage{MessageID: d.MessageID}
+			}
+			draft.Text += d.Delta
+		case api.EventMessage:
+			var m api.Message
+			if json.Unmarshal(e.Payload, &m) == nil && draft != nil && m.ID == draft.MessageID {
+				draft = nil
 			}
 		}
 	}
+	in.StreamingMessage = draft
+	return in
+}
 
-	return map[string]any{
-		"session":         viewOf(s),
-		"entries":         entries,
-		"todos":           []any{},
-		"last_seq":        lastSeq,
-		"pending_gate":    gate,
-		"pending_actions": gates,
-		"queue":           queue,
-		"notes":           s.Notes,
-		"tasks":           tasks,
-		"inflight_events": inflight,
-	}, nil
+// sessionStream is one page of the full stream for the expanded view.
+func (cp *ControlPlane) sessionStream(ctx context.Context, s agent.Session, beforeSeq int64, runID string, limit int) (api.SessionStreamResult, error) {
+	st := cp.Agent.Store()
+	out := api.SessionStreamResult{Entries: []api.StreamEntryView{}, Tasks: []api.BackgroundTaskView{}, WindowStartSeq: s.WindowStartSeq}
+	if limit <= 0 || limit > streamLimit {
+		limit = streamLimit
+	}
+	entries, err := st.ListEntriesBefore(ctx, s.SessionID, beforeSeq, runID, limit)
+	if err != nil {
+		return out, err
+	}
+	for _, e := range entries {
+		out.Entries = append(out.Entries, e.View())
+	}
+	tasks, err := st.ListTasks(ctx, s.SessionID, 50)
+	if err != nil {
+		return out, err
+	}
+	for _, t := range tasks {
+		out.Tasks = append(out.Tasks, t.View())
+	}
+	return out, nil
+}
+
+func invalidParams(msg string) *protocol.RpcError {
+	return &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: msg}
+}
+
+func decodeParams(params json.RawMessage, v any) *protocol.RpcError {
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	if err := json.Unmarshal(params, v); err != nil {
+		return invalidParams(err.Error())
+	}
+	return nil
 }
 
 func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError) {
@@ -154,70 +162,67 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "agent runtime unavailable"}
 	}
 	st := cp.Agent.Store()
-	invalid := func(msg string) (any, *protocol.RpcError) {
-		return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: msg}
-	}
 
-	if method == "session.list" {
+	switch method {
+	case "session.list":
 		var p struct {
 			Limit int `json:"limit,omitempty"`
 		}
-		_ = json.Unmarshal(params, &p)
+		if e := decodeParams(params, &p); e != nil {
+			return nil, e
+		}
 		list, err := st.ListSessions(ctx, caller.OrgID, caller.UserID, p.Limit)
 		if err != nil {
 			return nil, mapDomainError(err)
 		}
-		out := make([]sessionView, 0, len(list))
+		out := make([]api.SessionView, 0, len(list))
 		for _, s := range list {
-			out = append(out, viewOf(s))
+			out = append(out, s.View())
 		}
 		return map[string]any{"sessions": out}, nil
-	}
 
-	var p struct {
-		SessionID         string            `json:"session_id"`
-		Model             string            `json:"model"`
-		Prompt            string            `json:"prompt"`
-		MessageID         string            `json:"message_id"`
-		ApprovalID        string            `json:"approval_id"`
-		QuestionID        string            `json:"question_id"`
-		Decision          string            `json:"decision"`
-		Feedback          string            `json:"feedback"`
-		ModifiedArguments json.RawMessage   `json:"modified_arguments"`
-		Answers           map[string]string `json:"answers"`
-		AlwaysAllowTool   bool              `json:"always_allow_tool"`
-	}
-	if err := json.Unmarshal(params, &p); err != nil {
-		return invalid(err.Error())
-	}
+	case "approval.respond":
+		var p api.ApprovalRespondParams
+		if e := decodeParams(params, &p); e != nil {
+			return nil, e
+		}
+		return cp.respondApproval(ctx, caller, p)
 
-	// Answers address the action; the session comes from it.
-	if method == "approval.respond" || method == "question.respond" {
-		actionID := p.ApprovalID
-		if method == "question.respond" {
-			actionID = p.QuestionID
+	case "question.respond":
+		var p api.QuestionRespondParams
+		if e := decodeParams(params, &p); e != nil {
+			return nil, e
 		}
-		if actionID == "" {
-			return invalid("invalid " + method)
+		if p.ActionID == "" {
+			return nil, invalidParams("missing action_id")
 		}
-		d := agent.Decision{Via: "desktop", Feedback: p.Feedback, Answers: p.Answers, Allow: true}
-		if method == "approval.respond" {
-			d.Allow = p.Decision != protocol.ApprovalDeny
-			d.Args = p.ModifiedArguments
-			if p.AlwaysAllowTool && d.Allow {
-				if err := cp.persistMcpToolAllow(ctx, caller, actionID); err != nil {
-					return nil, mapDomainError(err)
-				}
-			}
-		}
-		if rpcErr := cp.respondAction(ctx, caller, actionID, d); rpcErr != nil {
+		if _, rpcErr := cp.ownedAction(ctx, caller, p.ActionID, api.ActionQuestion); rpcErr != nil {
 			return nil, rpcErr
 		}
-		return map[string]any{"ok": true}, nil
+		d := agent.Decision{Via: api.ViaDesktop, Allow: true, Answers: p.Answers, Feedback: p.Feedback}
+		if rpcErr := cp.respondAction(ctx, p.ActionID, d); rpcErr != nil {
+			return nil, rpcErr
+		}
+		return api.ActionRespondResult{OK: true, ActionID: p.ActionID, Status: "answered"}, nil
 	}
 
+	// The rest address one session.
+	var p struct {
+		SessionID       string                `json:"session_id"`
+		Prompt          string                `json:"prompt"`
+		Attachments     []api.AttachmentInput `json:"attachments"`
+		ClientMessageID string                `json:"client_message_id"`
+		InboxID         string                `json:"inbox_id"`
+		Handle          string                `json:"handle"`
+		BeforeSeq       int64                 `json:"before_seq"`
+		RunID           string                `json:"run_id"`
+		Limit           int                   `json:"limit"`
+	}
+	if e := decodeParams(params, &p); e != nil {
+		return nil, e
+	}
 	if p.SessionID == "" {
-		return invalid("missing session_id")
+		return nil, invalidParams("missing session_id")
 	}
 	s, err := cp.authorizedSession(ctx, caller, p.SessionID)
 	if err != nil {
@@ -227,7 +232,7 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 
 	switch method {
 	case "session.get":
-		return viewOf(s), nil
+		return s.View(), nil
 
 	case "session.history":
 		h, err := cp.sessionHistory(ctx, s)
@@ -239,32 +244,16 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 	case "session.notes":
 		return map[string]any{"notes": s.Notes, "notes_version": s.NotesVersion}, nil
 
-	case "session.delete":
-		cp.Agent.Cancel(ctx, id)
-		if err := st.DeleteSession(ctx, id); err != nil {
+	case "session.stream":
+		res, err := cp.sessionStream(ctx, s, p.BeforeSeq, p.RunID, p.Limit)
+		if err != nil {
 			return nil, mapDomainError(err)
 		}
-		return map[string]any{"deleted": true}, nil
-
-	case "session.set_model":
-		if p.Model == "" {
-			return invalid("invalid session.set_model")
-		}
-		model, rpcErr := cp.platformModel(ctx, caller, p.Model)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		if err := st.SetModel(ctx, id, model); err != nil {
-			return nil, mapDomainError(err)
-		}
-		if bots := cp.ensureBotStore(); bots != nil {
-			_ = bots.UpdateBotModelBySession(ctx, caller, id, model)
-		}
-		return map[string]any{"ok": true, "model": model}, nil
+		return res, nil
 
 	case "turn.submit":
 		if strings.TrimSpace(p.Prompt) == "" {
-			return invalid("invalid turn.submit")
+			return nil, invalidParams("missing prompt")
 		}
 		if fb := cp.ensureFeishuBridge(); fb != nil {
 			fb.ClearAwayIfActive(ctx, caller)
@@ -272,11 +261,11 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		if bots := cp.ensureBotStore(); bots != nil {
 			_ = bots.ClearFirstSkillBySession(ctx, id)
 		}
-		it, err := cp.deliverFromUser(ctx, caller, id, p.Prompt)
+		it, err := cp.deliverFromUser(ctx, caller, id, p.Prompt, p.Attachments, p.ClientMessageID)
 		if err != nil {
 			return nil, mapDomainError(err)
 		}
-		return map[string]any{"turn_id": "", "queued": true, "message_id": it.ID}, nil
+		return api.TurnSubmitResult{InboxID: it.ID, MessageID: agent.MessageIDOf(it.ID), Queued: true}, nil
 
 	case "turn.cancel":
 		return map[string]any{"cancelled": cp.Agent.Cancel(ctx, id)}, nil
@@ -284,17 +273,17 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 	case "queue.remove", "queue.clear":
 		var ids []string
 		if method == "queue.remove" {
-			if p.MessageID == "" {
-				return invalid("invalid queue.remove")
+			if p.InboxID == "" {
+				return nil, invalidParams("missing inbox_id")
 			}
-			ids = []string{p.MessageID}
+			ids = []string{p.InboxID}
 		}
 		removed, err := st.CancelInbox(ctx, id, ids)
 		if err != nil {
 			return nil, mapDomainError(err)
 		}
 		if len(removed) > 0 {
-			cp.emitEvent(ctx, id, "", "messages_cancelled", map[string]any{"message_ids": removed})
+			cp.emitEvent(ctx, id, "", api.EventMessagesCancelled, api.MessagesCancelled{InboxIDs: removed})
 		}
 		if method == "queue.remove" {
 			return map[string]any{"removed": len(removed) > 0}, nil
@@ -304,49 +293,128 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		}
 		return map[string]any{"removed_ids": removed}, nil
 
-	case "queue.steer":
-		// The employee reads every due message before its next step; there is
-		// nothing to move ahead.
-		if p.MessageID == "" {
-			return invalid("invalid queue.steer")
-		}
-		return map[string]any{"updated": false}, nil
-
 	case "queue.update":
-		if p.MessageID == "" || strings.TrimSpace(p.Prompt) == "" {
-			return invalid("invalid queue.update")
+		if p.InboxID == "" || strings.TrimSpace(p.Prompt) == "" {
+			return nil, invalidParams("missing inbox_id or prompt")
 		}
-		updated, err := st.UpdateInboxText(ctx, id, p.MessageID, p.Prompt)
+		updated, err := st.UpdateInboxText(ctx, id, p.InboxID, p.Prompt)
 		if err != nil {
 			return nil, mapDomainError(err)
 		}
 		if updated {
-			cp.emitEvent(ctx, id, "", "queue_updated", map[string]any{"message_id": p.MessageID, "prompt": p.Prompt})
+			cp.emitEvent(ctx, id, "", api.EventInboxUpdated, api.InboxUpdated{InboxID: p.InboxID, Prompt: p.Prompt})
 		}
 		return map[string]any{"updated": updated}, nil
+
+	case "tasks.cancel":
+		if p.Handle == "" {
+			return nil, invalidParams("missing handle")
+		}
+		t, err := st.GetTask(ctx, p.Handle)
+		if err != nil {
+			return nil, mapDomainError(err)
+		}
+		if t.SessionID != id {
+			return nil, mapDomainError(agent.ErrTaskNotFound)
+		}
+		return map[string]any{"cancelled": cp.Agent.CancelTask(ctx, t)}, nil
 	}
 	return nil, &protocol.RpcError{Code: protocol.CodeMethodNotFound, Message: method}
 }
 
-// respondAction answers a pending action the caller owns and resolves its card
-// on the other channels.
-func (cp *ControlPlane) respondAction(ctx context.Context, caller tenant.Principal, actionID string, d agent.Decision) *protocol.RpcError {
+// ownedAction loads a pending action of the caller and checks its kind.
+func (cp *ControlPlane) ownedAction(ctx context.Context, caller tenant.Principal, actionID, kind string) (agent.Action, *protocol.RpcError) {
 	a, err := cp.Agent.Store().GetAction(ctx, actionID)
 	if err != nil {
-		return mapDomainError(err)
+		return a, mapDomainError(err)
 	}
 	if _, err := cp.authorizedSession(ctx, caller, a.SessionID); err != nil {
+		return a, mapDomainError(err)
+	}
+	if a.Kind != kind {
+		return a, invalidParams("action " + actionID + " is a " + a.Kind + ", not a " + kind)
+	}
+	return a, nil
+}
+
+// respondApproval decides an approval (C2 §2.2 (2)). allow_always remembers
+// the decision where a remembered rule exists for the call (an app tool's grant
+// today; onboarding authorizations and device rules come with VBOT-44) and is
+// otherwise one approval; a tainted action can never be remembered.
+func (cp *ControlPlane) respondApproval(ctx context.Context, caller tenant.Principal, p api.ApprovalRespondParams) (any, *protocol.RpcError) {
+	if p.ActionID == "" {
+		return nil, invalidParams("missing action_id")
+	}
+	switch p.Decision {
+	case api.DecisionAllowOnce, api.DecisionAllowAlways, api.DecisionDeny:
+	case api.DecisionAllowWithPatch:
+		if len(p.ModifiedArguments) == 0 {
+			return nil, invalidParams("allow_with_patch needs modified_arguments")
+		}
+	default:
+		return nil, invalidParams("unknown decision " + p.Decision)
+	}
+	switch p.RememberScope {
+	case "", api.RememberBotAuthorization, api.RememberDeviceRule:
+	default:
+		return nil, invalidParams("unknown remember_scope " + p.RememberScope)
+	}
+	a, rpcErr := cp.ownedAction(ctx, caller, p.ActionID, api.ActionApproval)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if a.Tainted && (p.Decision == api.DecisionAllowAlways || p.RememberScope != "") {
+		return nil, &protocol.RpcError{Code: CodeForbidden, Message: "an action on untrusted content cannot be allowed permanently"}
+	}
+	d := agent.Decision{Via: api.ViaDesktop, Allow: p.Decision != api.DecisionDeny, Decision: p.Decision, Feedback: p.Feedback}
+	if p.Decision == api.DecisionAllowWithPatch {
+		d.Args = p.ModifiedArguments
+	}
+	if p.Decision == api.DecisionAllowAlways {
+		if err := cp.rememberApproval(ctx, caller, a); err != nil {
+			return nil, mapDomainError(err)
+		}
+	}
+	if rpcErr := cp.respondAction(ctx, a.ActionID, d); rpcErr != nil {
+		return nil, rpcErr
+	}
+	status := "approved"
+	if !d.Allow {
+		status = "denied"
+	}
+	return api.ActionRespondResult{OK: true, ActionID: a.ActionID, Status: status}, nil
+}
+
+// rememberApproval stores the rule that lets the same call through next time.
+func (cp *ControlPlane) rememberApproval(ctx context.Context, caller tenant.Principal, a agent.Action) error {
+	var pv struct {
+		Kind string `json:"kind"`
+	}
+	_ = json.Unmarshal(a.Preview, &pv)
+	if pv.Kind == "mcp_call" {
+		return cp.persistMcpToolAllow(ctx, caller, a.ActionID)
+	}
+	return nil
+}
+
+// respondAction answers a pending action and resolves its card on the other
+// channels.
+func (cp *ControlPlane) respondAction(ctx context.Context, actionID string, d agent.Decision) *protocol.RpcError {
+	a, err := cp.Agent.RespondAction(ctx, actionID, d)
+	if err != nil {
+		if errors.Is(err, agent.ErrActionDecided) {
+			return &protocol.RpcError{Code: CodeConflict, Message: "the action was already handled"}
+		}
 		return mapDomainError(err)
 	}
-	if _, err := cp.Agent.RespondAction(ctx, actionID, d); err != nil {
-		return mapDomainError(err)
-	}
-	decision := "deny"
+	decision := api.DecisionDeny
 	switch {
 	case a.Kind == agent.ActionQuestion:
 		decision = "answered"
+	case d.Allow && d.Decision != "":
+		decision = d.Decision
 	case d.Allow:
-		decision = protocol.ApprovalAllowOnce
+		decision = api.DecisionAllowOnce
 	}
 	cp.syncFeishuApprovalResolved(ctx, actionID, d.Via, decision)
 	return nil

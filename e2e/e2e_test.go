@@ -20,6 +20,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/server"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/cluster"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
@@ -186,6 +187,19 @@ type e2eClient struct {
 	all    []protocol.SessionEventParams
 }
 
+// e2eAuthn signs the tokens of the single-pod e2e control planes.
+var e2eAuthn = tenant.NewAuthenticator("e2e-jwt-secret-0123456789abcdefghijkl")
+
+// e2eToken is a JWT for the default e2e user.
+func e2eToken(t *testing.T) string {
+	t.Helper()
+	tok, err := e2eAuthn.SignToken(tenant.Principal{OrgID: "org_default", UserID: "user_default", ExpUnix: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
 func dialE2EClient(t *testing.T, ln *chanListener, bearer string) *e2eClient {
 	t.Helper()
 	d := websocket.Dialer{
@@ -195,11 +209,15 @@ func dialE2EClient(t *testing.T, ln *chanListener, bearer string) *e2eClient {
 			return cliSide, nil
 		},
 	}
-	hdr := http.Header{}
-	if bearer != "" {
-		hdr.Set("Authorization", "Bearer "+bearer)
+	if bearer == "" {
+		bearer = e2eToken(t)
 	}
-	conn, _, err := d.Dial("ws://localhost/ws/client", hdr)
+	// Browsers cannot set headers: the JWT travels as a subprotocol (C2 §1.1).
+	d.Subprotocols = []string{"vbot.v2", "vbot.jwt." + bearer}
+	conn, resp, err := d.Dial("ws://localhost/ws/client", nil)
+	if err == nil && resp.Header.Get("Sec-WebSocket-Protocol") != "vbot.v2" {
+		t.Fatalf("server accepted /ws/client without selecting vbot.v2: %q", resp.Header.Get("Sec-WebSocket-Protocol"))
+	}
 	if err != nil {
 		t.Fatalf("dial /ws/client: %v", err)
 	}
@@ -282,23 +300,7 @@ func (c *e2eClient) createEmployee(t *testing.T, name, runnerID string) string {
 	return b.SessionID
 }
 
-type e2eHistory struct {
-	LastSeq uint64 `json:"last_seq"`
-	Session struct {
-		TurnStatus string `json:"turn_status"`
-	} `json:"session"`
-	Entries []struct {
-		Role   string `json:"role"`
-		Blocks []struct {
-			Text string `json:"text"`
-		} `json:"blocks"`
-	} `json:"entries"`
-	PendingActions []struct {
-		GateID   string `json:"gate_id"`
-		ToolName string `json:"tool_name"`
-	} `json:"pending_actions"`
-	Tasks []agent.Task `json:"tasks"`
-}
+type e2eHistory = api.SessionHistoryResult
 
 func (c *e2eClient) history(t *testing.T, sessionID string) e2eHistory {
 	t.Helper()
@@ -307,13 +309,16 @@ func (c *e2eClient) history(t *testing.T, sessionID string) e2eHistory {
 	return h
 }
 
-// chat flattens the user↔employee chat as "role: text" lines.
-func (h e2eHistory) chat() []string {
+// chat flattens the user↔employee chat as "direction: text" lines; every
+// message of the chat view is with the user.
+func chat(t *testing.T, h e2eHistory) []string {
+	t.Helper()
 	var out []string
-	for _, e := range h.Entries {
-		for _, b := range e.Blocks {
-			out = append(out, e.Role+": "+b.Text)
+	for _, m := range h.Messages {
+		if m.Peer != "user" {
+			t.Fatalf("unexpected peer in the chat view: %+v", m)
 		}
+		out = append(out, m.Direction+": "+m.Text)
 	}
 	return out
 }
@@ -388,7 +393,7 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("secret_runner_tok")
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := server.NewControlPlane(rt, hub, scripted)
+	cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln,
@@ -398,15 +403,17 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	cli := dialE2EClient(t, ln, "")
 	sid := cli.createEmployee(t, "SWE 工程师", "rust_edge_01")
 
-	var submitted struct {
-		Queued    bool   `json:"queued"`
-		MessageID string `json:"message_id"`
-	}
+	var submitted api.TurnSubmitResult
 	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Update the banner to production and run verification"}, &submitted)
-	if !submitted.Queued || submitted.MessageID == "" {
+	if !submitted.Queued || submitted.InboxID == "" || submitted.MessageID != agent.MessageIDOf(submitted.InboxID) {
 		t.Fatalf("expected turn.submit to queue an inbox message, got %+v", submitted)
 	}
-	cli.waitEvent(t, "turn_completed", stderr)
+	done := cli.waitEvent(t, api.EventTurnCompleted, stderr)
+	var completed api.TurnCompleted
+	if err := json.Unmarshal(done.Payload, &completed); err != nil || completed.TurnID != done.TurnID || !completed.Spoke ||
+		completed.Usage == nil || completed.Usage.InputTokens < 512 || completed.Usage.OutputTokens < 64 {
+		t.Fatalf("unexpected turn_completed: %s", done.Payload)
+	}
 
 	if !sawGrep {
 		t.Fatalf("expected the Grep result from the runner to reach the model")
@@ -424,9 +431,12 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 
 	// R1: the user sees the prompt and the send, never the model's private text.
 	h := cli.history(t, sid)
-	chat := h.chat()
-	if len(chat) != 2 || chat[0] != "user: Update the banner to production and run verification" || chat[1] != "assistant: Banner updated and verified." {
-		t.Fatalf("unexpected chat view: %q", chat)
+	view := chat(t, h)
+	if len(view) != 2 || view[0] != "in: Update the banner to production and run verification" || view[1] != "out: Banner updated and verified." {
+		t.Fatalf("unexpected chat view: %q", view)
+	}
+	if h.Messages[0].ID != submitted.MessageID {
+		t.Fatalf("expected the chat message id %s, got %+v", submitted.MessageID, h.Messages[0])
 	}
 	if h.Session.TurnStatus != agent.SessionIdle {
 		t.Fatalf("expected idle employee after the run, got %s", h.Session.TurnStatus)
@@ -479,7 +489,7 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := server.NewControlPlane(rt, hub, scripted)
+	cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_cancel_01", "--workspace", wsDir)
@@ -504,7 +514,7 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	sid := cli.createEmployee(t, "SWE 工程师", "rust_cancel_01")
 	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Run a long sleep"}, nil)
 
-	cli.waitEvent(t, "tool_started", stderr)
+	cli.waitEvent(t, api.EventToolStarted, stderr)
 	time.Sleep(80 * time.Millisecond) // let `sleep 30` actually start on the runner
 	t0 := time.Now()
 	var res struct {
@@ -514,7 +524,11 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	if !res.Cancelled {
 		t.Fatalf("expected turn.cancel to stop the running loop")
 	}
-	cli.waitEvent(t, "turn_cancelled", stderr)
+	cancelled := cli.waitEvent(t, api.EventTurnCancelled, stderr)
+	var tc api.TurnCancelled
+	if err := json.Unmarshal(cancelled.Payload, &tc); err != nil || tc.TurnID == "" || tc.TurnID != cancelled.TurnID || tc.Reason == "" {
+		t.Fatalf("unexpected turn_cancelled: %s", cancelled.Payload)
+	}
 	if elapsed := time.Since(t0); elapsed > 2*time.Second {
 		t.Fatalf("cancellation took too long: %v", elapsed)
 	}
@@ -619,15 +633,13 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	alice2 := dialE2EClient(t, pod2Ln, aliceToken)
 	sid := alice2.createEmployee(t, "SWE 工程师", "alice_mac_runner")
 	alice2.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Bump Version in service.go to v2 and set CHANNEL=stable in .env"}, nil)
-	approval := alice2.waitEvent(t, "approval_requested", stderr)
-	alice2.waitEvent(t, "turn_completed", stderr)
+	approval := alice2.waitEvent(t, api.EventApprovalRequested, stderr)
+	alice2.waitEvent(t, api.EventTurnCompleted, stderr)
 
-	var gate struct {
-		ApprovalID string `json:"approval_id"`
-		ToolName   string `json:"tool_name"`
-	}
+	var gate api.PendingActionView
 	_ = json.Unmarshal(approval.Payload, &gate)
-	if gate.ApprovalID == "" || gate.ToolName != "Write" {
+	if gate.ActionID == "" || gate.Kind != api.ActionApproval || gate.SessionID != sid || gate.ToolName != "Write" ||
+		gate.ToolCallID != "call_env" || gate.TurnID != approval.TurnID {
 		t.Fatalf("expected the .env Write to wait for approval, got %s", approval.Payload)
 	}
 	if !sawReadBeforeEdit {
@@ -646,16 +658,25 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 
 	alice1 := dialE2EClient(t, pod1Ln, aliceToken)
 	h := alice1.history(t, sid)
-	if h.Session.TurnStatus != agent.SessionWaiting || len(h.PendingActions) != 1 || h.PendingActions[0].GateID != gate.ApprovalID {
+	if h.Session.TurnStatus != agent.SessionWaiting || len(h.PendingActions) != 1 || h.PendingActions[0].ActionID != gate.ActionID {
 		t.Fatalf("expected the pending .env write on Pod-1, got status=%s actions=%+v", h.Session.TurnStatus, h.PendingActions)
 	}
 	alice1.call(t, "session.subscribe", protocol.SessionSubscribeParams{SessionID: sid, AfterSeq: h.LastSeq}, nil)
+	var responded api.ActionRespondResult
 	alice1.call(t, "approval.respond", map[string]any{
-		"session_id":  sid,
-		"approval_id": gate.ApprovalID,
-		"decision":    protocol.ApprovalAllowOnce,
-	}, nil)
-	alice1.waitEvent(t, "turn_completed", stderr)
+		"action_id": gate.ActionID,
+		"decision":  api.DecisionAllowOnce,
+	}, &responded)
+	if !responded.OK || responded.ActionID != gate.ActionID || responded.Status != "approved" {
+		t.Fatalf("approval.respond = %+v", responded)
+	}
+	resolvedEv := alice1.waitEvent(t, api.EventApprovalResolved, stderr)
+	var resolved api.ApprovalResolved
+	if err := json.Unmarshal(resolvedEv.Payload, &resolved); err != nil || resolved.ActionID != gate.ActionID ||
+		resolved.ToolCallID != "call_env" || resolved.Decision != api.DecisionAllowOnce || resolved.Via != api.ViaDesktop {
+		t.Fatalf("unexpected approval_resolved: %s", resolvedEv.Payload)
+	}
+	alice1.waitEvent(t, api.EventTurnCompleted, stderr)
 
 	env, err := os.ReadFile(filepath.Join(wsDir, ".env"))
 	if err != nil || string(env) != "CHANNEL=stable\n" {
@@ -664,14 +685,14 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 	if !sawApprovedResult {
 		t.Fatalf("expected the approved action's result in the employee's inbox")
 	}
-	chat := alice1.history(t, sid).chat()
+	view := chat(t, alice1.history(t, sid))
 	want := []string{
-		"user: Bump Version in service.go to v2 and set CHANNEL=stable in .env",
-		"assistant: Version bumped to v2; waiting for your approval to write .env.",
-		"assistant: Done: v2 released on stable.",
+		"in: Bump Version in service.go to v2 and set CHANNEL=stable in .env",
+		"out: Version bumped to v2; waiting for your approval to write .env.",
+		"out: Done: v2 released on stable.",
 	}
-	if strings.Join(chat, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("unexpected chat view:\n%s", strings.Join(chat, "\n"))
+	if strings.Join(view, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("unexpected chat view:\n%s", strings.Join(view, "\n"))
 	}
 }
 
@@ -699,7 +720,7 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
 	rt := agent.New(store, nil, hub, agent.Config{ForegroundWait: 200 * time.Millisecond})
-	cp := server.NewControlPlane(rt, hub, scripted)
+	cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_bg_01", "--workspace", wsDir)
@@ -709,23 +730,33 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	sid := cli.createEmployee(t, "SWE 工程师", "rust_bg_01")
 	cli.call(t, "turn.submit", map[string]any{"session_id": sid, "prompt": "Run the build"}, nil)
 
-	cli.waitEvent(t, "task_started", stderr)
-	cli.waitEvent(t, "turn_completed", stderr)
+	startedEv := cli.waitEvent(t, api.EventTaskStarted, stderr)
+	var started api.TaskStarted
+	if err := json.Unmarshal(startedEv.Payload, &started); err != nil || started.Handle == "" || started.Kind != api.TaskRunnerTool ||
+		started.ToolCallID != "call_build" || started.Title == "" {
+		t.Fatalf("unexpected task_started: %s", startedEv.Payload)
+	}
+	cli.waitEvent(t, api.EventTurnCompleted, stderr)
 	if !sawBackgroundHandle {
 		t.Fatalf("expected the model to get a background handle instead of blocking")
 	}
-	cli.waitEvent(t, "task_finished", stderr)
-	cli.waitEvent(t, "turn_completed", stderr)
+	finishedEv := cli.waitEvent(t, api.EventTaskFinished, stderr)
+	var finished api.TaskFinished
+	if err := json.Unmarshal(finishedEv.Payload, &finished); err != nil || finished.Handle != started.Handle || finished.Kind != api.TaskRunnerTool || finished.Status != "done" {
+		t.Fatalf("unexpected task_finished: %s", finishedEv.Payload)
+	}
+	cli.waitEvent(t, api.EventTurnCompleted, stderr)
 	if !sawTaskOutput {
 		t.Fatalf("expected the background result to reach the employee as an inbox message")
 	}
 
 	h := cli.history(t, sid)
-	if len(h.Tasks) != 1 || h.Tasks[0].Status != "done" || !strings.Contains(h.Tasks[0].Result, "bg-build-ok") {
+	if len(h.Tasks) != 1 || h.Tasks[0].Handle != started.Handle || h.Tasks[0].Kind != api.TaskRunnerTool || h.Tasks[0].Status != "done" ||
+		!strings.Contains(h.Tasks[0].Result, "bg-build-ok") {
 		t.Fatalf("expected one finished background task, got %+v", h.Tasks)
 	}
-	chat := h.chat()
-	if len(chat) != 3 || chat[1] != "assistant: Build started in the background." || chat[2] != "assistant: Build finished: bg-build-ok." {
-		t.Fatalf("unexpected chat view: %q", chat)
+	view := chat(t, h)
+	if len(view) != 3 || view[0] != "in: Run the build" || view[1] != "out: Build started in the background." || view[2] != "out: Build finished: bg-build-ok." {
+		t.Fatalf("unexpected chat view: %q", view)
 	}
 }

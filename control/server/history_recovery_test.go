@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/cluster"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/curu-labs/vbot-controld/internal/runner"
@@ -98,7 +99,7 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 		ToolName:   "WebSearch",
 		Arguments:  json.RawMessage(`{"query":"vcoder recovery"}`),
 		Reason:     "Outbound web search requires approval",
-		Preview:    json.RawMessage(`{"destination":"web_search","query":"vcoder recovery"}`),
+		Preview:    json.RawMessage(`{"kind":"web_search","description":"vcoder recovery","connection_id":"private"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +111,17 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	approvalEvt, err := store.AppendEvent(ctx, sid, "run-1", "approval_requested", map[string]any{"approval_id": act.ActionID})
+	remindAt := time.Now().Add(2 * time.Hour).UnixMilli()
+	reminder, _, err := store.Enqueue(ctx, agent.InboxItem{SessionID: sid, Kind: agent.KindReminder, Sender: "system", Text: "follow up with user",
+		Data: json.RawMessage(`{"promise_to":"user"}`), DeliverAtMs: remindAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notesVersion, err := store.SaveNotes(ctx, sid, "## 在做\n检索文档")
+	if err != nil || notesVersion < 1 {
+		t.Fatalf("SaveNotes = %d, %v", notesVersion, err)
+	}
+	approvalEvt, err := store.AppendEvent(ctx, sid, "run-1", api.EventApprovalRequested, act.View())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,40 +130,47 @@ func TestSessionHistoryRecoveryBoundaryAndDedupedSubscribe(t *testing.T) {
 	if histFrame.Error != nil {
 		t.Fatalf("session.history failed: %+v", histFrame.Error)
 	}
-	var snap struct {
-		Session        sessionView                   `json:"session"`
-		Entries        []chatEntryView               `json:"entries"`
-		LastSeq        uint64                        `json:"last_seq"`
-		PendingGate    *pendingGateView              `json:"pending_gate"`
-		PendingActions []pendingGateView             `json:"pending_actions"`
-		Queue          []queuedView                  `json:"queue"`
-		InflightEvents []protocol.SessionEventParams `json:"inflight_events"`
-	}
+	var snap api.SessionHistoryResult
 	if err := json.Unmarshal(histFrame.Result, &snap); err != nil {
 		t.Fatalf("decode history snapshot: %v", err)
 	}
-	if snap.Session.TurnStatus != agent.SessionWaiting {
-		t.Fatalf("expected %s, got %s", agent.SessionWaiting, snap.Session.TurnStatus)
+	if snap.Session.TurnStatus != agent.SessionWaiting || snap.Session.NotesVersion != notesVersion {
+		t.Fatalf("unexpected session: %+v", snap.Session)
 	}
-	if len(snap.Entries) != 2 || snap.Entries[0].Role != "user" || snap.Entries[1].Role != "assistant" {
-		t.Fatalf("unexpected entries: %+v", snap.Entries)
+	if len(snap.Messages) != 2 || snap.Messages[0].Direction != "in" || snap.Messages[1].Direction != "out" ||
+		snap.Messages[0].Peer != "user" || snap.Messages[1].Peer != "user" || snap.Messages[0].Text != "search docs" {
+		t.Fatalf("unexpected messages: %+v", snap.Messages)
 	}
 	if snap.LastSeq != approvalEvt.Seq {
 		t.Fatalf("expected last_seq=%d, got %d", approvalEvt.Seq, snap.LastSeq)
 	}
-	if len(snap.PendingActions) != 1 || snap.PendingActions[0].GateID != act.ActionID ||
-		snap.PendingActions[0].ToolName != "WebSearch" || len(snap.PendingActions[0].OutboundRequest) == 0 {
+	if len(snap.PendingActions) != 1 {
 		t.Fatalf("unexpected pending_actions: %+v", snap.PendingActions)
 	}
-	if snap.PendingGate == nil || snap.PendingGate.GateID != act.ActionID || snap.PendingGate.Reason == "" {
-		t.Fatalf("unexpected pending_gate: %+v", snap.PendingGate)
+	pa := snap.PendingActions[0]
+	if pa.ActionID != act.ActionID || pa.Kind != api.ActionApproval || pa.SessionID != sid || pa.ToolName != "WebSearch" ||
+		pa.ToolCallID != "call_ws_1" || pa.Reason == "" || pa.Preview == nil || pa.Preview.Kind != "web_search" || pa.Preview.Description != "vcoder recovery" {
+		t.Fatalf("unexpected pending action: %+v", pa)
 	}
-	if len(snap.Queue) != 1 || snap.Queue[0].ID != queued.ID {
+	if raw, _ := json.Marshal(pa.Preview); string(raw) != `{"kind":"web_search","description":"vcoder recovery"}` {
+		t.Fatalf("expected service-private preview fields dropped, got %s", raw)
+	}
+	if len(snap.Queue) != 1 || snap.Queue[0].InboxID != queued.ID || snap.Queue[0].Prompt != "queued next" {
 		t.Fatalf("expected queued user message, got %+v", snap.Queue)
+	}
+	if len(snap.Reminders) != 1 || snap.Reminders[0].InboxID != reminder.ID || snap.Reminders[0].Note != "follow up with user" ||
+		snap.Reminders[0].DeliverAtMs != remindAt || snap.Reminders[0].PromiseTo != "user" {
+		t.Fatalf("expected the future reminder, got %+v", snap.Reminders)
+	}
+	if snap.Notes != "## 在做\n检索文档" || snap.NotesVersion != notesVersion {
+		t.Fatalf("unexpected notes %q v%d", snap.Notes, snap.NotesVersion)
+	}
+	if snap.Inflight != nil || snap.Tasks == nil || len(snap.Tasks) != 0 {
+		t.Fatalf("expected no inflight turn and empty tasks, got %+v / %+v", snap.Inflight, snap.Tasks)
 	}
 
 	// An event published between session.history and session.subscribe is replayed exactly once.
-	gapEvt, err := store.AppendEvent(ctx, sid, "run-1", "approval_resolved", map[string]any{"approval_id": act.ActionID})
+	gapEvt, err := store.AppendEvent(ctx, sid, "run-1", api.EventApprovalResolved, api.ApprovalResolved{ActionID: act.ActionID, ToolCallID: act.ToolCallID, Decision: api.DecisionAllowOnce, Via: api.ViaDesktop})
 	if err != nil {
 		t.Fatal(err)
 	}

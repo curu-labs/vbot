@@ -11,7 +11,7 @@ import (
 
 	"github.com/curu-labs/vbot-controld/internal/cluster"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+
 	"github.com/google/uuid"
 )
 
@@ -199,7 +199,8 @@ func (s *session) close() {
 //   - with JWT auth on, the device token decides the owner, and its runner id
 //     must match (see deviceAllows);
 //   - otherwise a static token, when configured, must match;
-//   - otherwise (local dev) an optional "org:user" token names the owner.
+//   - otherwise (tests only: the server requires a JWT secret) the runner is
+//     unowned in devOrgID.
 func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) error {
 	token := reg.AuthToken
 	if token == "" {
@@ -219,18 +220,9 @@ func (h *Hub) authenticate(r *http.Request, reg *protocol.RunnerRegisterParams) 
 		if reg.AuthToken != h.staticToken {
 			return fmt.Errorf("unauthorized runner token")
 		}
-	case h.authn != nil && token != "":
-		if p, err := h.authn.VerifyBearer(token); err == nil {
-			if reg.OrgID == "" {
-				reg.OrgID = p.OrgID
-			}
-			if reg.OwnerUserID == "" {
-				reg.OwnerUserID = p.UserID
-			}
-		}
 	}
 	if reg.OrgID == "" {
-		reg.OrgID = tenant.DefaultDevPrincipal().OrgID
+		reg.OrgID = devOrgID
 	}
 	return nil
 }
@@ -247,3 +239,7 @@ func deviceAllows(tokenRunnerID string, reg protocol.RunnerRegisterParams) bool 
 	}
 	return reg.RunnerID == fmt.Sprintf("%s::workspace::%x", tokenRunnerID, sha256.Sum256([]byte(reg.WorkspaceRoot)))
 }
+
+// devOrgID owns runners registered without authentication, which only happens
+// in tests: the server refuses to start without a JWT secret.
+const devOrgID = "org_default"

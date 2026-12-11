@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/curu-labs/vbot-controld/internal/api"
 	"github.com/curu-labs/vbot-controld/internal/llm"
 	"github.com/curu-labs/vbot-controld/internal/protocol"
 	_ "modernc.org/sqlite"
@@ -120,6 +121,24 @@ func (h *harness) waitFor(cond func() bool) {
 	h.t.Fatalf("timed out (runs %d)", h.host.runCount())
 }
 
+// event decodes the payload of the last persisted client event of kind.
+func (h *harness) event(kind string, out any) {
+	h.t.Helper()
+	evs, err := h.rt.Store().ListEventsSince(context.Background(), h.sess.SessionID, 0)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Kind == kind {
+			if err := json.Unmarshal(evs[i].Payload, out); err != nil {
+				h.t.Fatalf("decode %s %s: %v", kind, evs[i].Payload, err)
+			}
+			return
+		}
+	}
+	h.t.Fatalf("no %s event in %+v", kind, evs)
+}
+
 func call(name, args string) llm.ToolCall {
 	return llm.ToolCall{ID: "c_" + name, Name: name, Arguments: json.RawMessage(args)}
 }
@@ -165,6 +184,16 @@ func TestSendRepliesAndSleeps(t *testing.T) {
 	s, _ := h.rt.Store().GetSession(context.Background(), h.sess.SessionID)
 	if s.Status != SessionIdle {
 		t.Fatalf("status %q", s.Status)
+	}
+	var out api.Message
+	h.event(api.EventMessage, &out)
+	if out.ID != msgs[1].ID || out.Direction != "out" || out.Peer != "user" || out.Text != "收到，马上处理" || out.InboxID != "" || out.CreatedAtMs == 0 {
+		t.Fatalf("message event %+v", out)
+	}
+	var done api.TurnCompleted
+	h.event(api.EventTurnCompleted, &done)
+	if done.TurnID == "" || !done.Spoke || done.Usage == nil {
+		t.Fatalf("turn_completed %+v", done)
 	}
 }
 
@@ -215,8 +244,19 @@ func TestApprovalRunsFrozenArgsAndReportsToInbox(t *testing.T) {
 	if s.Status != SessionWaiting {
 		t.Fatalf("status %q", s.Status)
 	}
-	if _, err := h.rt.RespondAction(context.Background(), h.host.actions[0].ActionID, Decision{Allow: true}); err != nil {
+	var req api.PendingActionView
+	h.event(api.EventApprovalRequested, &req)
+	if req.ActionID != h.host.actions[0].ActionID || req.Kind != api.ActionApproval || req.SessionID != h.sess.SessionID || req.TurnID == "" ||
+		req.ToolCallID != "c_post_tweet" || req.ToolName != "post_tweet" || string(req.Arguments) != `{"text":"hello"}` || req.Reason != "posts publicly" {
+		t.Fatalf("approval_requested %+v", req)
+	}
+	if _, err := h.rt.RespondAction(context.Background(), h.host.actions[0].ActionID, Decision{Allow: true, Via: api.ViaDesktop}); err != nil {
 		t.Fatal(err)
+	}
+	var res api.ApprovalResolved
+	h.event(api.EventApprovalResolved, &res)
+	if res.ActionID != req.ActionID || res.ToolCallID != "c_post_tweet" || res.Decision != api.DecisionAllowOnce || res.Via != api.ViaDesktop {
+		t.Fatalf("approval_resolved %+v", res)
 	}
 	h.waitRuns(2)
 	if string(ran) != `{"text":"hello"}` || !strings.Contains(report, "posted") || !strings.Contains(report, "批准") {
@@ -262,15 +302,34 @@ func TestLongToolMovesToBackground(t *testing.T) {
 		t.Fatalf("bg=%q done=%q", bgNote, doneNote)
 	}
 	ts, _ := h.rt.Store().ListTasks(context.Background(), h.sess.SessionID, 5)
-	if len(ts) != 1 || ts[0].Status != taskDone {
+	if len(ts) != 1 || ts[0].Status != taskDone || ts[0].Kind != api.TaskRunnerTool {
 		t.Fatalf("tasks %+v", ts)
+	}
+	var started api.TaskStarted
+	h.event(api.EventTaskStarted, &started)
+	if started.Handle != ts[0].Handle || started.Kind != api.TaskRunnerTool || started.ToolCallID != "c_crawl" || started.Title == "" {
+		t.Fatalf("task_started %+v", started)
+	}
+	var finished api.TaskFinished
+	h.waitFor(func() bool {
+		evs, _ := h.rt.Store().ListEventsSince(context.Background(), h.sess.SessionID, 0)
+		for _, e := range evs {
+			if e.Kind == api.EventTaskFinished {
+				return true
+			}
+		}
+		return false
+	})
+	h.event(api.EventTaskFinished, &finished)
+	if finished.Handle != ts[0].Handle || finished.Kind != api.TaskRunnerTool || finished.Status != taskDone || finished.Title != started.Title {
+		t.Fatalf("task_finished %+v", finished)
 	}
 }
 
 func TestRemindMeDeliversLater(t *testing.T) {
 	var reminded string
 	h := newHarness(t, Config{},
-		toolStep(call(ToolRemindMe, `{"after_minutes":5,"note":"跟进报价"}`)),
+		toolStep(call(ToolRemindMe, `{"after_minutes":5,"note":"跟进报价","promise_to":"user"}`)),
 		textStep("sleep"),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			reminded = lastUserText(req)
@@ -282,6 +341,15 @@ func TestRemindMeDeliversLater(t *testing.T) {
 	ctx := context.Background()
 	if h.rt.store.HasDue(ctx, h.sess.SessionID, nowMs()) {
 		t.Fatal("reminder due too early")
+	}
+	var set api.ReminderView
+	h.event(api.EventReminderSet, &set)
+	if set.InboxID == "" || set.Note != "跟进报价" || set.PromiseTo != "user" || set.DeliverAtMs <= nowMs() || set.CreatedAtMs == 0 {
+		t.Fatalf("reminder_set %+v", set)
+	}
+	items, _ := h.rt.store.PendingInbox(ctx, h.sess.SessionID)
+	if len(items) != 1 || items[0].ReminderView() != set {
+		t.Fatalf("pending reminder %+v vs event %+v", items, set)
 	}
 	h.rt.Tick(ctx, time.Now().Add(6*time.Minute))
 	if h.host.runCount() != 1 {
@@ -343,5 +411,15 @@ func TestWindowSlideFoldsIntoNotes(t *testing.T) {
 	s, _ := h.rt.store.GetSession(ctx, h.sess.SessionID)
 	if !strings.Contains(foldPrompt, "即将滑出") || !strings.Contains(s.Notes, "整理资料") || s.WindowStartSeq <= 1 {
 		t.Fatalf("fold=%q notes=%q start=%d", foldPrompt, s.Notes, s.WindowStartSeq)
+	}
+	var nu api.NotesUpdated
+	h.event(api.EventNotesUpdated, &nu)
+	if nu.Reason != "window" || nu.NotesVersion < 1 || nu.NotesVersion != s.NotesVersion {
+		t.Fatalf("notes_updated %+v, session notes_version %d", nu, s.NotesVersion)
+	}
+	// SaveNotes reports the version it wrote.
+	v, err := h.rt.store.SaveNotes(ctx, h.sess.SessionID, "## 在做\n- 下一件事")
+	if err != nil || v != s.NotesVersion+1 {
+		t.Fatalf("SaveNotes = %d, %v (was %d)", v, err, s.NotesVersion)
 	}
 }
