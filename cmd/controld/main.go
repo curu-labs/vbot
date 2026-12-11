@@ -181,6 +181,12 @@ func main() {
 	applyEnvBool("oidc-insecure-skip-verify", oidcInsecureTLS, "VBOT_OIDC_INSECURE_SKIP_VERIFY", "VCODER_OIDC_INSECURE_SKIP_VERIFY", "OIDC_INSECURE_SKIP_VERIFY")
 	applyEnvString("allowed-origins", allowedOriginsFlag, "VBOT_ALLOWED_ORIGINS", "VCODER_ALLOWED_ORIGINS")
 	applyEnvBool("dev-sso", devSSO, "VBOT_DEV_SSO", "VCODER_DEV_SSO")
+	if *devSSO {
+		if !devSSOBuilt {
+			log.Fatalf("[controld] -dev-sso / VBOT_DEV_SSO needs a build with `-tags devsso`: it signs a JWT for any org/user without authentication")
+		}
+		log.Printf("[controld] WARNING: dev SSO is on — /auth/login issues a token for any org/user; never expose this server")
+	}
 	applyEnvString("admin-username", adminUsername, "ADMIN_USERNAME", "VBOT_ADMIN_USERNAME")
 	applyEnvString("admin-password", adminPassword, "ADMIN_PASSWORD", "VBOT_ADMIN_PASSWORD")
 	applyEnvString("sandbox-driver", sandboxDriverName, "VCODER_SANDBOX_DRIVER")

@@ -31,14 +31,15 @@
 需要 **Go ≥ 1.26.2**（见 [`go.mod`](go.mod)）。若本机使用本地进程执行器模式，还需准备一个 `vcoder-runner` 二进制：从 [`agent-core` Releases](https://github.com/curu-labs/agent-core/releases) 下载与 CI（`.github/workflows/ci.yml`）中锁定版本一致的预编译文件，或在 agent-core 仓库内用 `cargo build -p vcoder-runner` 编译。
 
 ```bash
-go build -o bin/controld ./cmd/controld
+# -tags devsso enables the dev login (-dev-sso); release builds refuse it.
+go build -tags devsso -o bin/controld ./cmd/controld
 
 mkdir -p data
 ./bin/controld \
   -addr 127.0.0.1:8787 \
   -db ./data/vbot.sqlite \
   -hub-dir ../vbot-hub \
-  -dev-sso
+  -dev-sso   # anyone can log in as anyone; set VBOT_ADMIN_USERS=dev@localhost for admin
 ```
 
 随后启动 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 桌面工作台连接 `http://127.0.0.1:8787`。

@@ -16,9 +16,6 @@ import (
 )
 
 func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Principal) bool {
-	if cp.DevSSO {
-		return true
-	}
 	for _, entry := range cp.AdminUsers {
 		t := strings.TrimSpace(entry)
 		if t != "" && (strings.EqualFold(t, caller.UserID) || strings.EqualFold(t, caller.Email)) {

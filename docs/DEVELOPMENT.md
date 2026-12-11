@@ -160,7 +160,8 @@ cargo build --locked --manifest-path /tmp/agent-core-$v/crates/Cargo.toml -p vco
 VCODER_RUNNER_BIN=/tmp/agent-core-$v/crates/target/debug/vcoder-runner go test -count=1 -race ./...
 
 # 2. 编译三大纯 Go 服务端守护进程
-go build -o bin/controld ./cmd/controld
+# -tags devsso 才能启用 -dev-sso（开发登录可冒充任意 org/user）；正式构建会拒绝启动
+go build -tags devsso -o bin/controld ./cmd/controld
 go build -o bin/provisionerd ./cmd/provisionerd
 go build -o bin/sandboxd ./cmd/sandboxd
 
@@ -171,7 +172,7 @@ mkdir -p data
   -db ./data/controld.sqlite \
   -hub-dir ../vbot-hub \
   -sandbox-driver local \
-  -dev-sso
+  -dev-sso   # dev-sso 不再自动授予管理员；需要时设置 VBOT_ADMIN_USERS=dev@localhost
 ```
 
 ---
