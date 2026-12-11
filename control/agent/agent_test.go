@@ -28,6 +28,7 @@ type fakeHost struct {
 	// runnerTools and unsandboxed describe the employee's computer.
 	runnerTools []llm.ToolSpec
 	unsandboxed bool
+	resolved    []string // action id:decision:via
 }
 
 func (h *fakeHost) Employee(ctx context.Context, s Session) (Employee, error) {
@@ -55,6 +56,11 @@ func (h *fakeHost) SentToUser(_ context.Context, _ Session, _ string, text strin
 func (h *fakeHost) ActionCreated(_ context.Context, _ Session, _ string, a Action) {
 	h.mu.Lock()
 	h.actions = append(h.actions, a)
+	h.mu.Unlock()
+}
+func (h *fakeHost) ActionResolved(_ context.Context, a Action, decision, via string) {
+	h.mu.Lock()
+	h.resolved = append(h.resolved, a.ActionID+":"+decision+":"+via)
 	h.mu.Unlock()
 }
 func (h *fakeHost) RunEnded(_ context.Context, _ Session, _ uint64, spoke bool) {

@@ -391,22 +391,27 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		http.Error(w, "feishu unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	type cardAction struct {
+		Value struct {
+			ApprovalID string `json:"approval_id"`
+			QuestionID string `json:"question_id"`
+			SessionID  string `json:"session_id"`
+			Decision   string `json:"decision"`
+		} `json:"value"`
+		// FormValue holds a submitted form card's fields (question cards).
+		FormValue map[string]any `json:"form_value"`
+	}
 	var payload struct {
 		Challenge string `json:"challenge"`
 		Token     string `json:"token"`
 		Header    struct {
 			Token string `json:"token"`
 		} `json:"header"`
-		Action struct {
-			Value struct {
-				ApprovalID  string `json:"approval_id"`
-				QuestionID  string `json:"question_id"`
-				QuestionKey string `json:"question_key"`
-				Answer      string `json:"answer"`
-				SessionID   string `json:"session_id"`
-				Decision    string `json:"decision"`
-			} `json:"value"`
-		} `json:"action"`
+		Action cardAction `json:"action"`
+		// Card JSON 2.0 callbacks (card.action.trigger) nest the action.
+		Event struct {
+			Action *cardAction `json:"action"`
+		} `json:"event"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&payload); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -416,7 +421,11 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 		writeJSON(w, map[string]string{"challenge": payload.Challenge})
 		return
 	}
-	val := payload.Action.Value
+	act := payload.Action
+	if payload.Event.Action != nil {
+		act = *payload.Event.Action
+	}
+	val := act.Value
 	gateID := strings.TrimSpace(val.ApprovalID)
 	if gateID == "" {
 		gateID = strings.TrimSpace(val.QuestionID)
@@ -438,16 +447,18 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 	reqCtx := tenant.WithPrincipal(r.Context(), cardOwner)
 	val.SessionID = cardRec.SessionID
 	if val.QuestionID != "" && cp.Agent != nil {
-		qKey := val.QuestionKey
-		if qKey == "" {
-			qKey = "default"
-		}
-		if _, rerr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion); rerr != nil {
+		a, rerr := cp.ownedAction(reqCtx, cardOwner, val.QuestionID, api.ActionQuestion)
+		if rerr != nil {
 			writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的提问卡片参数"}})
 			return
 		}
+		answers, err := channel.ParseQuestionForm(agent.QuestionsOf(a), act.FormValue)
+		if err != nil {
+			writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": err.Error()}})
+			return
+		}
 		if rerr := cp.respondAction(reqCtx, val.QuestionID, agent.Decision{
-			Allow: true, Answers: map[string]string{qKey: val.Answer}, Via: api.ViaFeishu,
+			Allow: true, Answers: answers, Via: api.ViaFeishu,
 		}); rerr != nil {
 			writeJSON(w, map[string]any{
 				"toast": map[string]any{"type": "info", "content": "该问题已在桌面端或其他入口回答完毕"},

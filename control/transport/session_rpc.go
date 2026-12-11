@@ -199,8 +199,12 @@ func (cp *ControlPlane) handleSessionRPC(ctx context.Context, caller tenant.Prin
 		if p.ActionID == "" {
 			return nil, invalidParams("missing action_id")
 		}
-		if _, rpcErr := cp.ownedAction(ctx, caller, p.ActionID, api.ActionQuestion); rpcErr != nil {
+		a, rpcErr := cp.ownedAction(ctx, caller, p.ActionID, api.ActionQuestion)
+		if rpcErr != nil {
 			return nil, rpcErr
+		}
+		if err := agent.CheckAnswers(agent.QuestionsOf(a), p.Answers); err != nil {
+			return nil, invalidParams(err.Error())
 		}
 		d := agent.Decision{Via: api.ViaDesktop, Allow: true, Answers: p.Answers, Feedback: p.Feedback}
 		if rpcErr := cp.respondAction(ctx, p.ActionID, d); rpcErr != nil {
@@ -400,25 +404,14 @@ func (cp *ControlPlane) rememberApproval(ctx context.Context, caller tenant.Prin
 	return nil
 }
 
-// respondAction answers a pending action and resolves its card on the other
-// channels.
+// respondAction answers a pending action; the runtime's ActionResolved hook
+// closes its cards on the other channels.
 func (cp *ControlPlane) respondAction(ctx context.Context, actionID string, d agent.Decision) *protocol.RpcError {
-	a, err := cp.Agent.RespondAction(ctx, actionID, d)
-	if err != nil {
+	if _, err := cp.Agent.RespondAction(ctx, actionID, d); err != nil {
 		if errors.Is(err, agent.ErrActionDecided) {
 			return &protocol.RpcError{Code: CodeConflict, Message: "the action was already handled"}
 		}
 		return mapDomainError(err)
 	}
-	decision := api.DecisionDeny
-	switch {
-	case a.Kind == agent.ActionQuestion:
-		decision = "answered"
-	case d.Allow && d.Decision != "":
-		decision = d.Decision
-	case d.Allow:
-		decision = api.DecisionAllowOnce
-	}
-	cp.syncFeishuApprovalResolved(ctx, actionID, d.Via, decision)
 	return nil
 }

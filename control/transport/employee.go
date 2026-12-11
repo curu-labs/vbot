@@ -290,6 +290,12 @@ func (cp *ControlPlane) SentToUser(ctx context.Context, s agent.Session, botName
 	}
 }
 
+// ActionResolved closes the action's Feishu card when it was handled
+// anywhere, or expired.
+func (cp *ControlPlane) ActionResolved(ctx context.Context, a agent.Action, decision, via string) {
+	cp.syncFeishuApprovalResolved(ctx, a.ActionID, via, decision)
+}
+
 // ActionCreated pushes approval and question cards to Feishu. A takeover can
 // only be completed from the desktop (takeover.release), so Feishu gets a
 // notice instead of a card.
@@ -300,7 +306,7 @@ func (cp *ControlPlane) ActionCreated(ctx context.Context, s agent.Session, botN
 	}
 	switch a.Kind {
 	case agent.ActionQuestion:
-		_, _ = fb.PushQuestionCard(ctx, s.Principal(), s.SessionID, a.ActionID, botName, a.Arguments)
+		_, _ = fb.PushQuestionCard(ctx, s.Principal(), s.SessionID, a.ActionID, botName, agent.QuestionsOf(a))
 	case agent.ActionTakeover:
 		if cfg, err := fb.GetConfig(ctx, s.Principal()); err == nil && cfg.BoundOpenID != "" {
 			_ = fb.SendPrivateText(ctx, s.Principal(), botName, "需要你在桌面端接管云电脑："+a.Reason+"\n完成后在远程桌面窗口点「交还控制」，我会继续。")

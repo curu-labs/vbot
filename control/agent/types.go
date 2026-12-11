@@ -242,6 +242,9 @@ type Host interface {
 	SentToUser(ctx context.Context, s Session, botName, text string)
 	// ActionCreated runs when an action waits for the user (channel cards).
 	ActionCreated(ctx context.Context, s Session, botName string, a Action)
+	// ActionResolved runs when an action leaves the pending state (answered,
+	// decided, released or expired), to close its cards on other channels.
+	ActionResolved(ctx context.Context, a Action, decision, via string)
 	// RunEnded runs when the loop goes to sleep; spoke reports whether the user
 	// got a message during the run.
 	RunEnded(ctx context.Context, s Session, lastSeq uint64, spoke bool)

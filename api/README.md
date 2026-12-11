@@ -77,7 +77,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `pending.list` | 全部三类 | `{}` | `{ items: PendingActionItem[] }` | 聚合当前用户所有员工待处理的 `approval`、`question`、`takeover` |
 | `approval.respond` | 仅 `approval` | `{ action_id: string, decision: "allow_once" \| "allow_with_patch" \| "allow_always" \| "deny", modified_arguments?: object, feedback?: string, remember_scope?: "bot_authorization" \| "device_rule" }` | `{ ok: true, action_id: string, status: "approved" \| "denied" }` | • 对 `question` 或 `takeover` 调用返回 `-32602`<br>• `tainted=true` 时传 `allow_always` / `remember_scope` 返回 `-32003`<br>• 批准后服务端异步唤醒云电脑、加锁校验 `precondition_hash` 后执行，结果入收件箱 |
-| `question.respond` | 仅 `question` | `{ action_id: string, answers: Record<string, string>, feedback?: string }` | `{ ok: true, action_id: string, status: "answered" }` | 回答 `AskUserQuestion`（单选/多选以值字符串或 JSON 数组字符串表示，日期为 `YYYY-MM-DD`） |
+| `question.respond` | 仅 `question` | `{ action_id: string, answers: Record<string, string>, feedback?: string }` | `{ ok: true, action_id: string, status: "answered" }` | 回答 `AskUserQuestion`（单选/多选以值字符串或 JSON 数组字符串表示，日期为 `YYYY-MM-DD`）<br>• `answers` 的键必须是该提问的 `QuestionSpec.id`；未知 id 或 `required` 问题未答返回 `-32602` |
 | `takeover.acquire` | `takeover` / 主动查看 | `{ bot_id: string, conn_id: string, target_url?: string }` | `TakeoverLeaseView` | 获取 DB 持久化的云电脑远程桌面接管租约 |
 | `takeover.touch` | `takeover` | `{ bot_id: string, conn_id: string }` | `{ ok: boolean, lease_until_ms: number }` | 续期接管租约 |
 | `takeover.release` | 仅 `takeover` 解锁入口 | `{ bot_id: string, conn_id: string, note?: string }` | `{ released: boolean, resolved_action_ids: string[] }` | **唯一合法的 `takeover` 待办完成入口**；交还控制权并将结果送回员工收件箱 |

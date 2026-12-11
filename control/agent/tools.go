@@ -35,6 +35,7 @@ func builtinSpecs() []llm.ToolSpec {
 			InputSchema: schema(`{"type":"object","properties":{"with":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}`)},
 		{Name: ToolNotesUpdate, Description: "用新内容整体替换你的笔记。笔记四节：在做 / 答应了谁什么 / 在等什么 / 下一步。",
 			InputSchema: schema(`{"type":"object","properties":{"notes":{"type":"string"}},"required":["notes"],"additionalProperties":false}`)},
+		askUserQuestionSpec(),
 		{Name: ToolTasks, Description: "查看后台任务（action=list），或取消一个后台任务（action=cancel, handle）。",
 			InputSchema: schema(`{"type":"object","properties":{"action":{"type":"string","enum":["list","cancel"]},"handle":{"type":"string"}},"required":["action"],"additionalProperties":false}`)},
 	}
@@ -83,6 +84,12 @@ func (r *Runtime) dispatchCall(ctx context.Context, st *runState, c Call) (Resul
 		return statusOf(r.toolNotes(ctx, st, c))
 	case ToolTasks:
 		return statusOf(r.toolTasks(ctx, st, c))
+	case ToolAskUserQuestion:
+		res := r.toolAskUserQuestion(ctx, st, c)
+		if res.IsError {
+			return res, string(protocol.ToolStatusError)
+		}
+		return res, "pending_question"
 	}
 
 	g, refused, status := r.gateCall(ctx, st, c)

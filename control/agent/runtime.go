@@ -308,6 +308,9 @@ func (r *Runtime) expireActions(ctx context.Context, now time.Time) {
 // decision is an approval decision (allow_once, deny…), "answered", "released"
 // or "expired".
 func (r *Runtime) emitResolved(ctx context.Context, a Action, decision string, answers map[string]string, via string) {
+	if r.host != nil {
+		r.host.ActionResolved(ctx, a, decision, via)
+	}
 	switch a.Kind {
 	case ActionQuestion:
 		r.emit(a.SessionID, a.RunID, api.EventQuestionAnswered, api.QuestionAnswered{ActionID: a.ActionID, ToolCallID: a.ToolCallID, Answers: answers, Decision: decision, Via: via})
@@ -372,12 +375,8 @@ func (r *Runtime) RespondAction(ctx context.Context, actionID string, d Decision
 	r.emitResolved(ctx, a, decision, d.Answers, d.Via)
 	switch {
 	case a.Kind == ActionQuestion:
-		var b strings.Builder
-		b.WriteString("用户回答了你的问题（" + a.ActionID + "）：")
-		for q, ans := range d.Answers {
-			b.WriteString("\n- " + q + " → " + ans)
-		}
-		_, err = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: SenderUser, SenderName: defaultUserDisplay, Text: b.String()})
+		_, err = r.Deliver(ctx, InboxItem{SessionID: a.SessionID, Kind: KindActionResult, Sender: SenderUser, SenderName: defaultUserDisplay,
+			Text: answersText(a, d.Answers, d.Feedback), DedupeKey: "action:" + a.ActionID})
 	case !d.Allow:
 		text := fmt.Sprintf("用户拒绝了 %s（%s），未执行。", a.ToolName, a.ActionID)
 		if strings.TrimSpace(d.Feedback) != "" {
