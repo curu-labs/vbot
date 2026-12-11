@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/cluster"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 )
 
 type streamRedis struct {

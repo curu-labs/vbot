@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/google/uuid"
 )
 

@@ -17,8 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/vault"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type UserLLMConfig struct {
@@ -122,7 +124,7 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 	if baseURL != "" {
-		if _, err := ValidateExternalEndpoint(baseURL, s.allowPrivate); err != nil {
+		if _, err := ssrf.ValidateExternalEndpoint(baseURL, s.allowPrivate); err != nil {
 			return UserLLMConfig{}, err
 		}
 	}
@@ -139,7 +141,7 @@ func (s *AppStore) SaveUserLLMConfig(ctx context.Context, caller tenant.Principa
 				return UserLLMConfig{}, err
 			}
 			cipher = enc
-			mask = MaskSecret(rawKey)
+			mask = vault.MaskSecret(rawKey)
 		}
 	}
 	enabled := cur.Enabled
@@ -243,7 +245,7 @@ func (s *AppStore) ProbeLLMModels(ctx context.Context, caller tenant.Principal, 
 			base = "https://api.openai.com"
 		}
 	}
-	if _, err := ValidateExternalEndpoint(base, s.allowPrivate); err != nil {
+	if _, err := ssrf.ValidateExternalEndpoint(base, s.allowPrivate); err != nil {
 		return nil, err
 	}
 	modelsURL := base

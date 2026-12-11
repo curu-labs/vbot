@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/tenant"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type memRoundTripper struct {

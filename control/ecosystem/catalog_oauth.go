@@ -27,7 +27,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/control/connectors/ssrf"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 type CatalogApp struct {
@@ -567,7 +568,7 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 	if endpoint == "" {
 		return CatalogApp{}, ValidationError{Msg: "请填写应用服务端地址"}
 	}
-	if _, err := ValidateExternalEndpoint(endpoint, true); err != nil {
+	if _, err := ssrf.ValidateExternalEndpoint(endpoint, true); err != nil {
 		return CatalogApp{}, ValidationError{Msg: "应用服务端地址不合法：" + err.Error()}
 	}
 	kind := strings.TrimSpace(in.Kind)
@@ -592,10 +593,10 @@ func (s *AppStore) SaveCatalogAppAdmin(ctx context.Context, in SaveCatalogAppInp
 		if strings.TrimSpace(in.OAuthAuthorizeURL) == "" || strings.TrimSpace(in.OAuthTokenURL) == "" {
 			return CatalogApp{}, ValidationError{Msg: "OAuth 授权型应用必须填写授权地址与 Token 地址"}
 		}
-		if _, err := ValidateExternalEndpoint(in.OAuthAuthorizeURL, true); err != nil {
+		if _, err := ssrf.ValidateExternalEndpoint(in.OAuthAuthorizeURL, true); err != nil {
 			return CatalogApp{}, ValidationError{Msg: "OAuth 授权地址不合法：" + err.Error()}
 		}
-		if _, err := ValidateExternalEndpoint(in.OAuthTokenURL, true); err != nil {
+		if _, err := ssrf.ValidateExternalEndpoint(in.OAuthTokenURL, true); err != nil {
 			return CatalogApp{}, ValidationError{Msg: "OAuth Token 地址不合法：" + err.Error()}
 		}
 	}

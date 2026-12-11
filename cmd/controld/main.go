@@ -17,22 +17,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/server"
-	"github.com/curu-labs/vbot-controld/control/sso"
+	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/agent/websearch"
+	"github.com/curu-labs/vbot-controld/control/identity/sso"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	sessionpg "github.com/curu-labs/vbot-controld/control/storage/postgres"
 	clusterredis "github.com/curu-labs/vbot-controld/control/storage/redis"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"github.com/curu-labs/vbot-controld/internal/agent"
-	"github.com/curu-labs/vbot-controld/internal/cluster"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/runner"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
-	"github.com/curu-labs/vbot-controld/internal/websearch"
-	"github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/control/transport"
+	"github.com/curu-labs/vbot-controld/control/vault"
+	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
+	"github.com/curu-labs/vbot-controld/tenant"
 )
 
 func main() {
@@ -393,9 +393,9 @@ func main() {
 		MaxResults: *webSearchMaxResults,
 	})
 
-	catalog, defaultModel := server.LoadPlatformCatalogFromEnv(getenv)
+	catalog, defaultModel := transport.LoadPlatformCatalogFromEnv(getenv)
 	rt := agent.New(store, nil, hub, agent.Config{Catalog: catalog, Owner: *podID})
-	cp := server.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel
@@ -409,7 +409,7 @@ func main() {
 	cp.AllowedOrigins = allowedOrigins
 	cp.Sandboxes = sandboxMgr
 	cp.WebDistDir = *webDist
-	cp.SetVault(ecosystem.NewVault(strings.TrimSpace(*vaultMasterKey)))
+	cp.SetVault(vault.New(strings.TrimSpace(*vaultMasterKey)))
 	if strings.TrimSpace(*adminUsername) != "" && *adminPassword != "" {
 		if created, berr := cp.BootstrapAdminFromEnv(appCtx, *adminUsername, *adminPassword); berr != nil {
 			log.Printf("[controld] warning: bootstrap local admin %q failed: %v", *adminUsername, berr)

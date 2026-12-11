@@ -17,15 +17,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/vbot-controld/control/server"
+	"github.com/curu-labs/vbot-controld/control/agent"
+	"github.com/curu-labs/vbot-controld/control/api"
+	"github.com/curu-labs/vbot-controld/control/llm"
+	"github.com/curu-labs/vbot-controld/control/runner"
+	"github.com/curu-labs/vbot-controld/control/runner/protocol"
+	"github.com/curu-labs/vbot-controld/control/storage/cluster"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"github.com/curu-labs/vbot-controld/internal/agent"
-	"github.com/curu-labs/vbot-controld/internal/api"
-	"github.com/curu-labs/vbot-controld/internal/cluster"
-	"github.com/curu-labs/vbot-controld/internal/llm"
-	"github.com/curu-labs/vbot-controld/internal/protocol"
-	"github.com/curu-labs/vbot-controld/internal/runner"
-	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/control/transport"
+	"github.com/curu-labs/vbot-controld/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -393,7 +393,7 @@ func TestEmployeeOnRustRunnerEndToEnd(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("secret_runner_tok")
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln,
@@ -489,7 +489,7 @@ func TestCancelAndZeroTrustBoundaryE2E(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
 	rt := agent.New(store, nil, hub, agent.Config{})
-	cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_cancel_01", "--workspace", wsDir)
@@ -606,7 +606,7 @@ func TestCrossPodEmployeeApprovalAndReadBeforeEditE2E(t *testing.T) {
 			PeerHTTPClient: peerClient,
 		})
 		rt := agent.New(store, nil, hub, agent.Config{Owner: podID})
-		cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, authn)
+		cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, authn)
 		srv := &http.Server{Handler: cp.Handler()}
 		go func() { _ = srv.Serve(ln) }()
 		t.Cleanup(func() {
@@ -720,7 +720,7 @@ func TestLongRunnerCallMovesToBackgroundE2E(t *testing.T) {
 	store := openE2EStore(t, nil)
 	hub := runner.NewHub("")
 	rt := agent.New(store, nil, hub, agent.Config{ForegroundWait: 200 * time.Millisecond})
-	cp := server.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
+	cp := transport.NewAuthenticatedControlPlane(rt, hub, scripted, e2eAuthn)
 	ln := serveE2E(t, cp.Handler())
 
 	stderr := startRustRunner(t, runnerBin, ln, "--runner-id", "rust_bg_01", "--workspace", wsDir)
