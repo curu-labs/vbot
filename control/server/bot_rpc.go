@@ -3,33 +3,23 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/sandbox-provider"
 )
 
 type PendingInboxItem struct {
-	GateID          string          `json:"gate_id"`
-	GateKind        string          `json:"gate_kind"` // "approval" | "question"
-	SessionID       string          `json:"session_id"`
-	TurnID          string          `json:"turn_id"`
-	BotID           string          `json:"bot_id,omitempty"`
-	BotName         string          `json:"bot_name,omitempty"`
-	BotAvatar       string          `json:"bot_avatar,omitempty"`
-	ToolCallID      string          `json:"tool_call_id"`
-	ToolName        string          `json:"tool_name"`
-	Reason          string          `json:"reason,omitempty"`
-	Tainted         bool            `json:"tainted,omitempty"`
-	Arguments       json.RawMessage `json:"arguments,omitempty"`
-	OutboundRequest json.RawMessage `json:"outbound_request,omitempty"`
-	CreatedAtMs     int64           `json:"created_at_ms"`
+	pendingGateView
+	SessionID string `json:"session_id"`
+	BotID     string `json:"bot_id,omitempty"`
+	BotName   string `json:"bot_name,omitempty"`
+	BotAvatar string `json:"bot_avatar,omitempty"`
 }
 
 func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
@@ -53,11 +43,8 @@ func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	cp.botsMu.Lock()
 	if cp.Bots == nil {
 		cp.Bots = st
-		if cp.Engine != nil {
-			_ = cp.Engine.SetProfiles(cp.ProfileResolver())
-		}
-		if cp.Sandboxes != nil {
-			cp.Sandboxes.SetActivityGuard(st.HasActiveProcessWakeupForRunner)
+		if cp.Sandboxes != nil && cp.Agent != nil {
+			cp.Sandboxes.SetActivityGuard(cp.Agent.Store().HasRunningTaskOnRunner)
 		}
 	} else {
 		st = cp.Bots
@@ -66,16 +53,12 @@ func (cp *ControlPlane) ensureBotStore() *bot.SQLStore {
 	return st
 }
 
-// StartScheduler runs startup crash recovery, an immediate due-task catch-up tick, and periodic multi-pod safe scanning.
+// StartScheduler runs the runtime tick (due inbox items, remote tasks, stale
+// actions) and turns due routines into reminders.
 func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Duration) {
-	if cp == nil || interval <= 0 {
+	if cp == nil || interval <= 0 || cp.Agent == nil {
 		return
 	}
-	st := cp.ensureBotStore()
-	if st == nil {
-		return
-	}
-	cp.RecoverOrphanedState(ctx, time.Now(), true)
 	go func() {
 		cp.TickScheduler(ctx, time.Now())
 		ticker := time.NewTicker(interval)
@@ -91,213 +74,26 @@ func (cp *ControlPlane) StartScheduler(ctx context.Context, interval time.Durati
 	}()
 }
 
-// RecoverOrphanedState reaps expired checkpoints and orphaned `running` turns (from crashed pods or process restarts),
-// emits terminal events, wakes waiting parent Bot delegations, and drains queued messages.
-func (cp *ControlPlane) RecoverOrphanedState(ctx context.Context, now time.Time, startup bool) int {
-	if cp == nil || cp.Store == nil {
-		return 0
-	}
-	var allReaped []session.ReapedTurn
-	if detailed, ok := cp.Store.(interface {
-		ExpireStaleCheckpointsDetailed(context.Context, int64) ([]session.ReapedTurn, error)
-		ReapOrphanedTurns(context.Context, int64, bool) ([]session.ReapedTurn, error)
-	}); ok {
-		if exp, err := detailed.ExpireStaleCheckpointsDetailed(ctx, now.Add(-24*time.Hour).UnixMilli()); err == nil {
-			allReaped = append(allReaped, exp...)
-		}
-		if orph, err := detailed.ReapOrphanedTurns(ctx, now.UnixMilli(), startup); err == nil {
-			allReaped = append(allReaped, orph...)
-		}
-	} else if expirer, ok := cp.Store.(interface {
-		ExpireStaleCheckpoints(context.Context, int64) (int, error)
-	}); ok {
-		n, _ := expirer.ExpireStaleCheckpoints(ctx, now.Add(-24*time.Hour).UnixMilli())
-		return n
-	}
-
-	for _, rt := range allReaped {
-		if rt.FinalStatus == session.TurnCancelled {
-			_, _ = cp.Store.AppendEvent(ctx, rt.SessionID, rt.TurnID, "turn_cancelled", map[string]any{"reason": rt.Reason})
-		} else {
-			_, _ = cp.Store.AppendEvent(ctx, rt.SessionID, rt.TurnID, "turn_failed", map[string]any{"error": rt.Reason})
-		}
-		if rt.GateID != "" && rt.GateKind != "delegation" {
-			cp.syncFeishuApprovalResolved(ctx, rt.GateID, "desktop", "expired")
-		}
-		cp.OnBotTurnTerminated(ctx, rt.SessionID, rt.TurnID, rt.FinalStatus)
-		if rt.FinalStatus != session.TurnCancelled && cp.Engine != nil {
-			cp.Engine.DrainQueuedTurn(rt.SessionID)
-		}
-	}
-	return len(allReaped)
-}
-
+// TickScheduler delivers due routines (bot_schedules) as reminders and ticks
+// the runtime. It returns the number of routines delivered.
 func (cp *ControlPlane) TickScheduler(ctx context.Context, now time.Time) int {
-	cp.RecoverOrphanedState(ctx, now, false)
-	st := cp.ensureBotStore()
-	if st == nil || cp.Engine == nil {
+	if cp.Agent == nil {
 		return 0
 	}
-	probe := func(pctx context.Context, runnerID, processID string) (bool, int, bool) {
-		if sessionID, ok := strings.CutPrefix(runnerID, "vcoder_task:"); ok {
-			return cp.probeVCoderTaskWakeup(pctx, sessionID, processID)
-		}
-		if cp.Runners == nil {
-			return false, 0, false
-		}
-		rawArgs, _ := json.Marshal(map[string]any{
-			"task_id": processID,
-			"block":   false,
-			"offset":  1_000_000_000,
-		})
-		probeCtx, cancel := context.WithTimeout(pctx, 3*time.Second)
-		defer cancel()
-		res, err := cp.Runners.ExecuteTool(probeCtx, runnerID, protocol.ToolExecuteParams{
-			ToolName:  "TaskOutput",
-			Arguments: rawArgs,
-			TimeoutMs: 3_000,
-		}, nil)
-		if err != nil {
-			return false, 0, false
-		}
-		if res.Status == protocol.ToolStatusError && strings.Contains(res.Output, "background task not found") {
-			return false, 0, true
-		}
-		if res.Status == protocol.ToolStatusOk && res.ExitCode != nil {
-			return true, *res.ExitCode, false
-		}
-		return false, 0, false
-	}
-	return st.DispatchDueWithProbe(ctx, now, probe, func(tctx context.Context, sessionID, runnerID, prompt string) error {
-		if cp.Sandboxes != nil && strings.HasPrefix(runnerID, "vm-") {
-			if _, _, werr := cp.Sandboxes.WakeIfStopped(tctx, runnerID); werr != nil {
-				return werr
-			}
-		}
-		_, err := cp.Engine.Submit(tctx, protocol.TurnSubmitParams{
-			SessionID: sessionID,
-			Prompt:    prompt,
-			Priority:  protocol.PriorityNext,
-		})
-		return err
-	})
-}
-
-// --- `office.BotHooks` implementation ---
-
-func (cp *ControlPlane) ResolveSessionBot(ctx context.Context, sessionID string) (office.BotRuntimeProfile, bool) {
-	st := cp.ensureBotStore()
-	if st == nil {
-		return office.BotRuntimeProfile{}, false
-	}
-	b, ok, err := st.GetBotBySession(ctx, sessionID)
-	if err != nil || !ok {
-		return office.BotRuntimeProfile{}, false
-	}
-	promptSec := st.BuildSystemPromptSection(ctx, b)
-	if apps := cp.ensureAppStore(); apps != nil {
-		if appSec := apps.BuildBotAppsPromptSection(ctx, tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}, b.BotID); appSec != "" {
-			promptSec += appSec
-		}
-	}
-	return office.BotRuntimeProfile{
-		BotID:          b.BotID,
-		Name:           b.Name,
-		Role:           b.Role,
-		PromptSection:  promptSec,
-		ToolsAllowlist: b.ToolsAllowlist,
-		RequireRules:   b.RequireRules,
-		AllowRules:     b.AllowRules,
-	}, true
-}
-
-func (cp *ControlPlane) SaveMemory(ctx context.Context, caller tenant.Principal, botID, content string) (string, error) {
-	st := cp.ensureBotStore()
-	if st == nil {
-		return "", bot.ErrBotNotFound
-	}
-	mem, err := st.SaveBotMemory(ctx, caller, botID, content)
-	return mem.MemoryID, err
-}
-
-func (cp *ControlPlane) ForgetMemory(ctx context.Context, caller tenant.Principal, botID, memoryID string) error {
-	st := cp.ensureBotStore()
-	if st == nil {
-		return bot.ErrBotNotFound
-	}
-	return st.DeleteBotMemory(ctx, caller, botID, memoryID)
-}
-
-func (cp *ControlPlane) RegisterWakeup(ctx context.Context, sessionID, eventKind, processID string, minutes int, note, originPrompt string) (string, error) {
-	st := cp.ensureBotStore()
-	if st == nil {
-		return "", bot.ErrBotNotFound
-	}
-	w, err := st.RegisterWakeup(ctx, bot.RegisterWakeupInput{
-		SessionID:    sessionID,
-		EventKind:    eventKind,
-		TargetID:     processID,
-		Minutes:      minutes,
-		Note:         note,
-		OriginPrompt: originPrompt,
-	}, time.Now())
-	return w.WakeupID, err
-}
-
-func (cp *ControlPlane) MarkBotTurnFinished(ctx context.Context, sessionID string, seq uint64, quiet bool) {
-	st := cp.ensureBotStore()
-	if st != nil {
-		_ = st.MarkTurnFinished(ctx, sessionID, seq, quiet)
-	}
-	cp.resumeCompletedDelegations(ctx, sessionID, false)
-	if !quiet {
-		cp.schedulePrivateAutoTidy(sessionID)
-	}
-}
-
-func (cp *ControlPlane) OnBotTurnTerminated(ctx context.Context, sessionID, turnID string, _ session.TurnStatus) {
-	if delegs := cp.ensureDelegateStore(); delegs != nil && turnID != "" {
-		delegs.FailWaitingByParentTurn(ctx, turnID)
-	}
-	cp.resumeCompletedDelegations(ctx, sessionID, true)
-}
-
-func (cp *ControlPlane) CheckBotDailyBudget(ctx context.Context, sessionID string) error {
-	st := cp.ensureBotStore()
-	if st == nil {
-		return nil
-	}
-	return st.CheckSessionDailyBudget(ctx, sessionID, time.Now())
-}
-
-func (cp *ControlPlane) RecordBotUsage(ctx context.Context, sessionID, model string, usage llm.Usage) {
-	st := cp.ensureBotStore()
-	if st != nil {
-		st.RecordSessionCallUsage(ctx, bot.RecordUsageCallInput{
-			SessionID:       sessionID,
-			Model:           model,
-			InputTokens:     usage.InputTokens,
-			CacheReadTokens: usage.CacheReadTokens,
-			OutputTokens:    usage.OutputTokens,
-			Now:             time.Now(),
+	fired := 0
+	if st := cp.ensureBotStore(); st != nil {
+		fired = st.DispatchDue(ctx, now, func(tctx context.Context, sessionID, _, name, prompt string) error {
+			_, err := cp.Agent.Deliver(tctx, agent.InboxItem{
+				SessionID: sessionID,
+				Kind:      agent.KindReminder,
+				Text:      fmt.Sprintf("例行任务「%s」到点了：\n%s\n（没有需要汇报的变化就不必 send。）", name, prompt),
+				DedupeKey: fmt.Sprintf("routine:%s:%d", sessionID, now.Unix()/60),
+			})
+			return err
 		})
 	}
-}
-
-func (cp *ControlPlane) EnsureRunnerAwake(ctx context.Context, sessionID, turnID, runnerID string) error {
-	if cp.Sandboxes == nil || !strings.HasPrefix(runnerID, "vm-") {
-		return nil
-	}
-	_, didWake, err := cp.Sandboxes.WakeIfStopped(ctx, runnerID)
-	if err != nil {
-		return err
-	}
-	if didWake && cp.Store != nil {
-		_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "machine_woken", map[string]any{
-			"runner_id": runnerID,
-		})
-	}
-	return nil
+	cp.Agent.Tick(ctx, now)
+	return fired
 }
 
 // --- Client RPC handlers (`bot.*`, `user.facts.*`, `pending.list`, `machine.*`) ---
@@ -338,22 +134,23 @@ func (cp *ControlPlane) createBotWithPrimarySession(ctx context.Context, caller 
 	}
 	in.RunnerID = runnerID
 
-	meta, err := cp.Store.CreateSession(ctx, session.SessionMeta{
-		OrgID:          caller.OrgID,
-		UserID:         caller.UserID,
-		RunnerID:       runnerID,
-		Model:          in.Model,
-		PermissionMode: protocol.PermissionModeDefault,
+	sessions := cp.Agent.Store()
+	meta, err := sessions.CreateSession(ctx, agent.Session{
+		OrgID:    caller.OrgID,
+		UserID:   caller.UserID,
+		RunnerID: runnerID,
+		Model:    in.Model,
 	})
 	if err != nil {
 		return bot.Bot{}, err
 	}
 	created, err := st.CreateBot(ctx, caller, meta.SessionID, in)
 	if err != nil {
-		_ = cp.Store.DeleteSession(ctx, caller, meta.SessionID)
+		_ = sessions.DeleteSession(ctx, meta.SessionID)
 		return bot.Bot{}, err
 	}
-	created.TurnStatus = string(meta.TurnStatus)
+	_ = sessions.SetBot(ctx, meta.SessionID, created.BotID)
+	created.TurnStatus = meta.Status
 	return created, nil
 }
 
@@ -403,21 +200,21 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			}
 		}
 
-		// Enrich with live session turn state & latest preview
-		summaries, _ := cp.Store.ListSessions(ctx, caller, 200)
-		sumBySession := make(map[string]session.SessionSummary, len(summaries))
-		for _, s := range summaries {
-			sumBySession[s.SessionID] = s
-		}
+		// Live loop state, the last message to the user, and pending actions.
+		sessions := cp.Agent.Store()
 		for i := range list {
-			if sum, ok := sumBySession[list[i].SessionID]; ok {
-				list[i].TurnStatus = string(sum.TurnStatus)
-				list[i].Preview = sum.Title
-				list[i].HasPending = sum.TurnStatus == session.TurnAwaitingApproval || sum.TurnStatus == session.TurnAwaitingQuestion
-			} else if meta, merr := cp.Store.GetSessionAuthorized(ctx, caller, list[i].SessionID); merr == nil {
-				list[i].TurnStatus = string(meta.TurnStatus)
-				list[i].ActiveTurnID = meta.ActiveTurnID
-				list[i].HasPending = meta.TurnStatus == session.TurnAwaitingApproval || meta.TurnStatus == session.TurnAwaitingQuestion
+			sid := list[i].SessionID
+			meta, merr := sessions.GetSession(ctx, sid)
+			if merr != nil {
+				continue
+			}
+			list[i].TurnStatus = meta.Status
+			list[i].ActiveTurnID = meta.ActiveRunID
+			if acts, _ := sessions.PendingActions(ctx, sid); len(acts) > 0 {
+				list[i].HasPending = true
+			}
+			if msgs, _ := sessions.ListMessages(ctx, sid, agent.SenderUser, "", 0, 1); len(msgs) > 0 {
+				list[i].Preview = protocol.ShortLine(msgs[0].Text, 80)
 			}
 			list[i].HasUnread = list[i].LastFinishedSeq > 0 && list[i].LastFinishedSeq > list[i].LastQuietSeq
 		}
@@ -501,10 +298,10 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 			return nil, mapDomainError(err), true
 		}
 		if in.Model != nil {
-			_ = cp.Store.UpdateModel(ctx, updated.SessionID, strings.TrimSpace(*in.Model))
+			_ = cp.Agent.Store().SetModel(ctx, updated.SessionID, strings.TrimSpace(*in.Model))
 		}
 		if in.RunnerID != nil && updated.RunnerID != "" {
-			_ = cp.Store.UpdateRunnerID(ctx, updated.SessionID, updated.RunnerID)
+			_ = cp.Agent.Store().SetRunner(ctx, updated.SessionID, updated.RunnerID)
 		}
 		return updated, nil, true
 
@@ -523,20 +320,20 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		if meta, merr := cp.Store.GetSessionAuthorized(ctx, caller, cur.SessionID); merr == nil {
-			busy := meta.TurnStatus == session.TurnRunning || meta.TurnStatus == session.TurnAwaitingApproval || meta.TurnStatus == session.TurnAwaitingQuestion
+		if meta, merr := cp.authorizedSession(ctx, caller, cur.SessionID); merr == nil {
+			busy := meta.Status != agent.SessionIdle
 			if busy && !p.Force {
 				return nil, &protocol.RpcError{Code: -32009, Message: "bot is currently working; confirm force=true to abort and delete"}, true
 			}
-			if busy && cp.Engine != nil {
-				cp.Engine.Cancel(ctx, cur.SessionID)
+			if busy {
+				cp.Agent.Cancel(ctx, cur.SessionID)
 			}
 		}
 		sessID, err := st.DeleteBot(ctx, caller, p.BotID)
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		_ = cp.Store.DeleteSession(ctx, caller, sessID)
+		_ = cp.Agent.Store().DeleteSession(ctx, sessID)
 		return map[string]any{"deleted": true, "session_id": sessID}, nil, true
 
 	case "bot.memories.list":
@@ -610,8 +407,7 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		wakes, _ := st.ListWakeups(ctx, caller, p.BotID)
-		return map[string]any{"schedules": scheds, "wakeups": wakes}, nil, true
+		return map[string]any{"schedules": scheds, "wakeups": []any{}}, nil, true
 
 	case "bot.schedules.save":
 		var in bot.SaveScheduleInput
@@ -637,21 +433,8 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		}
 		return map[string]any{"deleted": true}, nil, true
 
-	case "bot.wakeups.cancel":
-		var p struct {
-			BotID    string `json:"bot_id"`
-			WakeupID string `json:"wakeup_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.BotID == "" || p.WakeupID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid bot.wakeups.cancel"}, true
-		}
-		if err := st.CancelWakeup(ctx, caller, p.BotID, p.WakeupID); err != nil {
-			return nil, mapDomainError(err), true
-		}
-		return map[string]any{"cancelled": true}, nil, true
-
 	case "bot.schedules.run_now":
-		if st == nil || cp.Engine == nil {
+		if st == nil {
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: "bot store unavailable"}, true
 		}
 		var p struct {
@@ -669,15 +452,15 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		res, err := cp.Engine.Submit(ctx, protocol.TurnSubmitParams{
+		it, err := cp.Agent.Deliver(ctx, agent.InboxItem{
 			SessionID: b.SessionID,
-			Prompt:    "【例行任务试跑（Dry Run）：" + sc.Name + "】\n" + sc.Prompt,
-			Priority:  protocol.PriorityNext,
+			Kind:      agent.KindReminder,
+			Text:      fmt.Sprintf("例行任务「%s」试跑（用户手动触发）：\n%s", sc.Name, sc.Prompt),
 		})
 		if err != nil {
 			return nil, mapDomainError(err), true
 		}
-		return map[string]any{"turn_id": res.TurnID, "queued": res.Queued, "session_id": b.SessionID}, nil, true
+		return map[string]any{"turn_id": "", "queued": true, "message_id": it.ID, "session_id": b.SessionID}, nil, true
 
 	case "bot.deliverables.list":
 		if st == nil {
@@ -806,41 +589,18 @@ func (cp *ControlPlane) handleBotRPC(ctx context.Context, caller tenant.Principa
 				}
 			}
 		}
-		sessions, _ := cp.Store.ListSessions(ctx, caller, 200)
-		for _, s := range sessions {
-			if s.TurnStatus != session.TurnAwaitingApproval && s.TurnStatus != session.TurnAwaitingQuestion {
-				continue
+		if cp.Agent != nil {
+			acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
+			if err != nil {
+				return nil, mapDomainError(err), true
 			}
-			activeCP, err := cp.Store.ActiveCheckpoint(ctx, s.SessionID)
-			if err != nil || activeCP == nil || activeCP.GateKind == "delegation" {
-				continue
-			}
-			tainted := false
-			if len(activeCP.OutboundRequest) > 0 {
-				var outMap map[string]any
-				if json.Unmarshal(activeCP.OutboundRequest, &outMap) == nil {
-					tainted, _ = outMap["tainted"].(bool)
+			for _, a := range acts {
+				item := PendingInboxItem{pendingGateView: gateOf(a), SessionID: a.SessionID}
+				if b, ok := botBySession[a.SessionID]; ok {
+					item.BotID, item.BotName, item.BotAvatar = b.BotID, b.Name, b.Avatar
 				}
+				items = append(items, item)
 			}
-			item := PendingInboxItem{
-				GateID:          activeCP.GateID,
-				GateKind:        activeCP.GateKind,
-				SessionID:       activeCP.SessionID,
-				TurnID:          activeCP.TurnID,
-				ToolCallID:      activeCP.GatedCall.ID,
-				ToolName:        activeCP.GatedCall.Name,
-				Reason:          activeCP.Reason,
-				Tainted:         tainted,
-				Arguments:       activeCP.GatedCall.Arguments,
-				OutboundRequest: activeCP.OutboundRequest,
-				CreatedAtMs:     activeCP.CreatedAtMs,
-			}
-			if b, ok := botBySession[s.SessionID]; ok {
-				item.BotID = b.BotID
-				item.BotName = b.Name
-				item.BotAvatar = b.Avatar
-			}
-			items = append(items, item)
 		}
 		return map[string]any{"items": items}, nil, true
 

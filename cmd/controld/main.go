@@ -16,21 +16,19 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/curu-labs/agent-core/cluster"
-	coreeco "github.com/curu-labs/agent-core/ecosystem"
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/control/server"
 	"github.com/curu-labs/vbot-controld/control/sso"
 	sessionpg "github.com/curu-labs/vbot-controld/control/storage/postgres"
 	clusterredis "github.com/curu-labs/vbot-controld/control/storage/redis"
 	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"github.com/curu-labs/vbot-controld/control/storage/sqlstore"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/cluster"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/internal/websearch"
+	"github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/docker"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
@@ -48,8 +46,6 @@ func main() {
 	jwtSecret := flag.String("jwt-secret", "", "HMAC-SHA256 JWT secret for multi-tenant auth")
 	internalSecret := flag.String("internal-secret", "", "Shared secret for /internal/runner-rpc")
 	runnerToken := flag.String("runner-token", "", "Static runner token (when jwt-secret is unset)")
-	maxTurnsPerUser := flag.Int("max-turns-per-user", 5, "Maximum concurrent running turns per user")
-	maxTPMPerUser := flag.Int("max-tpm-per-user", 250000, "Maximum tokens per minute per user")
 	providerKind := flag.String("provider", "anthropic", "LLM provider: anthropic | openai (env VBOT_LLM_PROVIDER)")
 	baseURL := flag.String("llm-base-url", "", "LLM gateway base URL")
 	webDist := flag.String("web-dist", "", "Optional Web Bot static dist directory to serve at /")
@@ -226,29 +222,23 @@ func main() {
 		dir = cluster.NewMemoryRunnerDirectory()
 	}
 
-	storeOpts := sqlstore.Options{
-		TablePrefix: strings.TrimSpace(getenv("VBOT_TABLE_PREFIX")),
-	}
 	var rawDB *sql.DB
 	var isPostgres bool
-	var dialect sqlstore.Dialect
 	var err error
 	if *pgDSN != "" {
 		rawDB, err = sessionpg.OpenDB(*pgDSN)
 		isPostgres = true
-		dialect = sqlstore.DialectPostgres
 	} else {
 		rawDB, err = sessionsqlite.OpenDB(*dbPath)
-		dialect = sqlstore.DialectSQLite
 	}
 	if err != nil {
 		log.Fatalf("open database: %v", err)
 	}
 	defer rawDB.Close()
 
-	store, err := sqlstore.NewWithOptions(rawDB, dialect, hotBus, storeOpts)
+	store, err := agent.NewStore(rawDB, isPostgres, hotBus)
 	if err != nil {
-		log.Fatalf("init session store: %v", err)
+		log.Fatalf("init agent store: %v", err)
 	}
 
 	llmAuthToken := strings.TrimSpace(getenv("VBOT_AUTH_TOKEN"))
@@ -273,7 +263,7 @@ func main() {
 		if resolvedBaseURL == "" {
 			resolvedBaseURL = strings.TrimSpace(getenv("OPENAI_BASE_URL"))
 		}
-		modelProvider = llm.NewOpenAICompatibleProvider(resolvedBaseURL, apiKey)
+		modelProvider = llm.NewOpenAI(resolvedBaseURL, apiKey)
 	case "anthropic":
 		apiKey := llmCred
 		useBearer := llmAuthToken != ""
@@ -288,8 +278,8 @@ func main() {
 		if resolvedBaseURL == "" {
 			resolvedBaseURL = strings.TrimSpace(getenv("ANTHROPIC_BASE_URL"))
 		}
-		prov := llm.NewAnthropicProvider(resolvedBaseURL, apiKey)
-		prov.UseBearerAuth = useBearer
+		prov := llm.NewAnthropic(resolvedBaseURL, apiKey)
+		prov.BearerAuth = useBearer
 		modelProvider = prov
 	default:
 		log.Fatalf("unknown LLM provider %q (VBOT_LLM_PROVIDER / -provider): want anthropic or openai", *providerKind)
@@ -348,10 +338,6 @@ func main() {
 		}
 	}
 
-	limiter := tenant.NewLimiter(tenant.QuotaConfig{
-		MaxConcurrentTurnsPerUser: *maxTurnsPerUser,
-		MaxTokensPerMinutePerUser: *maxTPMPerUser,
-	})
 	hub := runner.NewClusterHub(*runnerToken, runner.HubOptions{
 		PodID:          *podID,
 		PodPeerURL:     *podPeerURL,
@@ -398,31 +384,19 @@ func main() {
 		sandboxMgr.StartReaper(appCtx, time.Minute)
 	}
 
-	webSearchMgr := coreeco.NewWebSearchFromEnvOptions(coreeco.WebSearchEnvOptions{
-		Backend:     *webSearchBackend,
-		BaseURL:     *webSearchBaseURL,
-		Model:       *webSearchModel,
-		MaxResults:  *webSearchMaxResults,
-		EnvPrefixes: []string{"VBOT"},
-		Getenv:      getenv,
+	webSearchMgr := websearch.FromEnv(getenv, websearch.Config{
+		Backend:    *webSearchBackend,
+		BaseURL:    *webSearchBaseURL,
+		Model:      *webSearchModel,
+		MaxResults: *webSearchMaxResults,
 	})
 
 	catalog, defaultModel := server.LoadPlatformCatalogFromEnv(getenv)
-	engine, err := loop.NewEngine(store, hub, modelProvider, loop.Config{
-		Profiles:     office.DefaultCodingResolver(),
-		DefaultModel: defaultModel,
-		Catalog:      catalog,
-		Limiter:      limiter,
-	})
-	if err != nil {
-		log.Fatalf("init loop engine: %v", err)
-	}
-	cp := server.NewAuthenticatedControlPlane(store, hub, engine, authn)
-	cp.AttachSQLDB(rawDB, isPostgres)
+	rt := agent.New(store, nil, hub, agent.Config{Catalog: catalog, Owner: *podID})
+	cp := server.NewAuthenticatedControlPlane(rt, hub, modelProvider, authn)
 	cp.WebSearch = webSearchMgr
 	cp.Catalog = catalog
 	cp.DefaultModel = defaultModel
-	_ = engine.SetProfiles(cp.ProfileResolver())
 	cp.OIDC = oidcProv
 	cp.DevSSO = *devSSO
 	cp.DefaultLocalOrg = strings.TrimSpace(*oidcDefaultOrg)

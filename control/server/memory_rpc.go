@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 const (
@@ -88,10 +88,7 @@ func resolveBotWriteScope(rawScope string, b bot.Bot) (string, error) {
 }
 
 func (cp *ControlPlane) emitMemoryChanged(ctx context.Context, sessionID, turnID, scope, botID, action, memoryID string, demoted int) {
-	if cp.Store == nil || strings.TrimSpace(sessionID) == "" {
-		return
-	}
-	_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "memory_changed", map[string]any{
+	cp.emitEvent(ctx, sessionID, turnID, "memory_changed", map[string]any{
 		"scope":     scope,
 		"bot_id":    botID,
 		"action":    action,
@@ -447,7 +444,7 @@ func parseTidyActions(raw string) ([]tidyAction, error) {
 // TidySessionMemories incrementally scans new conversation messages on `sessionID` and consolidates
 // durable personal memories for its Bot (`VBOT-3`).
 func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID string) (int, error) {
-	if cp.Store == nil {
+	if cp.Agent == nil {
 		return 0, nil
 	}
 	st := cp.ensureBotStore()
@@ -458,108 +455,59 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	if err != nil || !ok {
 		return 0, nil
 	}
-	meta, err := cp.Store.GetSession(ctx, sessionID)
+	meta, err := cp.Agent.Store().GetSession(ctx, sessionID)
 	if err != nil {
 		return 0, nil
 	}
-	if meta.TurnStatus == session.TurnRunning || meta.TurnStatus == session.TurnAwaitingApproval || meta.TurnStatus == session.TurnAwaitingQuestion {
+	if meta.Status == agent.SessionRunning {
 		return 0, nil // Conversation is actively busy; defer until next idle window.
 	}
 
 	caller := tenant.Principal{OrgID: b.OrgID, UserID: b.UserID}
 	cursorKey := "session:" + sessionID
-	lastSeq, lastEntryID, err := st.GetMemoryReviewCursor(ctx, cursorKey)
+	// The cursor is the creation time and id of the last reviewed chat message.
+	lastMs, lastID, err := st.GetMemoryReviewCursor(ctx, cursorKey)
 	if err != nil {
 		return 0, err
 	}
-
-	entries, err := cp.Store.ProjectActiveChain(ctx, sessionID)
-	if err != nil || len(entries) == 0 {
+	msgs, err := cp.Agent.Store().ListMessages(ctx, sessionID, agent.SenderUser, "", 0, 300)
+	if err != nil || len(msgs) == 0 {
 		return 0, err
 	}
 
-	startIdx := 0
-	foundAnchor := false
-	if lastEntryID != "" {
-		for i, e := range entries {
-			if e.ID == lastEntryID {
-				startIdx = i + 1
-				foundAnchor = true
-				break
-			}
-		}
-	}
-
 	var lines []string
-	maxSeq := lastSeq
-	newLastEntryID := lastEntryID
+	maxMs, newLastID := lastMs, lastID
 	userTurns := 0
-	skipAssistantAfterSynthetic := false
-
-	for i := startIdx; i < len(entries); i++ {
-		e := entries[i]
-		if !foundAnchor && lastSeq > 0 && e.EventSeq > 0 && int64(e.EventSeq) <= lastSeq {
+	for _, m := range msgs {
+		if m.CreatedAtMs < lastMs || (m.CreatedAtMs == lastMs && m.ID <= lastID) {
 			continue
 		}
-		if e.Subtype == "compact_boundary" {
+		maxMs, newLastID = m.CreatedAtMs, m.ID
+		txt := strings.TrimSpace(m.Text)
+		if txt == "" {
 			continue
 		}
-		if int64(e.EventSeq) > maxSeq {
-			maxSeq = int64(e.EventSeq)
-		}
-		newLastEntryID = e.ID
-
-		switch e.Role {
-		case session.RoleUser:
-			var parts []string
-			for _, blk := range e.Blocks {
-				if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-					parts = append(parts, strings.TrimSpace(blk.Text))
-				}
-			}
-			txt := strings.Join(parts, "\n")
-			if txt == "" {
-				continue
-			}
+		if m.Direction == "in" {
 			if isSyntheticSystemPrompt(txt) {
-				skipAssistantAfterSynthetic = true
 				continue
 			}
-			skipAssistantAfterSynthetic = false
 			userTurns++
 			lines = append(lines, "用户："+clipTidyMessage(txt))
-
-		case session.RoleAssistant:
-			if skipAssistantAfterSynthetic {
-				continue
-			}
-			var parts []string
-			for _, blk := range e.Blocks {
-				if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-					parts = append(parts, strings.TrimSpace(blk.Text))
-				}
-			}
-			txt := strings.Join(parts, "\n")
-			if txt != "" {
-				lines = append(lines, fmt.Sprintf("%s：%s", b.Name, clipTidyMessage(txt)))
-			}
+		} else {
+			lines = append(lines, fmt.Sprintf("%s：%s", b.Name, clipTidyMessage(txt)))
 		}
 	}
-
-	if newLastEntryID == lastEntryID && maxSeq <= lastSeq {
+	if newLastID == lastID && maxMs == lastMs {
 		return 0, nil
 	}
-	if maxSeq <= lastSeq {
-		maxSeq = lastSeq + 1
-	}
 	if userTurns == 0 || len(lines) < 2 {
-		_ = st.SetMemoryReviewCursor(ctx, cursorKey, maxSeq, newLastEntryID)
+		_ = st.SetMemoryReviewCursor(ctx, cursorKey, maxMs, newLastID)
 		return 0, nil
 	}
 
 	prov, defaultModel := cp.ResolveUserProvider(ctx, caller)
-	if prov == nil && cp.Engine != nil {
-		prov = cp.Engine.DefaultProvider()
+	if prov == nil {
+		prov = cp.Provider
 	}
 	if prov == nil {
 		return 0, nil
@@ -597,10 +545,9 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	streamRes, err := prov.StreamTurn(ctx, llm.StreamRequest{
 		Model:        model,
 		SystemPrompt: privateTidySystemPrompt,
-		Messages: []session.Entry{{
-			ID:   "tidy_req",
-			Role: session.RoleUser,
-			Blocks: []session.ContentBlock{{
+		Messages: []llm.Message{{
+			Role: llm.RoleUser,
+			Blocks: []llm.ContentBlock{{
 				Type: "text",
 				Text: userMsg.String(),
 			}},
@@ -613,7 +560,7 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 	if err != nil {
 		return 0, err
 	}
-	cp.RecordBotUsage(ctx, sessionID, model, streamRes.Usage)
+	cp.RecordUsage(ctx, meta, model, streamRes.Usage)
 
 	rawReply := strings.TrimSpace(replyBuf.String())
 	if rawReply == "" {
@@ -681,7 +628,7 @@ func (cp *ControlPlane) TidySessionMemories(ctx context.Context, sessionID strin
 		}
 	}
 
-	_ = st.SetMemoryReviewCursor(ctx, cursorKey, maxSeq, newLastEntryID)
+	_ = st.SetMemoryReviewCursor(ctx, cursorKey, maxMs, newLastID)
 	return applied, nil
 }
 

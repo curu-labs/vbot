@@ -6,84 +6,42 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"github.com/curu-labs/vbot-controld/control/storage/sqlstore"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/office"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox"
 	"github.com/gorilla/websocket"
 )
-
-// scriptedProvider drives deterministic multi-step tool-use Turns in M6 parity tests.
-type scriptedProvider struct {
-	mu    sync.Mutex
-	steps []llm.StreamResult
-	idx   int
-}
-
-func (s *scriptedProvider) push(steps ...llm.StreamResult) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.steps = append(s.steps, steps...)
-}
-
-func (s *scriptedProvider) StreamTurn(_ context.Context, _ llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.idx >= len(s.steps) {
-		res := llm.StreamResult{Text: "done"}
-		if cb.OnTextDelta != nil {
-			cb.OnTextDelta("done")
-		}
-		return res, nil
-	}
-	step := s.steps[s.idx]
-	s.idx++
-	if step.Text != "" && cb.OnTextDelta != nil {
-		cb.OnTextDelta(step.Text)
-	}
-	return step, nil
-}
 
 type m6Harness struct {
 	cp       *ControlPlane
 	handler  http.Handler
 	server   *httptest.Server
-	store    *sqlstore.Store
-	provider *scriptedProvider
 	authn    *tenant.Authenticator
 	adminTok string
 	aliceTok string
 	bobTok   string
 }
 
-func newM6Harness(t *testing.T) *m6Harness {
+// newM6Harness wires a control plane whose model plays the given scripted steps
+// in order (shared by every employee in the test).
+func newM6Harness(t *testing.T, steps ...llm.ScriptedStep) *m6Harness {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "m6_parity.sqlite")
-	store, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-
 	authn := tenant.NewAuthenticator("m6-botlite-parity-secret")
 	exp := time.Now().Add(2 * time.Hour).Unix()
 	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", Email: "admin@example.com", ExpUnix: exp})
@@ -91,9 +49,7 @@ func newM6Harness(t *testing.T) *m6Harness {
 	bobTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_bob", Email: "bob@example.com", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	prov := &scriptedProvider{}
-	eng := office.MustNewEngine(store, hub, prov, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, llm.NewScriptedProvider(steps...), hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(ecosystem.NewVault("m6-vault-master-key"))
 	cp.HubDir = resolveTestHubDir(t)
@@ -105,8 +61,6 @@ func newM6Harness(t *testing.T) *m6Harness {
 		cp:       cp,
 		handler:  h,
 		server:   srv,
-		store:    store,
-		provider: prov,
 		authn:    authn,
 		adminTok: adminTok,
 		aliceTok: aliceTok,
@@ -114,46 +68,75 @@ func newM6Harness(t *testing.T) *m6Harness {
 	}
 }
 
-func waitForSessionIdleOrGateAfter(t *testing.T, h *m6Harness, sessionID string, minEntries int) (*session.TurnCheckpoint, []session.Entry) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		ctx := tenant.WithPrincipal(context.Background(), tenant.Principal{OrgID: "org_acme", UserID: "user_alice"})
-		cpState, _ := h.store.ActiveCheckpoint(ctx, sessionID)
-		if cpState != nil {
-			entries, _ := h.store.ProjectActiveChain(ctx, sessionID)
-			return cpState, entries
-		}
-		meta, merr := h.store.GetSession(ctx, sessionID)
-		entries, _ := h.store.ProjectActiveChain(ctx, sessionID)
-		// A gate may be persisted between the ActiveCheckpoint read above and the
-		// meta read: an awaiting_* status means "gate pending", so keep polling, and
-		// re-check the checkpoint before reporting an idle session.
-		if merr == nil && meta.TurnStatus != session.TurnRunning &&
-			meta.TurnStatus != session.TurnAwaitingApproval && meta.TurnStatus != session.TurnAwaitingQuestion &&
-			len(entries) >= minEntries && entries[len(entries)-1].Role == session.RoleAssistant {
-			if cpState, _ = h.store.ActiveCheckpoint(ctx, sessionID); cpState != nil {
-				entries, _ = h.store.ProjectActiveChain(ctx, sessionID)
-				return cpState, entries
-			}
-			return nil, entries
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	ctx := tenant.WithPrincipal(context.Background(), tenant.Principal{OrgID: "org_acme", UserID: "user_alice"})
-	cpState, _ := h.store.ActiveCheckpoint(ctx, sessionID)
-	entries, _ := h.store.ProjectActiveChain(ctx, sessionID)
-	return cpState, entries
+func m6ToolCall(id, name, args string) llm.ToolCall {
+	return llm.ToolCall{ID: id, Name: name, Arguments: json.RawMessage(args)}
 }
 
-func waitForSessionIdleOrGate(t *testing.T, h *m6Harness, sessionID string) (*session.TurnCheckpoint, []session.Entry) {
+// m6WaitPendingAction waits for the employee to file a pending action for toolName.
+func m6WaitPendingAction(t *testing.T, h *m6Harness, sessionID, toolName string) agent.Action {
 	t.Helper()
-	return waitForSessionIdleOrGateAfter(t, h, sessionID, 2)
+	var found agent.Action
+	waitFor(t, toolName+" pending action", func() bool {
+		acts, _ := h.cp.Agent.Store().PendingActions(context.Background(), sessionID)
+		for _, a := range acts {
+			if a.ToolName == toolName {
+				found = a
+				return true
+			}
+		}
+		return false
+	})
+	return found
+}
+
+// m6WaitSent waits until the employee sent the user a message containing want.
+func m6WaitSent(t *testing.T, h *m6Harness, sessionID, want string) {
+	t.Helper()
+	waitFor(t, "send containing "+want, func() bool {
+		for _, s := range sentToUser(t, h.cp, sessionID) {
+			if strings.Contains(s, want) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// m6StreamContains reports whether any entry of the given kind in the
+// employee's stream (thoughts, tool results, inbox) contains want.
+func m6StreamContains(t *testing.T, h *m6Harness, sessionID, kind, want string) bool {
+	t.Helper()
+	entries, err := h.cp.Agent.Store().ListEntries(context.Background(), sessionID, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if kind != "" && e.Kind != kind {
+			continue
+		}
+		for _, b := range e.Blocks {
+			if strings.Contains(b.Text, want) || strings.Contains(b.Content, want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // 1. Cloud Skills Knowledge Base, Approval-Gated `skill_save`, Optimistic `undo`, and Export Bundling
 func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
-	h := newM6Harness(t)
+	h := newM6Harness(t,
+		toolCallStep(m6ToolCall("call_skill_save_1", office.ToolSkillSave, `{
+			"name": "weekly-sync",
+			"description": "每周五汇总团队进度与阻塞项的固定SOP",
+			"body": "## 步骤\n1. 拉取本周已合并 PR\n2. 按模块整理亮点与风险"
+		}`)),
+		sendStep("已提交保存技能的审批"),
+		sleepStep(),
+		// after the approval result arrives in the inbox
+		sendStep("已保存技能 weekly-sync"),
+		sleepStep(),
+	)
 
 	// Verify all 9 seeded public onboarding/meta skills
 	listResp := callRPC(t, h.handler, h.aliceTok, "skills.list", map[string]any{})
@@ -168,7 +151,6 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 		t.Fatalf("expected at least 9 seeded public skills, got %d", len(listed.Skills))
 	}
 
-	// Create Alice's Bot
 	createResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
 		"name": "Alice 周报助手",
 		"role": "general",
@@ -179,22 +161,6 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 	var aliceBot bot.Bot
 	_ = json.Unmarshal(createResp.Result, &aliceBot)
 
-	// Script LLM Turn: call `skill_save` -> pauses for approval -> completes
-	h.provider.push(
-		llm.StreamResult{
-			ToolCalls: []llm.ToolCall{{
-				ID:   "call_skill_save_1",
-				Name: office.ToolSkillSave,
-				Arguments: json.RawMessage(`{
-					"name": "weekly-sync",
-					"description": "每周五汇总团队进度与阻塞项的固定SOP",
-					"body": "## 步骤\n1. 拉取本周已合并 PR\n2. 按模块整理亮点与风险"
-				}`),
-			}},
-		},
-		llm.StreamResult{Text: "已保存技能 weekly-sync"},
-	)
-
 	sub := callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
 		"session_id": aliceBot.SessionID,
 		"prompt":     "把刚才的周报流程存成技能",
@@ -203,20 +169,24 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 		t.Fatalf("turn.submit failed: %+v", sub.Error)
 	}
 
-	// Wait for `skill_save` approval gate
-	cpGate, _ := waitForSessionIdleOrGate(t, h, aliceBot.SessionID)
-	if cpGate == nil || cpGate.GatedCall.Name != office.ToolSkillSave {
-		t.Fatalf("expected skill_save approval gate, got %+v", cpGate)
+	// `skill_save` becomes a pending action with frozen arguments; nothing is saved yet.
+	act := m6WaitPendingAction(t, h, aliceBot.SessionID, office.ToolSkillSave)
+	m6WaitSent(t, h, aliceBot.SessionID, "已提交保存技能的审批")
+	waitSessionIdle(t, h.cp, aliceBot.SessionID)
+	if pre := callRPC(t, h.handler, h.aliceTok, "skills.get", map[string]any{"name": "weekly-sync"}); pre.Error == nil {
+		t.Fatalf("skill_save must not run before approval")
 	}
+
 	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
 		"session_id":  aliceBot.SessionID,
-		"approval_id": cpGate.GateID,
+		"approval_id": act.ActionID,
 		"decision":    "allow_once",
 	})
 	if appResp.Error != nil {
 		t.Fatalf("approval.respond failed: %+v", appResp.Error)
 	}
-	waitForSessionIdleOrGate(t, h, aliceBot.SessionID)
+	m6WaitSent(t, h, aliceBot.SessionID, "已保存技能 weekly-sync")
+	waitSessionIdle(t, h.cp, aliceBot.SessionID)
 
 	// Verify skill saved and update it to test SHA-256 optimistic undo
 	getSk := callRPC(t, h.handler, h.aliceTok, "skills.get", map[string]any{"name": "weekly-sync"})
@@ -277,9 +247,16 @@ func TestM6_CloudSkillsAndOptimisticUndo(t *testing.T) {
 	}
 }
 
-// 2. 8-App Catalog, OAuth Callback, GitHub Device Code Flow, and `app_connect` Auto-Resume
+// 2. App Catalog, OAuth Callback, GitHub Device Code Flow, and `app_connect` auto-resolution
 func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
-	h := newM6Harness(t)
+	h := newM6Harness(t,
+		toolCallStep(m6ToolCall("call_app_conn_1", office.ToolAppConnect, `{"app":"plane","reason":"同步 Issue 进度"}`)),
+		sendStep("请在卡片里连接 Plane"),
+		sleepStep(),
+		// after the auto-approved app_connect result arrives in the inbox
+		sendStep("Plane 已连接并授权完成！"),
+		sleepStep(),
+	)
 
 	// Mock OAuth + GitHub Device server
 	var pollCount atomic.Int32
@@ -401,23 +378,15 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 	if devStart.Error != nil {
 		t.Fatalf("apps.device.start failed: %+v", devStart.Error)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	authorized := false
-	for time.Now().Before(deadline) {
+	waitFor(t, "GitHub device code flow authorized", func() bool {
 		stResp := callRPC(t, h.handler, h.aliceTok, "apps.device.status", map[string]any{"slug": "github"})
 		var st ecosystem.DeviceFlowStatus
 		_ = json.Unmarshal(stResp.Result, &st)
-		if st.State == "done" {
-			authorized = true
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if !authorized {
-		t.Fatalf("expected GitHub device code flow to reach authorized state")
-	}
+		return st.State == "done"
+	})
 
-	// Test in-chat `app_connect("plane")` auto-resume when user connects Plane!
+	// In-chat `app_connect("plane")` files a pending action; connecting Plane
+	// out of band approves it and the employee learns the outcome from its inbox.
 	botResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
 		"name": "Plane 项目经理",
 		"role": "plane-pm",
@@ -425,26 +394,14 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 	var pmBot bot.Bot
 	_ = json.Unmarshal(botResp.Result, &pmBot)
 
-	h.provider.push(
-		llm.StreamResult{
-			ToolCalls: []llm.ToolCall{{
-				ID:        "call_app_conn_1",
-				Name:      office.ToolAppConnect,
-				Arguments: json.RawMessage(`{"app":"plane","reason":"同步 Issue 进度"}`),
-			}},
-		},
-		llm.StreamResult{Text: "Plane 已连接并授权完成！"},
-	)
 	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
 		"session_id": pmBot.SessionID,
 		"prompt":     "帮我连一下 Plane",
 	})
-	cpGate, _ := waitForSessionIdleOrGate(t, h, pmBot.SessionID)
-	if cpGate == nil || cpGate.GatedCall.Name != office.ToolAppConnect {
-		t.Fatalf("expected app_connect gate, got %+v", cpGate)
-	}
+	act := m6WaitPendingAction(t, h, pmBot.SessionID, office.ToolAppConnect)
+	m6WaitSent(t, h, pmBot.SessionID, "请在卡片里连接 Plane")
+	waitSessionIdle(t, h.cp, pmBot.SessionID)
 
-	// User connects Plane via catalog -> `OnAppConnected` auto-resumes the paused Turn!
 	connPlane := callRPC(t, h.handler, h.aliceTok, "apps.catalog.connect", map[string]any{
 		"slug":         "plane",
 		"token":        "plane_api_tok_abc",
@@ -455,27 +412,24 @@ func TestM6_AppCatalogOAuthDeviceAndInChatAutoResume(t *testing.T) {
 		t.Fatalf("apps.catalog.connect failed: %+v", connPlane.Error)
 	}
 
-	// Wait for auto-resumed Turn to complete with assistant message
-	resumed := false
-	for time.Now().Before(time.Now().Add(4 * time.Second)) {
-		ctx := tenant.WithPrincipal(context.Background(), tenant.Principal{OrgID: "org_acme", UserID: "user_alice"})
-		entries, _ := h.store.ProjectActiveChain(ctx, pmBot.SessionID)
-		if len(entries) > 0 && strings.Contains(entries[len(entries)-1].Blocks[0].Text, "Plane 已连接并授权完成") {
-			resumed = true
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
+	m6WaitSent(t, h, pmBot.SessionID, "Plane 已连接并授权完成")
+	waitSessionIdle(t, h.cp, pmBot.SessionID)
+	if acts, _ := h.cp.Agent.Store().PendingActions(context.Background(), pmBot.SessionID); len(acts) != 0 {
+		t.Fatalf("expected app_connect action resolved after apps.catalog.connect, still pending: %+v", acts)
 	}
-	if !resumed {
-		t.Fatalf("expected paused app_connect Turn to auto-resume after apps.catalog.connect")
+	got, err := h.cp.Agent.Store().GetAction(context.Background(), act.ActionID)
+	if err != nil || got.Status == "pending" {
+		t.Fatalf("expected app_connect action decided, got %+v err=%v", got, err)
+	}
+	if !m6StreamContains(t, h, pmBot.SessionID, "inbox", `"status":"connected"`) {
+		t.Fatalf("expected the approved app_connect result (connected) delivered to the employee's inbox")
 	}
 }
 
-// 3. Bot Market Templates & `XXXX-XXXX` 8-Char Share Codes Across Users
+// 3. Bot Market Templates & `XXXX-XXXX` 8-Char Share Codes Across Users (with shared chats)
 func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	h := newM6Harness(t)
 
-	// Market templates list & import
 	mktList := callRPC(t, h.handler, h.aliceTok, "market.templates.list", map[string]any{})
 	if mktList.Error != nil {
 		t.Fatalf("market.templates.list failed: %+v", mktList.Error)
@@ -500,7 +454,18 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 		t.Fatalf("expected imported market bot")
 	}
 
-	// Alice creates an export draft & publishes an 8-char share code (`XXXX-XXXX`)
+	// Alice's conversation with the guard bot, to be shared along with the bot.
+	ctx := context.Background()
+	as := h.cp.Agent.Store()
+	for _, m := range []agent.ChatMessage{
+		{SessionID: guardBot.SessionID, Direction: "in", Peer: agent.SenderUser, Text: "帮我检查 PR 42 能不能合"},
+		{SessionID: guardBot.SessionID, Direction: "out", Peer: agent.SenderUser, Text: "PR 42 缺少 race 测试，先别合"},
+	} {
+		if _, err := as.AppendMessage(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	draftResp := callRPC(t, h.handler, h.aliceTok, "bot.export_draft", map[string]any{
 		"bot_id":          guardBot.BotID,
 		"memories":        []string{"提交前必须跑 go test -race"},
@@ -513,21 +478,26 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	_ = json.Unmarshal(draftResp.Result, &draft)
 
 	pubResp := callRPC(t, h.handler, h.aliceTok, "bot.share.publish", map[string]any{
-		"bot_id":   guardBot.BotID,
-		"draft_id": draft.DraftID,
+		"bot_id":        guardBot.BotID,
+		"draft_id":      draft.DraftID,
+		"include_chats": true,
 	})
 	if pubResp.Error != nil {
 		t.Fatalf("bot.share.publish failed: %+v", pubResp.Error)
 	}
 	var pubOut struct {
-		Code string `json:"code"`
+		Code         string `json:"code"`
+		ChatMessages int    `json:"chat_messages"`
 	}
 	_ = json.Unmarshal(pubResp.Result, &pubOut)
 	if len(pubOut.Code) != 9 || pubOut.Code[4] != '-' {
 		t.Fatalf("expected XXXX-XXXX share code, got %q", pubOut.Code)
 	}
+	if pubOut.ChatMessages != 2 {
+		t.Fatalf("expected 2 shared chat messages, got %d", pubOut.ChatMessages)
+	}
 
-	// Bob previews & imports Alice's Bot via share code
+	// Bob previews & imports Alice's Bot via share code (case-insensitive)
 	prevResp := callRPC(t, h.handler, h.bobTok, "bot.share.preview", map[string]any{"code": strings.ToLower(pubOut.Code)})
 	if prevResp.Error != nil {
 		t.Fatalf("bot.share.preview failed: %+v", prevResp.Error)
@@ -540,6 +510,23 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 	_ = json.Unmarshal(impShare.Result, &bobBot)
 	if bobBot.UserID != "user_bob" {
 		t.Fatalf("expected imported bot owned by user_bob, got %q", bobBot.UserID)
+	}
+
+	// The shared chat lands in Bob's employee's chat with him, and the employee
+	// learns it through its notes.
+	msgs, err := as.ListMessages(ctx, bobBot.SessionID, agent.SenderUser, "", 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[0].Direction != "in" || msgs[1].Direction != "out" || !strings.Contains(msgs[1].Text, "缺少 race 测试") {
+		t.Fatalf("expected imported chat messages in Bob's bot session, got %+v", msgs)
+	}
+	sess, err := as.GetSession(ctx, bobBot.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.UserID != "user_bob" || !strings.Contains(sess.Notes, "导入的历史对话") || !strings.Contains(sess.Notes, "帮我检查 PR 42") {
+		t.Fatalf("expected imported transcript in Bob's session notes, got user=%q notes=%q", sess.UserID, sess.Notes)
 	}
 
 	// Alice revokes share code -> subsequent preview fails
@@ -555,7 +542,7 @@ func TestM6_BotMarketAnd8CharShareCodes(t *testing.T) {
 
 // 4. Feishu QR-Code One-Click Registration & `away` Mode Auto-Reset on Desktop Message
 func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
-	h := newM6Harness(t)
+	h := newM6Harness(t, sendStep("收到桌面消息"), sleepStep())
 
 	var scanPolls atomic.Int32
 	var feishuSrvURL string
@@ -608,25 +595,17 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	if startScan.Error != nil {
 		t.Fatalf("channel.feishu.scan.start failed: %+v", startScan.Error)
 	}
-	scanConnected := false
-	for time.Now().Before(time.Now().Add(3 * time.Second)) {
+	waitFor(t, "Feishu QR scan connected", func() bool {
 		st := callRPC(t, h.handler, h.aliceTok, "channel.feishu.scan.status", map[string]any{})
 		var status struct {
 			Status string `json:"status"`
 			AppID  string `json:"app_id"`
 		}
 		_ = json.Unmarshal(st.Result, &status)
-		if status.Status == "connected" && status.AppID == "cli_scan_auto_888" {
-			scanConnected = true
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if !scanConnected {
-		t.Fatalf("expected Feishu QR scan to reach connected status")
-	}
+		return status.Status == "connected" && status.AppID == "cli_scan_auto_888"
+	})
 
-	// Turn `away` mode ON -> verify `away: true` -> submit desktop Turn -> verify `away` auto-resets to `false`!
+	// `away` ON -> desktop message -> `away` auto-resets to false.
 	setAway := callRPC(t, h.handler, h.aliceTok, "channel.feishu.set_away", map[string]any{"away": true})
 	if setAway.Error != nil {
 		t.Fatalf("channel.feishu.set_away failed: %+v", setAway.Error)
@@ -637,18 +616,21 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	}
 	_ = json.Unmarshal(stBefore.Result, &cfgBefore)
 	if !cfgBefore.Away {
-		t.Fatalf("expected away=true before desktop turn")
+		t.Fatalf("expected away=true before desktop message")
 	}
 
 	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{"name": "Feishu Concierge", "role": "feishu-concierge"})
 	var fsBot bot.Bot
 	_ = json.Unmarshal(bResp.Result, &fsBot)
-	h.provider.push(llm.StreamResult{Text: "收到桌面消息"})
-	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
+	sub := callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
 		"session_id": fsBot.SessionID,
 		"prompt":     "我回工位了",
 	})
-	waitForSessionIdleOrGate(t, h, fsBot.SessionID)
+	if sub.Error != nil {
+		t.Fatalf("turn.submit failed: %+v", sub.Error)
+	}
+	m6WaitSent(t, h, fsBot.SessionID, "收到桌面消息")
+	waitSessionIdle(t, h.cp, fsBot.SessionID)
 
 	stAfter := callRPC(t, h.handler, h.aliceTok, "channel.feishu.status", map[string]any{})
 	var cfgAfter struct {
@@ -660,9 +642,17 @@ func TestM6_FeishuQRScanAndAwayMode(t *testing.T) {
 	}
 }
 
-// 5. PR Review Follow-Up: `pr_fetch` Prior Unresolved Threads + `pr_resolve_thread`
+// 5. PR Review Follow-Up: `pr_fetch` Prior Unresolved Threads + approval-gated `pr_resolve_thread`
 func TestM6_PRReviewFollowUpThreads(t *testing.T) {
-	h := newM6Harness(t)
+	h := newM6Harness(t,
+		toolCallStep(m6ToolCall("call_pr_fetch_1", office.ToolPRFetch, `{"repo":"acme/vbot","pr_number":42}`)),
+		toolCallStep(m6ToolCall("call_pr_resolve_1", office.ToolPRResolveThread, `{"repo":"acme/vbot","pr_number":42,"thread_id":"9001","note":"Fixed in abc1234"}`)),
+		sendStep("已提交标记线程 9001 的审批"),
+		sleepStep(),
+		// after the approval result arrives in the inbox
+		sendStep("已复查并标记线程 9001 已解决"),
+		sleepStep(),
+	)
 
 	var resolvedComment atomic.Bool
 	giteaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -712,7 +702,6 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 	}))
 	defer giteaSrv.Close()
 
-	// Create Reviewer Bot & connect Gitea
 	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{"name": "PR Reviewer", "role": "code-reviewer"})
 	var revBot bot.Bot
 	_ = json.Unmarshal(bResp.Result, &revBot)
@@ -738,54 +727,34 @@ func TestM6_PRReviewFollowUpThreads(t *testing.T) {
 		t.Fatalf("bot.grants.save failed: %+v", grantResp.Error)
 	}
 
-	h.provider.push(
-		llm.StreamResult{
-			ToolCalls: []llm.ToolCall{{
-				ID:        "call_pr_fetch_1",
-				Name:      office.ToolPRFetch,
-				Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":42}`),
-			}},
-		},
-		llm.StreamResult{
-			ToolCalls: []llm.ToolCall{{
-				ID:        "call_pr_resolve_1",
-				Name:      office.ToolPRResolveThread,
-				Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":42,"thread_id":"9001","note":"Fixed in abc1234"}`),
-			}},
-		},
-		llm.StreamResult{Text: "已复查并标记线程 9001 已解决"},
-	)
-
 	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
 		"session_id": revBot.SessionID,
 		"prompt":     "复查 PR #42",
 	})
 
-	// Wait for `pr_resolve_thread` outbound approval gate
-	cpGate, entries := waitForSessionIdleOrGate(t, h, revBot.SessionID)
-	if cpGate == nil || cpGate.GatedCall.Name != office.ToolPRResolveThread {
-		t.Fatalf("expected pr_resolve_thread gate, got cp=%+v entries=%d", cpGate, len(entries))
+	// `pr_resolve_thread` is an outbound write: it becomes a pending action.
+	act := m6WaitPendingAction(t, h, revBot.SessionID, office.ToolPRResolveThread)
+	m6WaitSent(t, h, revBot.SessionID, "已提交标记线程 9001 的审批")
+	waitSessionIdle(t, h.cp, revBot.SessionID)
+	if resolvedComment.Load() {
+		t.Fatalf("pr_resolve_thread must not reach Gitea before approval")
 	}
 
-	// Verify `pr_fetch` output included `prior_threads` with thread `9001`!
-	foundPriorThread := false
-	for _, e := range entries {
-		for _, b := range e.Blocks {
-			if b.Type == "tool_result" && strings.Contains(b.Content, "Possible nil deref here") {
-				foundPriorThread = true
-			}
-		}
-	}
-	if !foundPriorThread {
+	// `pr_fetch` output included the unresolved prior thread 9001.
+	if !m6StreamContains(t, h, revBot.SessionID, "tool_result", "Possible nil deref here") {
 		t.Fatalf("expected pr_fetch tool_result to contain unresolved prior_threads comment")
 	}
 
-	_ = callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
+	appResp := callRPC(t, h.handler, h.aliceTok, "approval.respond", map[string]any{
 		"session_id":  revBot.SessionID,
-		"approval_id": cpGate.GateID,
+		"approval_id": act.ActionID,
 		"decision":    "allow_once",
 	})
-	waitForSessionIdleOrGate(t, h, revBot.SessionID)
+	if appResp.Error != nil {
+		t.Fatalf("approval.respond failed: %+v", appResp.Error)
+	}
+	m6WaitSent(t, h, revBot.SessionID, "已复查并标记线程 9001 已解决")
+	waitSessionIdle(t, h.cp, revBot.SessionID)
 	if !resolvedComment.Load() {
 		t.Fatalf("expected pr_resolve_thread to invoke Gitea resolution endpoint")
 	}
@@ -903,8 +872,9 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	}
 
 	// Register deliverables for both files
-	ctxAlice := tenant.WithPrincipal(context.Background(), tenant.Principal{OrgID: "org_acme", UserID: "user_alice"})
-	htmlDeliv, err := h.cp.ensureBotStore().UpsertDeliverable(ctxAlice, tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}, bot.UpsertDeliverableInput{
+	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
+	ctxAlice := tenant.WithPrincipal(context.Background(), alice)
+	htmlDeliv, err := h.cp.ensureBotStore().UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
 		BotID:     fileBot.BotID,
 		SessionID: fileBot.SessionID,
 		Kind:      "file",
@@ -914,7 +884,7 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mdDeliv, err := h.cp.ensureBotStore().UpsertDeliverable(ctxAlice, tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}, bot.UpsertDeliverableInput{
+	mdDeliv, err := h.cp.ensureBotStore().UpsertDeliverable(ctxAlice, alice, bot.UpsertDeliverableInput{
 		BotID:     fileBot.BotID,
 		SessionID: fileBot.SessionID,
 		Kind:      "file",
@@ -1010,9 +980,17 @@ func TestM6_WorkspaceUploadDeliverablePreviewAndBrowserConfinement(t *testing.T)
 
 // 7. User BYOK Custom LLM Override, Bot Self-Evolution (`bot_update_profile` / `create_bot`), and Platform Admin
 func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
-	h := newM6Harness(t)
+	h := newM6Harness(t,
+		toolCallStep(
+			m6ToolCall("call_upd_prof", office.ToolBotUpdateProfile, `{"name":"进化版助手","avatar":"🦾","instructions":"始终简洁回答"}`),
+			m6ToolCall("call_spawn_child", office.ToolCreateBot, `{"name":"子数字员工","role":"general","tools_allowlist":["read","bash"]}`),
+		),
+		sendStep("已更新人设并创建子 Bot"),
+		sleepStep(),
+	)
 
-	// Start a mock OpenAI-compatible BYOK server for Alice
+	// Mock OpenAI-compatible BYOK server for Alice
+	var byokCalls atomic.Int32
 	byokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
@@ -1024,6 +1002,7 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 				},
 			})
 		case "/v1/chat/completions":
+			byokCalls.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"content":"来自 Alice 自定义 BYOK 模型的回复"}}]}`)
 			_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
@@ -1033,7 +1012,6 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 	}))
 	defer byokSrv.Close()
 
-	// Alice saves BYOK config & probes models
 	saveLLM := callRPC(t, h.handler, h.aliceTok, "user.llm.save", map[string]any{
 		"provider_kind": "openai",
 		"base_url":      byokSrv.URL,
@@ -1058,7 +1036,7 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 		t.Fatalf("unexpected probed models: %+v", probed.Models)
 	}
 
-	// Run a Turn for Alice -> MUST route through Alice's BYOK server instead of `h.provider`!
+	// Alice's employee MUST think with her BYOK model instead of the platform provider.
 	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{
 		"name":            "BYOK Bot",
 		"tools_allowlist": []string{"read", "grep"},
@@ -1070,42 +1048,28 @@ func TestM6_UserBYOKCustomLLMSelfEvolutionAndPlatformAdmin(t *testing.T) {
 		"session_id": aliceBot.SessionID,
 		"prompt":     "测试 BYOK 连通性",
 	})
-	_, entries := waitForSessionIdleOrGate(t, h, aliceBot.SessionID)
-	if len(entries) == 0 || !strings.Contains(entries[len(entries)-1].Blocks[0].Text, "来自 Alice 自定义 BYOK 模型的回复") {
-		t.Fatalf("expected Turn to use Alice's BYOK LLM provider, got entries=%+v", entries)
+	waitFor(t, "BYOK model output in the employee's stream", func() bool {
+		return m6StreamContains(t, h, aliceBot.SessionID, "assistant", "来自 Alice 自定义 BYOK 模型的回复")
+	})
+	waitSessionIdle(t, h.cp, aliceBot.SessionID)
+	if byokCalls.Load() == 0 {
+		t.Fatalf("expected the run to call Alice's BYOK endpoint")
 	}
 
-	// Disable BYOK so subsequent scripted Turn tests `bot_update_profile` & least-privilege `create_bot`
+	// Disable BYOK so the scripted platform model drives `bot_update_profile` & least-privilege `create_bot`.
 	_ = callRPC(t, h.handler, h.aliceTok, "user.llm.save", map[string]any{
 		"provider_kind": "openai",
 		"base_url":      byokSrv.URL,
 		"enabled":       false,
 	})
-
-	h.provider.push(
-		llm.StreamResult{
-			ToolCalls: []llm.ToolCall{
-				{
-					ID:        "call_upd_prof",
-					Name:      office.ToolBotUpdateProfile,
-					Arguments: json.RawMessage(`{"name":"进化版助手","avatar":"🦾","instructions":"始终简洁回答"}`),
-				},
-				{
-					ID:        "call_spawn_child",
-					Name:      office.ToolCreateBot,
-					Arguments: json.RawMessage(`{"name":"子数字员工","role":"general","tools_allowlist":["read","bash"]}`),
-				},
-			},
-		},
-		llm.StreamResult{Text: "已更新人设并创建子 Bot"},
-	)
 	_ = callRPC(t, h.handler, h.aliceTok, "turn.submit", map[string]any{
 		"session_id": aliceBot.SessionID,
 		"prompt":     "升级你的名字并创建一个子助手",
 	})
-	waitForSessionIdleOrGateAfter(t, h, aliceBot.SessionID, 6)
+	m6WaitSent(t, h, aliceBot.SessionID, "已更新人设并创建子 Bot")
+	waitSessionIdle(t, h.cp, aliceBot.SessionID)
 
-	// Verify parent profile updated AND child Bot `tools_allowlist` intersected (`bash` stripped, only `read` allowed!)
+	// Parent profile updated AND child Bot `tools_allowlist` intersected (`bash` stripped, only `read` allowed!)
 	botsList := callRPC(t, h.handler, h.aliceTok, "bot.list", map[string]any{})
 	var allBots struct {
 		Bots []bot.Bot `json:"bots"`

@@ -3,26 +3,20 @@ package server
 import (
 	"context"
 	"encoding/json"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
 	authn := tenant.NewAuthenticator("vbot6-vbot24-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	alicePrin := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
@@ -30,7 +24,8 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	aliceTok, _ := authn.SignToken(alicePrin)
 	bobTok, _ := authn.SignToken(bobPrin)
 
-	cp := NewAuthenticatedControlPlane(st, nil, nil, authn)
+	cp := newTestCP(t, nil, nil, nil, authn)
+	st := cp.Agent.Store()
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(ecosystem.NewVault("vbot6-vault-key"))
 	handler := cp.Handler()
@@ -56,53 +51,30 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 		DefaultModel: "gpt-5",
 	})
 
-	// Populate session with user message, tool call + huge output (>4000 runes), and assistant answer
-	aliceCtx := tenant.WithPrincipal(context.Background(), alicePrin)
-	u1, err := st.AppendEntry(aliceCtx, session.Entry{
-		SessionID: aliceBot.SessionID,
-		Role:      session.RoleUser,
-		Blocks:    []session.ContentBlock{{Type: "text", Text: "请分析模块依赖，注意不要泄露密钥 " + aliceBYOK}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	// The chat with the user: a message in, two sends out. Thoughts and tool
+	// calls stay in the stream and are not part of the chat transcript.
+	ctx := context.Background()
+	base := time.Now().Add(-time.Minute).UnixMilli()
+	appendMsg := func(dir, text string, at int64) agent.ChatMessage {
+		t.Helper()
+		m, err := st.AppendMessage(ctx, agent.ChatMessage{SessionID: aliceBot.SessionID, Direction: dir, Peer: agent.SenderUser, Text: text, CreatedAtMs: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
 	}
-	longToolOut := "DEPENDENCY_HEADER\n" + strings.Repeat("模块A->模块B\n", 800) // > 7000 runes (> 4000 cap)
-	_, err = st.AppendEntry(aliceCtx, session.Entry{
-		SessionID: aliceBot.SessionID,
-		Role:      session.RoleAssistant,
-		Blocks: []session.ContentBlock{
-			{Type: "text", Text: "我先扫描一下仓库依赖结构。"},
-			{
-				Type:       "tool_use",
-				ToolCallID: "call_dep_1",
-				ToolName:   "Bash",
-				Input:      json.RawMessage(`{"command":"go list ./..."}`),
-			},
+	u1 := appendMsg("in", "请分析模块依赖，注意不要泄露密钥 "+aliceBYOK, base)
+	appendMsg("out", "收到，我先扫描一下仓库依赖结构。", base+1000)
+	if _, err := st.AppendEntry(ctx, agent.Entry{
+		SessionID: aliceBot.SessionID, Role: llm.RoleAssistant, Kind: "assistant",
+		Blocks: []llm.ContentBlock{
+			{Type: "text", Text: "PRIVATE_THOUGHT 先跑 go list"},
+			{Type: "tool_use", ToolCallID: "call_dep_1", ToolName: "Bash", Input: json.RawMessage(`{"command":"go list ./..."}`)},
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = st.AppendEntry(aliceCtx, session.Entry{
-		SessionID: aliceBot.SessionID,
-		Role:      session.RoleUser,
-		Blocks: []session.ContentBlock{{
-			Type:       "tool_result",
-			ToolCallID: "call_dep_1",
-			Content:    longToolOut,
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a2, err := st.AppendEntry(aliceCtx, session.Entry{
-		SessionID: aliceBot.SessionID,
-		Role:      session.RoleAssistant,
-		Blocks:    []session.ContentBlock{{Type: "text", Text: "核心依赖无环，建议将 hub 与 controld 保持解耦。"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	a2 := appendMsg("out", "核心依赖无环，建议将 hub 与 controld 保持解耦。", base+2000)
 
 	// --- VBOT-6: HTTP GET /api/sessions/{id}/export.md ---
 	req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+aliceBot.SessionID+"/export.md", nil)
@@ -121,16 +93,21 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 		"# 与 架构顾问 的聊天记录",
 		"- 会话 ID：`" + aliceBot.SessionID + "`",
 		"- 导出时间：",
+		"## 用户 · ",
 		"请分析模块依赖",
+		"## 架构顾问 · ",
+		"收到，我先扫描一下仓库依赖结构。",
 		"核心依赖无环，建议将 hub 与 controld 保持解耦。",
-		"<details><summary>🔧 工具 <code>Bash</code>（已完成）</summary>",
-		`"command": "go list ./..."`,
-		"…（已截断，原长",
-		"</details>",
 	} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("exported markdown missing %q:\n%s", want, md)
 		}
+	}
+	if strings.Contains(md, "PRIVATE_THOUGHT") || strings.Contains(md, "go list") {
+		t.Fatalf("exported markdown leaked the stream (thoughts/tool calls):\n%s", md)
+	}
+	if strings.Index(md, "请分析模块依赖") > strings.Index(md, "收到，我先扫描") || strings.Index(md, "收到，我先扫描") > strings.Index(md, "核心依赖无环") {
+		t.Fatalf("exported markdown out of order:\n%s", md)
 	}
 
 	// Verify RPC `session.export_markdown` returns `<Bot 名>-<time>.md` filename
@@ -217,15 +194,25 @@ func TestSessionExportMarkdown_AndBotShareWithChatTranscripts(t *testing.T) {
 	var bobBot bot.Bot
 	_ = json.Unmarshal(impResp.Result, &bobBot)
 
-	bobCtx := tenant.WithPrincipal(context.Background(), bobPrin)
-	bobEntries, err := st.ProjectActiveChain(bobCtx, bobBot.SessionID)
+	bobMsgs, err := st.ListMessages(ctx, bobBot.SessionID, agent.SenderUser, "", 0, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bobEntries) != 2 {
-		t.Fatalf("expected 2 shared chat messages imported into Bob's Bot session, got %d", len(bobEntries))
+	if len(bobMsgs) != 2 {
+		t.Fatalf("expected 2 shared chat messages imported into Bob's Bot session, got %+v", bobMsgs)
 	}
-	if strings.Contains(bobEntries[0].Blocks[0].Text, aliceBYOK) || !strings.Contains(bobEntries[1].Blocks[0].Text, "核心依赖无环") {
-		t.Fatalf("unexpected imported chat messages: %+v", bobEntries)
+	var in, out []string
+	for _, m := range bobMsgs {
+		if m.Direction == "in" {
+			in = append(in, m.Text)
+		} else {
+			out = append(out, m.Text)
+		}
+	}
+	if len(in) != 1 || len(out) != 1 || strings.Contains(in[0], aliceBYOK) || !strings.Contains(in[0], "请分析模块依赖") || !strings.Contains(out[0], "核心依赖无环") {
+		t.Fatalf("unexpected imported chat messages: %+v", bobMsgs)
+	}
+	if bobSess, _ := st.GetSession(ctx, bobBot.SessionID); !strings.Contains(bobSess.Notes, "核心依赖无环") || strings.Contains(bobSess.Notes, aliceBYOK) {
+		t.Fatalf("expected the imported conversation in the employee's notes, got %q", bobSess.Notes)
 	}
 }

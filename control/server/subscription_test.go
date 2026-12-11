@@ -2,29 +2,33 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
-	"github.com/gorilla/websocket"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/cluster"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
-type eventBetweenTailAndSubscribe struct {
-	session.Store
-	once sync.Once
+// subGapBus publishes one event right after the subscribe tail cursor is read,
+// i.e. between the live-only cursor capture and the bus subscription.
+type subGapBus struct {
+	*cluster.MemoryEventBus
+	armed atomic.Bool
+	once  sync.Once
 }
 
-func (s *eventBetweenTailAndSubscribe) LatestEventSeq(ctx context.Context, id string) (uint64, error) {
-	seq, err := s.Store.LatestEventSeq(ctx, id)
-	if err == nil {
-		s.once.Do(func() { _, err = s.Store.AppendEvent(ctx, id, "turn", "text_delta", map[string]string{"text": "gap"}) })
+func (b *subGapBus) LatestSequence(ctx context.Context, sessionID string) (uint64, error) {
+	seq, err := b.MemoryEventBus.LatestSequence(ctx, sessionID)
+	if err == nil && b.armed.Load() {
+		b.once.Do(func() { _, err = b.Publish(ctx, sessionID, "run", "text_delta", map[string]string{"text": "gap"}) })
 	}
 	return seq, err
 }
@@ -32,41 +36,43 @@ func (s *eventBetweenTailAndSubscribe) LatestEventSeq(ctx context.Context, id st
 func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 	for _, gap := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal", true: "concurrent_publish"}[gap], func(t *testing.T) {
-			store, err := session.NewMemoryStore(), error(nil)
+			db, err := sql.Open("sqlite", fmt.Sprintf("file:subtest%d?mode=memory&cache=shared", testDBSeq.Add(1)))
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer store.Close()
+			db.SetMaxOpenConns(1)
+			t.Cleanup(func() { _ = db.Close() })
+			bus := &subGapBus{MemoryEventBus: cluster.NewMemoryEventBus(0)}
+			store, err := agent.NewStore(db, false, bus)
+			if err != nil {
+				t.Fatal(err)
+			}
+
 			owner := tenant.Principal{OrgID: "org", UserID: "user", ExpUnix: time.Now().Add(time.Hour).Unix()}
 			ctx := tenant.WithPrincipal(context.Background(), owner)
-			meta, err := store.CreateSession(ctx, session.SessionMeta{OrgID: owner.OrgID, UserID: owner.UserID})
+			meta, err := store.CreateSession(ctx, agent.Session{OrgID: owner.OrgID, UserID: owner.UserID})
 			if err != nil {
 				t.Fatal(err)
 			}
 			for i := 0; i < 2; i++ {
-				if _, err = store.AppendEvent(ctx, meta.SessionID, "turn", "text_delta", map[string]string{"text": "old"}); err != nil {
+				if _, err = store.AppendEvent(ctx, meta.SessionID, "run", "text_delta", map[string]string{"text": "old"}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			var events session.Store = store
-			if gap {
-				events = &eventBetweenTailAndSubscribe{Store: store}
-			}
+			bus.armed.Store(gap)
+
 			auth := tenant.NewAuthenticator("subscription-test")
 			token, err := auth.SignToken(owner)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cp := NewAuthenticatedControlPlane(events, nil, nil, auth)
-			srv := httptest.NewServer(http.HandlerFunc(cp.serveClientWS))
-			defer srv.Close()
-			header := http.Header{"Authorization": []string{"Bearer " + token}}
-			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), header)
-			if err != nil {
-				t.Fatal(err)
-			}
+			cp := NewAuthenticatedControlPlane(agent.New(store, nil, nil, agent.Config{}), nil, nil, auth)
+			ln, stop := startInprocServer(t, http.HandlerFunc(cp.serveClientWS))
+			defer stop()
+			conn := dialInprocWS(t, ln, "/ws/client", token)
 			defer conn.Close()
-			conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+
 			if err = conn.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": "sub", "method": "session.subscribe", "params": map[string]any{"session_id": meta.SessionID, "after_seq": uint64(9007199254740991)}}); err != nil {
 				t.Fatal(err)
 			}
@@ -85,7 +91,7 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 				}
 				if frame.Method == "session.event" {
 					var event protocol.SessionEventParams
-					json.Unmarshal(frame.Params, &event)
+					_ = json.Unmarshal(frame.Params, &event)
 					replay = append(replay, event)
 					continue
 				}
@@ -104,7 +110,8 @@ func TestLiveOnlySubscriptionUsesRealCursorAndReplaysSetupGap(t *testing.T) {
 			if gap && replay[0].Seq != 3 {
 				t.Fatalf("wrong gap event: %+v", replay)
 			}
-			published, err := store.AppendEvent(ctx, meta.SessionID, "turn", "text_delta", map[string]string{"text": "live"})
+
+			published, err := store.AppendEvent(ctx, meta.SessionID, "run", "text_delta", map[string]string{"text": "live"})
 			if err != nil {
 				t.Fatal(err)
 			}

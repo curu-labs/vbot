@@ -27,7 +27,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 type CatalogApp struct {

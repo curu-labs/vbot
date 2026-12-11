@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 // serveUserUsageHTTP serves `GET /api/usage?range=24h|7d|30d|custom&from=YYYY-MM-DD&to=YYYY-MM-DD&tz=480` (`bot-lite` `myUsage` parity, VBOT-7).

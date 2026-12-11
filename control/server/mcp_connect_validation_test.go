@@ -3,25 +3,18 @@ package server
 import (
 	"context"
 	"encoding/json"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestMCPConnectValidation_RejectsBlankAndInvalidHandshake(t *testing.T) {
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
 	authn := tenant.NewAuthenticator("vbot32-test-secret")
 	aliceTok, _ := authn.SignToken(tenant.Principal{
 		OrgID:   "org_acme",
@@ -29,7 +22,7 @@ func TestMCPConnectValidation_RejectsBlankAndInvalidHandshake(t *testing.T) {
 		ExpUnix: time.Now().Add(time.Hour).Unix(),
 	})
 
-	cp := NewAuthenticatedControlPlane(st, nil, nil, authn)
+	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(ecosystem.NewVault("vbot32-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)

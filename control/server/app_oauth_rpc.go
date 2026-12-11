@@ -5,59 +5,49 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/office"
 	"net/http"
 	"strings"
 
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/gitforge"
+	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/control/sso"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/policy"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
+// autoResolvePendingToolGate approves the user's pending toolName actions for
+// appSlug once the app got connected out of band.
 func (cp *ControlPlane) autoResolvePendingToolGate(ctx context.Context, caller tenant.Principal, toolName, appSlug string) {
-	if cp.Store == nil || cp.Engine == nil {
+	if cp.Agent == nil {
 		return
 	}
-	authCtx := tenant.WithPrincipal(ctx, caller)
-	sessions, err := cp.Store.ListSessions(authCtx, caller, 100)
+	acts, err := cp.Agent.Store().PendingActionsForUser(ctx, caller.OrgID, caller.UserID)
 	if err != nil {
 		return
 	}
-	for _, s := range sessions {
-		if s.TurnStatus != session.TurnAwaitingApproval {
-			continue
-		}
-		activeCP, cerr := cp.Store.ActiveCheckpoint(authCtx, s.SessionID)
-		if cerr != nil || activeCP == nil || activeCP.GatedCall.Name != toolName {
+	for _, a := range acts {
+		if a.ToolName != toolName {
 			continue
 		}
 		if appSlug != "" {
 			var p struct {
 				App string `json:"app"`
 			}
-			_ = json.Unmarshal(activeCP.GatedCall.Arguments, &p)
+			_ = json.Unmarshal(a.Arguments, &p)
 			if !strings.EqualFold(strings.TrimSpace(p.App), appSlug) {
 				continue
 			}
 		}
-		go func(gateID, sid string) {
-			_ = cp.Engine.RespondApproval(authCtx, protocol.ApprovalRespondParams{
-				ApprovalID: gateID,
-				SessionID:  sid,
-				Decision:   protocol.ApprovalAllowOnce,
-			})
-		}(activeCP.GateID, s.SessionID)
+		_ = cp.respondAction(ctx, caller, a.ActionID, agent.Decision{Allow: true, Via: "app_connect"})
 	}
 }
 
 func (cp *ControlPlane) prepareAppCatalogTool(
 	ctx context.Context,
 	caller tenant.Principal,
-	_ string,
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -183,13 +173,13 @@ func (cp *ControlPlane) executeAppCatalogTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (bool, string, bool, bool, bool, error) {
+) (bool, string, bool, bool, error) {
 	apps := cp.ensureAppStore()
 
 	switch toolName {
 	case office.ToolAppConnect:
 		if apps == nil {
-			return true, "", true, false, false, errors.New("app store unavailable")
+			return true, "", true, false, errors.New("app store unavailable")
 		}
 		var p struct {
 			App string `json:"app"`
@@ -197,24 +187,24 @@ func (cp *ControlPlane) executeAppCatalogTool(
 		_ = json.Unmarshal(rawArgs, &p)
 		cat, cerr := apps.GetCatalogApp(ctx, p.App)
 		if cerr != nil {
-			return true, "", true, false, false, cerr
+			return true, "", true, false, cerr
 		}
 		if cat.AuthType == "none" {
 			if _, err := apps.ConnectCatalogApp(ctx, caller, cat.Slug, "", ""); err != nil {
-				return true, "", true, false, false, err
+				return true, "", true, false, err
 			}
 		}
 		conns, _ := apps.ListConnections(ctx, caller)
 		for _, c := range conns {
 			if strings.EqualFold(c.Slug, cat.Slug) {
-				return true, fmt.Sprintf(`{"status":"connected","app":%q}。已连接「%s」，请继续调用 app_grant(app=%q) 申请授权。`, cat.Slug, cat.Title, cat.Slug), false, false, false, nil
+				return true, fmt.Sprintf(`{"status":"connected","app":%q}。已连接「%s」，请继续调用 app_grant(app=%q) 申请授权。`, cat.Slug, cat.Title, cat.Slug), false, false, nil
 			}
 		}
-		return true, `{"status":"cancelled"}`, false, false, false, nil
+		return true, `{"status":"cancelled"}`, false, false, nil
 
 	case office.ToolAppGrant:
 		if apps == nil {
-			return true, "", true, false, false, errors.New("app store unavailable")
+			return true, "", true, false, errors.New("app store unavailable")
 		}
 		var p struct {
 			App string `json:"app"`
@@ -229,16 +219,16 @@ func (cp *ControlPlane) executeAppCatalogTool(
 					ConnectionID: c.ConnectionID,
 					Enabled:      true,
 				}); err != nil {
-					return true, "", true, false, false, err
+					return true, "", true, false, err
 				}
-				return true, fmt.Sprintf("已获得外部应用「%s」的访问授权，下一轮起即可调用其工具。", c.Name), false, false, false, nil
+				return true, fmt.Sprintf("已获得外部应用「%s」的访问授权，下一轮起即可调用其工具。", c.Name), false, false, nil
 			}
 		}
-		return true, "", true, false, false, fmt.Errorf("未找到已连接应用 %q", p.App)
+		return true, "", true, false, fmt.Errorf("未找到已连接应用 %q", p.App)
 
 	case office.ToolAppRevoke:
 		if apps == nil {
-			return true, "", true, false, false, errors.New("app store unavailable")
+			return true, "", true, false, errors.New("app store unavailable")
 		}
 		var p struct {
 			App string `json:"app"`
@@ -253,14 +243,14 @@ func (cp *ControlPlane) executeAppCatalogTool(
 					ConnectionID: c.ConnectionID,
 					Enabled:      false,
 				})
-				return true, fmt.Sprintf("已取消对外部应用「%s」的访问授权。", c.Name), false, false, false, nil
+				return true, fmt.Sprintf("已取消对外部应用「%s」的访问授权。", c.Name), false, false, nil
 			}
 		}
-		return true, "该应用当前未授权给本 Bot。", false, false, false, nil
+		return true, "该应用当前未授权给本 Bot。", false, false, nil
 
 	case office.ToolPRResolveThread:
 		if apps == nil {
-			return true, "", true, false, false, errors.New("app store unavailable")
+			return true, "", true, false, errors.New("app store unavailable")
 		}
 		var p struct {
 			Repo         string `json:"repo"`
@@ -270,7 +260,7 @@ func (cp *ControlPlane) executeAppCatalogTool(
 			ConnectionID string `json:"connection_id"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		var msg string
 		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
@@ -279,11 +269,11 @@ func (cp *ControlPlane) executeAppCatalogTool(
 			return rerr
 		})
 		if err != nil {
-			return true, "", true, false, false, err
+			return true, "", true, false, err
 		}
-		return true, msg, false, false, false, nil
+		return true, msg, false, false, nil
 	}
-	return false, "", false, false, false, nil
+	return false, "", false, false, nil
 }
 
 func (cp *ControlPlane) serveMcpOAuthCallbackHTTP(w http.ResponseWriter, r *http.Request) {

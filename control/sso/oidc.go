@@ -19,7 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"hash"
 	"io"
 	"math/big"

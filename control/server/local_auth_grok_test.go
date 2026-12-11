@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -42,14 +41,8 @@ func mockHTTPResponse(status int, contentType, body string) *http.Response {
 
 func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 	ctx := context.Background()
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	defer st.Close()
-
 	authn := tenant.NewAuthenticator("test-jwt-secret-key-for-vbot9-local-auth-32b")
-	cp := NewAuthenticatedControlPlane(st, nil, nil, authn)
+	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.DefaultLocalOrg = "acme"
 	cp.SetVault(ecosystem.NewVault("test-vault-secret-for-vbot9"))
 
@@ -219,14 +212,8 @@ func TestLocalAuthAndAdminUsers_VBOT9(t *testing.T) {
 
 func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	ctx := context.Background()
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	defer st.Close()
-
 	authn := tenant.NewAuthenticator("test-jwt-secret-key-for-vbot8-cursor-grok-32b")
-	cp := NewAuthenticatedControlPlane(st, nil, nil, authn)
+	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.SetVault(ecosystem.NewVault("test-vault-secret-for-vbot8"))
 	apps := cp.ensureAppStore()
 
@@ -369,7 +356,7 @@ func TestCursorAuthAndGrokImport_VBOT8(t *testing.T) {
 	}
 
 	// Verify DB stores Vault-encrypted ciphertext, NEVER plaintext tokens!
-	db, _ := st.Database()
+	db := cp.DB
 	var dbAccCipher, dbRefCipher string
 	if err := db.QueryRow(`SELECT access_cipher, refresh_cipher FROM cursor_sessions WHERE org_id = ? AND user_id = ?`, alice.OrgID, alice.UserID).Scan(&dbAccCipher, &dbRefCipher); err != nil {
 		t.Fatalf("query cursor_sessions: %v", err)

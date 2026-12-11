@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/policy"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) importBotPackage(
@@ -72,23 +72,30 @@ func (cp *ControlPlane) importBotPackage(
 	}
 
 	var importedChatMsgs int
-	if includeChats && cp.Store != nil {
-		cleaned := bot.CleanSharedChats(pkg.Chats)
-		authCtx := tenant.WithPrincipal(ctx, caller)
-		for _, cs := range cleaned {
+	if includeChats && cp.Agent != nil {
+		st := cp.Agent.Store()
+		var transcript strings.Builder
+		for _, cs := range bot.CleanSharedChats(pkg.Chats) {
 			for _, m := range cs.Messages {
-				role := session.RoleUser
+				dir, who := "in", "用户"
 				if m.Role == "assistant" {
-					role = session.RoleAssistant
+					dir, who = "out", created.Name
 				}
-				if _, aerr := cp.Store.AppendEntry(authCtx, session.Entry{
-					SessionID: created.SessionID,
-					Role:      role,
-					Blocks:    []session.ContentBlock{{Type: "text", Text: m.Content}},
+				if _, aerr := st.AppendMessage(ctx, agent.ChatMessage{
+					SessionID: created.SessionID, Direction: dir, Peer: agent.SenderUser, Text: m.Content,
 				}); aerr == nil {
 					importedChatMsgs++
+					fmt.Fprintf(&transcript, "%s：%s\n", who, m.Content)
 				}
 			}
+		}
+		// The employee learns the imported conversation through its notes.
+		if importedChatMsgs > 0 {
+			notes := []rune("导入的历史对话：\n" + transcript.String())
+			if len(notes) > 4000 {
+				notes = append(notes[:4000], []rune("…")...)
+			}
+			_ = st.SaveNotes(ctx, created.SessionID, string(notes))
 		}
 	}
 
@@ -107,7 +114,6 @@ func (cp *ControlPlane) importBotPackage(
 func (cp *ControlPlane) prepareMarketShareTool(
 	ctx context.Context,
 	_ tenant.Principal,
-	turnID string,
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -117,9 +123,6 @@ func (cp *ControlPlane) prepareMarketShareTool(
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolCreateBot:
-		if delegs := cp.ensureDelegateStore(); delegs != nil && delegs.ChainForTurn(ctx, turnID).Depth > 0 {
-			return true, "", "", nil, errors.New("只能在与用户的直接对话中新建同事（委派或移交任务中禁止新建）")
-		}
 		var p struct {
 			Name         string `json:"name"`
 			Instructions string `json:"instructions"`
@@ -142,13 +145,13 @@ func (cp *ControlPlane) executeMarketShareTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (bool, string, bool, bool, bool, error) {
+) (bool, string, bool, bool, error) {
 	bots := cp.ensureBotStore()
 
 	switch toolName {
 	case office.ToolBotExport:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Memories       []string `json:"memories"`
@@ -158,18 +161,18 @@ func (cp *ControlPlane) executeMarketShareTool(
 		_ = json.Unmarshal(rawArgs, &p)
 		draft, derr := bots.CreateExportDraft(ctx, caller, prof.BotID, p.Memories, p.Skills, p.GettingStarted)
 		if derr != nil {
-			return true, "", true, false, false, derr
+			return true, "", true, false, derr
 		}
-		_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "export_ready", map[string]any{
+		cp.emitEvent(ctx, sessionID, turnID, "export_ready", map[string]any{
 			"draft_id":   draft.DraftID,
 			"bot_id":     prof.BotID,
 			"share_code": draft.ShareCode,
 		})
-		return true, fmt.Sprintf("已生成岗位导出草稿（Draft ID: %s），用户可在抽屉一键下载 JSON 或生成 XXXX-XXXX 分享码。", draft.DraftID), false, false, false, nil
+		return true, fmt.Sprintf("已生成岗位导出草稿（Draft ID: %s），用户可在抽屉一键下载 JSON 或生成 XXXX-XXXX 分享码。", draft.DraftID), false, false, nil
 
 	case office.ToolBotUpdateProfile:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Name         *string `json:"name"`
@@ -177,7 +180,7 @@ func (cp *ControlPlane) executeMarketShareTool(
 			Instructions *string `json:"instructions"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		updated, uerr := bots.UpdateBot(ctx, caller, bot.UpdateBotInput{
 			BotID:        prof.BotID,
@@ -186,17 +189,17 @@ func (cp *ControlPlane) executeMarketShareTool(
 			Instructions: p.Instructions,
 		})
 		if uerr != nil {
-			return true, "", true, false, false, uerr
+			return true, "", true, false, uerr
 		}
-		return true, fmt.Sprintf("已更新你的岗位资料（%s %s）。", updated.Avatar, updated.Name), false, false, false, nil
+		return true, fmt.Sprintf("已更新你的岗位资料（%s %s）。", updated.Avatar, updated.Name), false, false, nil
 
 	case office.ToolCreateBot:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		creator, gerr := bots.GetBot(ctx, caller, prof.BotID)
 		if gerr != nil {
-			return true, "", true, false, false, gerr
+			return true, "", true, false, gerr
 		}
 		var p struct {
 			Name           string   `json:"name"`
@@ -206,12 +209,12 @@ func (cp *ControlPlane) executeMarketShareTool(
 			ToolsAllowlist []string `json:"tools_allowlist"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		existing, _ := bots.ListBots(ctx, caller)
 		for _, b := range existing {
 			if strings.EqualFold(b.Name, strings.TrimSpace(p.Name)) {
-				return true, "", true, false, false, fmt.Errorf("花名册中已有同名同事「%s」，请换一个名字", strings.TrimSpace(p.Name))
+				return true, "", true, false, fmt.Errorf("花名册中已有同名同事「%s」，请换一个名字", strings.TrimSpace(p.Name))
 			}
 		}
 		avatar := strings.TrimSpace(p.Avatar)
@@ -253,16 +256,16 @@ func (cp *ControlPlane) executeMarketShareTool(
 			IsPrimary:      false,
 		})
 		if cerr != nil {
-			return true, "", true, false, false, cerr
+			return true, "", true, false, cerr
 		}
 		_, _, _ = cp.startBotOnboarding(ctx, caller, &created, true, false)
-		_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "bot_created", map[string]any{
+		cp.emitEvent(ctx, sessionID, turnID, "bot_created", map[string]any{
 			"bot_id": created.BotID,
 			"name":   created.Name,
 		})
-		return true, fmt.Sprintf("已新建专职同事「%s %s」（ID: %s），已出现在左侧同事花名册中。", created.Avatar, created.Name, created.BotID), false, false, false, nil
+		return true, fmt.Sprintf("已新建专职同事「%s %s」（ID: %s），已出现在左侧同事花名册中。", created.Avatar, created.Name, created.BotID), false, false, nil
 	}
-	return false, "", false, false, false, nil
+	return false, "", false, false, nil
 }
 
 func (cp *ControlPlane) handleMarketShareRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {

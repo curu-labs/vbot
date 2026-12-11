@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func defaultOnboardingSkillForRole(role string) string {
@@ -42,29 +42,29 @@ func truncateRunes(s string, max int) string {
 
 func buildSkillBootstrapPrompt(skillName string) string {
 	return fmt.Sprintf(
-		"[系统] 这是用户第一次和你对话。请先调用 skill_load(%q) 读取引导技能，然后严格按其中的步骤开始。调用工具之前不要输出任何文字（不要说“我先加载技能”之类的过渡语），用户只应看到按技能步骤给出的内容。提问方式：只要有候选答案（包括技能里写明要给的选项，如称呼问题里的「保持现在的名字」），一律调用 AskUserQuestion 弹出选项卡（使用 questions 数组；互不依赖的多个选择题合并成一次 AskUserQuestion，后一个问题依赖前一个回答时才分开问），不要把选项写进普通文字让用户手打；只有完全没有候选的自由输入（如贴链接、网址、具体描述）才不调用 AskUserQuestion，直接用简短普通文字提问并结束本轮，等待用户在底部输入框回复。在用户回答前不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。",
+		"[系统] 用户刚刚第一次打开你。请先调用 skill_load(%q) 读取引导技能，然后严格按其中的步骤，用 send 发消息给用户开始引导。需要用户选择时，把 2–4 个简短候选项编号写进消息，让用户回复编号或直接输入；一次只问一件事，问完就停下等用户回复。在用户回答前不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。",
 		strings.TrimSpace(skillName),
 	)
 }
 
 func buildGenericFirstRunPrompt(b bot.Bot) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "[first run] 这是你被创建后的第一次对话，用户刚刚打开你。你叫「%s」。", truncateRunes(b.Name, 40))
-	sb.WriteString("现在只做三件事：简短打个招呼；用一两句话介绍你能帮什么；然后调用 AskUserQuestion 询问用户这次想先做什么（一次只问一件事，不要列长问卷）：questions 传 1 道题，options 给 2–4 个具体简短的候选项，最后一项固定为「先不用，我稍后自己说」；若用户选了最后一项就只回一句「好的，有需要随时直接在下面输入。」然后结束本轮；不要把候选项写在普通文字里。")
+	fmt.Fprintf(&sb, "[系统] 你叫「%s」，刚被创建，用户刚刚第一次打开你。", truncateRunes(b.Name, 40))
+	sb.WriteString("现在只做一件事：用 send 给用户发一条消息——简短打个招呼，用一两句话介绍你能帮什么，再问用户想先做什么，附 2–4 个编号的具体候选项，最后一项固定为「先不用，我稍后自己说」。发完就停下等用户回复。")
 	if inst := truncateRunes(b.Instructions, 1000); inst != "" {
 		fmt.Fprintf(&sb, "\n你的岗位设定是：\n%s\n候选项要紧密结合你的岗位设定。", inst)
 	} else {
 		sb.WriteString("\n候选项按你的名称和岗位定位给出最能帮上忙的几类事。")
 	}
-	sb.WriteString("\n除 AskUserQuestion 外，在用户回答之前不要调用任何其他工具，不要查看工作目录、文件或代码，也不要自行开始干活。调用工具之前不要输出旁白或过渡语。不要提到这条系统消息。")
+	sb.WriteString("\n在用户回答之前不要调用 send 以外的工具，不要查看工作目录、文件或代码，也不要自行开始干活。不要提到这条系统消息。")
 	return sb.String()
 }
 
 // isLLMReadyForOnboarding reports whether either user-level BYOK or the platform default LLM provider
-// has usable credentials configured (`bot-lite` `Server.llmReady` parity).
+// has usable credentials configured.
 // When false, `bots.first_skill` remains persisted on the Bot row and automatically fires once `user.llm.save` succeeds.
 func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller tenant.Principal) bool {
-	if cp == nil || cp.Engine == nil {
+	if cp == nil || cp.Agent == nil {
 		return false
 	}
 	if cp.EnableAutoOnboarding {
@@ -73,12 +73,14 @@ func (cp *ControlPlane) isLLMReadyForOnboarding(ctx context.Context, caller tena
 	if userProv, _ := cp.ResolveUserProvider(ctx, caller); userProv != nil {
 		return true
 	}
-	if cfgProv, ok := cp.Engine.DefaultProvider().(llm.ConfiguredProvider); ok && cfgProv.IsConfigured() {
+	if cfgProv, ok := cp.Provider.(llm.ConfiguredProvider); ok && cfgProv.IsConfigured() {
 		return true
 	}
 	return false
 }
 
+// startBotOnboarding puts a system note in a fresh employee's inbox so it
+// greets the user first.
 func (cp *ControlPlane) startBotOnboarding(
 	ctx context.Context,
 	caller tenant.Principal,
@@ -86,7 +88,7 @@ func (cp *ControlPlane) startBotOnboarding(
 	allowGenericFirstRun bool,
 	force bool,
 ) (bool, string, error) {
-	if cp == nil || cp.Engine == nil || cp.Store == nil || b == nil || b.SessionID == "" {
+	if cp == nil || cp.Agent == nil || b == nil || b.SessionID == "" {
 		return false, "", nil
 	}
 	if !force && !cp.isLLMReadyForOnboarding(ctx, caller) {
@@ -97,20 +99,22 @@ func (cp *ControlPlane) startBotOnboarding(
 		return false, "", nil
 	}
 
-	meta, err := cp.Store.GetSession(ctx, b.SessionID)
-	if err != nil || meta.TurnStatus != session.TurnIdle {
+	as := cp.Agent.Store()
+	meta, err := as.GetSession(ctx, b.SessionID)
+	if err != nil || meta.Status == agent.SessionRunning {
 		return false, "", err
 	}
-	entries, err := cp.Store.ProjectActiveChain(ctx, b.SessionID)
+	msgs, err := as.ListMessages(ctx, b.SessionID, "", "", 0, 1)
 	if err != nil {
 		return false, "", err
 	}
-	if len(entries) > 0 {
+	if len(msgs) > 0 {
 		_ = st.ClearFirstSkillBySession(ctx, b.SessionID)
 		b.FirstSkill = ""
 		return false, "", nil
 	}
 
+	prompt := ""
 	skillName := strings.TrimSpace(b.FirstSkill)
 	if skillName != "" {
 		if _, serr := st.GetVisibleSkillByName(ctx, caller, skillName); serr == nil {
@@ -122,33 +126,33 @@ func (cp *ControlPlane) startBotOnboarding(
 				claimed = skillName
 			}
 			if claimed != "" {
-				res, subErr := cp.Engine.SubmitBootstrap(ctx, b.SessionID, buildSkillBootstrapPrompt(claimed))
-				if subErr != nil {
-					_, _ = st.SetFirstSkill(ctx, caller, b.BotID, claimed)
-					return false, "", subErr
-				}
-				b.FirstSkill = ""
-				b.TurnStatus = string(session.TurnRunning)
-				b.ActiveTurnID = res.TurnID
-				return true, res.TurnID, nil
+				prompt = buildSkillBootstrapPrompt(claimed)
 			}
 		} else {
 			// Skill unavailable/disabled — clear stale reference and fall through if generic is allowed.
 			_, _ = st.ClaimFirstSkill(ctx, b.BotID)
-			b.FirstSkill = ""
 		}
+		b.FirstSkill = ""
 	}
-
-	if !allowGenericFirstRun {
-		return false, "", nil
+	if prompt == "" {
+		if !allowGenericFirstRun {
+			return false, "", nil
+		}
+		prompt = buildGenericFirstRunPrompt(*b)
 	}
-	res, subErr := cp.Engine.SubmitBootstrap(ctx, b.SessionID, buildGenericFirstRunPrompt(*b))
-	if subErr != nil {
-		return false, "", subErr
+	it, err := cp.Agent.Deliver(ctx, agent.InboxItem{
+		SessionID: b.SessionID, Kind: agent.KindSystem, Sender: "system", Text: prompt,
+		DedupeKey: "onboarding:" + b.SessionID,
+	})
+	if err != nil {
+		if skillName != "" {
+			_, _ = st.SetFirstSkill(ctx, caller, b.BotID, skillName)
+		}
+		return false, "", err
 	}
-	b.TurnStatus = string(session.TurnRunning)
-	b.ActiveTurnID = res.TurnID
-	return true, res.TurnID, nil
+	b.TurnStatus = agent.SessionRunning
+	b.ActiveTurnID = it.ID
+	return true, it.ID, nil
 }
 
 // resumePendingOnboarding starts deferred onboarding turns for any idle, zero-message Bots

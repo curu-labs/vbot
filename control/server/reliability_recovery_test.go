@@ -4,112 +4,95 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/queue"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/gorilla/websocket"
 )
 
-func TestStartupCrashRecoveryDanglingToolRepairAndQueueDrain(t *testing.T) {
-	h := newM6Harness(t)
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
-	ctxAlice := tenant.WithPrincipal(context.Background(), alice)
-
-	// Create a Bot session and simulate a mid-tool process crash:
-	// - `sessions.turn_status == 'running'`
-	// - `active_leaf_id` points to a `RoleAssistant` entry with an unanswered `tool_use` block
-	// - a follow-up user prompt is stuck in `pending_messages`
-	bResp := callRPC(t, h.handler, h.aliceTok, "bot.create", map[string]any{"name": "Crash Recovery Bot"})
+func TestRestartRecoveryReclaimsDeadLoopAndLostBackgroundTask(t *testing.T) {
+	send := func(text string) llm.ToolCall {
+		args, _ := json.Marshal(map[string]string{"to": "user", "text": text})
+		return llm.ToolCall{ID: "c_send_" + fmt.Sprint(len(text)), Name: agent.ToolSend, Arguments: args}
+	}
+	prov := scriptedBotProvider{fn: func(req llm.StreamRequest) llm.StreamResult {
+		// React to the newest inbox entry; a tool result ends the run.
+		last := req.Messages[len(req.Messages)-1]
+		if len(last.Blocks) == 0 || last.Blocks[0].Type != "text" {
+			return llm.StreamResult{Text: "(done)"}
+		}
+		inbox := last.Blocks[0].Text
+		var calls []llm.ToolCall
+		if strings.Contains(inbox, "重启后继续汇报") {
+			calls = append(calls, send("已恢复，继续汇报。"))
+		}
+		if strings.Contains(inbox, "执行进程已丢失") {
+			calls = append(calls, send("后台任务结果未知，我检查后重试。"))
+		}
+		if len(calls) == 0 {
+			return llm.StreamResult{Text: "(done)"}
+		}
+		return llm.StreamResult{ToolCalls: calls}
+	}}
+	authn := tenant.NewAuthenticator("")
+	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
+	cp.HubDir = resolveTestHubDir(t)
+	tok := "org_acme:user_alice"
+	bResp := callRPC(t, cp.Handler(), tok, "bot.create", map[string]any{"name": "Crash Recovery Bot"})
+	if bResp.Error != nil {
+		t.Fatalf("bot.create: %+v", bResp.Error)
+	}
 	var crashBot bot.Bot
 	_ = json.Unmarshal(bResp.Result, &crashBot)
+	sid := crashBot.SessionID
 
-	started, err := h.store.TryStartTurn(ctxAlice, crashBot.SessionID, "turn_crashed_1")
-	if err != nil || !started {
-		t.Fatalf("TryStartTurn failed: started=%v err=%v", started, err)
+	// Simulate a process that died mid-run: its loop lease expired while the
+	// session still reads running, a long tool call was in the background, and a
+	// user message arrived that nobody picked up.
+	ctx := context.Background()
+	st := cp.Agent.Store()
+	if ok, err := st.TryAcquire(ctx, sid, "dead-pod", -1000); err != nil || !ok {
+		t.Fatalf("acquire as dead pod: ok=%v err=%v", ok, err)
 	}
-	_, _ = h.store.AppendEntry(ctxAlice, session.Entry{
-		SessionID: crashBot.SessionID,
-		TurnID:    "turn_crashed_1",
-		Role:      session.RoleUser,
-		Blocks:    []session.ContentBlock{{Type: "text", Text: "执行任务"}},
-	})
-	_, _ = h.store.AppendEntry(ctxAlice, session.Entry{
-		SessionID: crashBot.SessionID,
-		TurnID:    "turn_crashed_1",
-		Role:      session.RoleAssistant,
-		Blocks: []session.ContentBlock{{
-			Type:       "tool_use",
-			ToolCallID: "call_orphaned_1",
-			ToolName:   "Bash",
-			Input:      json.RawMessage(`{"command":"sleep 30"}`),
-		}},
-	})
-	if _, queued, qerr := h.store.QueueIfBusy(ctxAlice, crashBot.SessionID, queue.QueuedItem{
-		UUID:     "msg_queued_after_crash",
-		Prompt:   "重启后继续汇报",
-		Priority: protocol.PriorityNext,
-	}); qerr != nil || !queued {
-		t.Fatalf("expected message to queue behind crashed running turn, queued=%v err=%v", queued, qerr)
+	if err := st.SetStatus(ctx, sid, agent.SessionRunning, "run_crashed_1"); err != nil {
+		t.Fatal(err)
+	}
+	lost, err := st.CreateTask(ctx, agent.Task{SessionID: sid, Kind: "tool", Title: "sleep 30", TimeoutMs: 60_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Enqueue(ctx, agent.InboxItem{SessionID: sid, Kind: agent.KindMessage, Sender: agent.SenderUser, Text: "重启后继续汇报"}); err != nil {
+		t.Fatal(err)
 	}
 
-	h.provider.push(llm.StreamResult{Text: "已从崩溃恢复并处理排队消息"})
+	// The next scheduler tick on a live process takes over the dead loop and
+	// reaps the background call whose process is gone.
+	cp.TickScheduler(ctx, time.Now().Add(time.Hour))
+	waitFor(t, "recovered replies", func() bool { return len(sentToUser(t, cp, sid)) == 2 })
+	waitSessionIdle(t, cp, sid)
 
-	// Run startup recovery -> must reap `turn_crashed_1`, synthesize missing `tool_result` for `call_orphaned_1`,
-	// and automatically drain `msg_queued_after_crash`!
-	reaped := h.cp.RecoverOrphanedState(context.Background(), time.Now(), true)
-	if reaped != 1 {
-		t.Fatalf("expected 1 orphaned running turn reaped on startup, got %d", reaped)
+	tasks, _ := st.ListTasks(ctx, sid, 10)
+	if len(tasks) != 1 || tasks[0].Handle != lost.Handle || tasks[0].Status != "unknown" {
+		t.Fatalf("expected the lost background task to be marked unknown, got %+v", tasks)
 	}
-
-	_, entries := waitForSessionIdleOrGateAfter(t, h, crashBot.SessionID, 5)
-	var sawSyntheticToolResult, sawDrainedReply bool
-	for _, e := range entries {
-		for _, b := range e.Blocks {
-			if b.Type == "tool_result" && b.ToolCallID == "call_orphaned_1" && b.IsError {
-				sawSyntheticToolResult = true
-			}
-			if b.Type == "text" && strings.Contains(b.Text, "已从崩溃恢复并处理排队消息") {
-				sawDrainedReply = true
-			}
-		}
-	}
-	if !sawSyntheticToolResult || !sawDrainedReply {
-		t.Fatalf("expected synthetic tool_result (%v) and drained queued turn reply (%v), entries=%+v", sawSyntheticToolResult, sawDrainedReply, entries)
-	}
-
-	// Also verify `llm.SanitizeEntriesForModel` repairs any legacy dangling `tool_use` slices
-	sanitized := llm.SanitizeEntriesForModel([]session.Entry{
-		{
-			Role: session.RoleAssistant,
-			Blocks: []session.ContentBlock{{
-				Type:       "tool_use",
-				ToolCallID: "legacy_call_1",
-				ToolName:   "Read",
-			}},
-		},
-		{
-			Role:   session.RoleUser,
-			Blocks: []session.ContentBlock{{Type: "text", Text: "next question"}},
-		},
-	})
-	if len(sanitized) != 2 || len(sanitized[1].Blocks) != 2 || sanitized[1].Blocks[0].Type != "tool_result" || sanitized[1].Blocks[0].ToolCallID != "legacy_call_1" {
-		t.Fatalf("expected SanitizeEntriesForModel to prepend synthetic tool_result, got %+v", sanitized)
+	sess, _ := st.GetSession(ctx, sid)
+	if sess.Status != agent.SessionIdle {
+		t.Fatalf("expected the session to settle idle after recovery, got %q", sess.Status)
 	}
 }
 
 func TestBotUpdateRebindsSessionRunnerAndSecurityGuards(t *testing.T) {
 	h := newM6Harness(t)
-	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice"}
-	ctxAlice := tenant.WithPrincipal(context.Background(), alice)
 
 	// Connect two real WebSocket mock runners (`runner-cloud` and `runner-desktop`)
 	dialRunner := func(runnerID string, mode protocol.RunnerMode) func() {
@@ -161,7 +144,7 @@ func TestBotUpdateRebindsSessionRunnerAndSecurityGuards(t *testing.T) {
 	if updResp.Error != nil {
 		t.Fatalf("bot.update failed: %+v", updResp.Error)
 	}
-	meta, err := h.store.GetSession(ctxAlice, swBot.SessionID)
+	meta, err := h.cp.Agent.Store().GetSession(context.Background(), swBot.SessionID)
 	if err != nil || meta.RunnerID != "runner-desktop" {
 		t.Fatalf("expected sessions.runner_id to update to runner-desktop, got %q (err=%v)", meta.RunnerID, err)
 	}

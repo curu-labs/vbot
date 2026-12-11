@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 const (
@@ -32,12 +32,10 @@ var (
 // Strictly enforces `(OrgID, UserID)` session ownership: attempting to export another user's session returns `ErrSessionExportNotFound` (HTTP 404).
 func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller tenant.Principal, sessionID string, now time.Time) (string, string, error) {
 	sid := strings.TrimSpace(sessionID)
-	if sid == "" || cp.Store == nil {
+	if sid == "" || cp.Agent == nil {
 		return "", "", ErrSessionExportNotFound
 	}
-	authCtx := tenant.WithPrincipal(ctx, caller)
-	meta, err := cp.Store.GetSession(authCtx, sid)
-	if err != nil || meta.OrgID != caller.OrgID || meta.UserID != caller.UserID {
+	if _, err := cp.authorizedSession(ctx, caller, sid); err != nil {
 		return "", "", ErrSessionExportNotFound
 	}
 
@@ -47,101 +45,20 @@ func (cp *ControlPlane) BuildSessionMarkdownExport(ctx context.Context, caller t
 			botName = strings.TrimSpace(b.Name)
 		}
 	}
-
-	entries, err := cp.Store.ProjectActiveChain(authCtx, sid)
+	msgs, err := cp.Agent.Store().ListMessages(ctx, sid, agent.SenderUser, "", 0, 5000)
 	if err != nil {
 		return "", "", err
-	}
-
-	type toolResultRecord struct {
-		content string
-		isError bool
-		found   bool
-	}
-	resultsByCallID := make(map[string]toolResultRecord)
-	for _, ent := range entries {
-		for _, blk := range ent.Blocks {
-			if blk.Type == "tool_result" && blk.ToolCallID != "" {
-				out := blk.Content
-				if out == "" {
-					out = blk.Text
-				}
-				resultsByCallID[blk.ToolCallID] = toolResultRecord{
-					content: out,
-					isError: blk.IsError,
-					found:   true,
-				}
-			}
-		}
 	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# 与 %s 的聊天记录\n\n", botName)
 	fmt.Fprintf(&sb, "- 会话 ID：`%s`\n- 导出时间：%s\n\n---\n\n", sid, now.In(exportTZ).Format("2006-01-02 15:04:05"))
-
-	for _, ent := range entries {
-		if ent.Subtype == "bootstrap" {
-			continue
+	for _, m := range msgs {
+		who := "用户"
+		if m.Direction == "out" {
+			who = botName
 		}
-		if ent.Subtype == "compact_boundary" {
-			var sumParts []string
-			for _, blk := range ent.Blocks {
-				if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-					sumParts = append(sumParts, strings.TrimSpace(blk.Text))
-				}
-			}
-			if len(sumParts) > 0 {
-				fmt.Fprintf(&sb, "## 早前对话摘要\n\n%s\n\n", strings.Join(sumParts, "\n\n"))
-			}
-			continue
-		}
-
-		switch ent.Role {
-		case session.RoleUser:
-			var textParts []string
-			for _, blk := range ent.Blocks {
-				if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-					textParts = append(textParts, strings.TrimSpace(blk.Text))
-				}
-			}
-			// Pure tool_result carrier rows are rendered alongside their tool_use blocks below.
-			if len(textParts) == 0 {
-				continue
-			}
-			fmt.Fprintf(&sb, "## 用户\n\n%s\n\n", strings.Join(textParts, "\n\n"))
-
-		case session.RoleAssistant:
-			var textParts []string
-			for _, blk := range ent.Blocks {
-				if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-					textParts = append(textParts, strings.TrimSpace(blk.Text))
-				}
-			}
-			if len(textParts) > 0 {
-				fmt.Fprintf(&sb, "## %s\n\n%s\n\n", botName, strings.Join(textParts, "\n\n"))
-			}
-			for _, blk := range ent.Blocks {
-				if blk.Type != "tool_use" {
-					continue
-				}
-				res := resultsByCallID[blk.ToolCallID]
-				statusLabel := "已完成"
-				if !res.found {
-					statusLabel = "未返回结果"
-				} else if res.isError {
-					statusLabel = "失败"
-				}
-				fmt.Fprintf(&sb, "<details><summary>🔧 工具 <code>%s</code>（%s）</summary>\n\n", blk.ToolName, statusLabel)
-				argsStr := strings.TrimSpace(string(blk.Input))
-				if argsStr != "" && argsStr != "{}" && argsStr != "null" {
-					fmt.Fprintf(&sb, "参数：\n\n```json\n%s\n```\n\n", prettyExportJSON(clipExportRunes(argsStr, exportArgsMaxRunes)))
-				}
-				if out := strings.TrimSpace(res.content); out != "" {
-					fmt.Fprintf(&sb, "结果：\n\n```\n%s\n```\n\n", escapeExportFence(clipExportRunes(out, exportToolMaxRunes)))
-				}
-				sb.WriteString("</details>\n\n")
-			}
-		}
+		fmt.Fprintf(&sb, "## %s · %s\n\n%s\n\n", who, time.UnixMilli(m.CreatedAtMs).In(exportTZ).Format("01-02 15:04"), strings.TrimSpace(m.Text))
 	}
 
 	filename := fmt.Sprintf("%s-%s.md", safeExportFileName(botName), now.In(exportTZ).Format("20060102-1504"))
@@ -191,19 +108,18 @@ func (cp *ControlPlane) serveSessionExportHTTP(w http.ResponseWriter, r *http.Re
 // stripping hidden bootstrap triggers and redacting the user's BYOK LLM key and high-entropy tokens.
 func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tenant.Principal, botID string, selectedIDs []string) ([]bot.BotSharedChatSession, error) {
 	bots := cp.ensureBotStore()
-	if bots == nil || cp.Store == nil {
+	if bots == nil || cp.Agent == nil {
 		return nil, bot.ErrBotNotFound
 	}
 	b, err := bots.GetBot(ctx, caller, botID)
 	if err != nil {
 		return nil, err
 	}
-	authCtx := tenant.WithPrincipal(ctx, caller)
-	meta, err := cp.Store.GetSession(authCtx, b.SessionID)
-	if err != nil || meta.OrgID != caller.OrgID || meta.UserID != caller.UserID {
+	meta, err := cp.authorizedSession(ctx, caller, b.SessionID)
+	if err != nil {
 		return []bot.BotSharedChatSession{}, nil
 	}
-	entries, err := cp.Store.ProjectActiveChain(authCtx, b.SessionID)
+	chat, err := cp.Agent.Store().ListMessages(ctx, b.SessionID, agent.SenderUser, "", 0, 5000)
 	if err != nil {
 		return nil, err
 	}
@@ -233,30 +149,19 @@ func (cp *ControlPlane) collectRedactedBotChats(ctx context.Context, caller tena
 	}
 
 	var msgs []bot.BotSharedChatMsg
-	for _, ent := range entries {
-		if ent.Subtype == "bootstrap" || ent.Subtype == "compact_boundary" {
+	for _, m := range chat {
+		if filterSet != nil && !filterSet[m.ID] {
 			continue
 		}
-		if ent.Role != session.RoleUser && ent.Role != session.RoleAssistant {
+		text := strings.TrimSpace(m.Text)
+		if text == "" {
 			continue
 		}
-		if filterSet != nil && !filterSet[ent.ID] {
-			continue
+		role := "user"
+		if m.Direction == "out" {
+			role = "assistant"
 		}
-		var parts []string
-		for _, blk := range ent.Blocks {
-			if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
-				parts = append(parts, strings.TrimSpace(blk.Text))
-			}
-		}
-		if len(parts) == 0 {
-			continue
-		}
-		msgs = append(msgs, bot.BotSharedChatMsg{
-			ID:      ent.ID,
-			Role:    string(ent.Role),
-			Content: redactText(strings.Join(parts, "\n\n")),
-		})
+		msgs = append(msgs, bot.BotSharedChatMsg{ID: m.ID, Role: role, Content: redactText(text)})
 	}
 	if len(msgs) == 0 {
 		return []bot.BotSharedChatSession{}, nil

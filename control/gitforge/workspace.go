@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
 	"github.com/google/uuid"
 )
 
 type RunnerToolExecutor interface {
-	ExecuteTool(ctx context.Context, runnerID string, params protocol.ToolExecuteParams, onStream runner.StreamCallback) (protocol.ToolExecuteResult, error)
+	ExecuteTool(ctx context.Context, runnerID string, params protocol.ToolExecuteParams, onStream func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error)
 }
 
 type WorkspaceChangeSummary struct {

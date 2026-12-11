@@ -6,23 +6,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 type zeroSecretRunnerMock struct {
@@ -35,7 +32,7 @@ func (m *zeroSecretRunnerMock) WorkspaceSnapshot(_ context.Context, _ string, _ 
 	return protocol.WorkspaceSnapshotResult{WorkspaceRoot: "/workspace"}, nil
 }
 
-func (m *zeroSecretRunnerMock) ExecuteTool(_ context.Context, _ string, p protocol.ToolExecuteParams, _ runner.StreamCallback) (protocol.ToolExecuteResult, error) {
+func (m *zeroSecretRunnerMock) ExecuteTool(_ context.Context, _ string, p protocol.ToolExecuteParams, _ func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
 	m.mu.Lock()
 	m.calls = append(m.calls, p.ToolName)
 	m.rawInput = append(m.rawInput, string(p.Arguments))
@@ -202,47 +199,34 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		t.Fatalf("expected SSRF protection to block loopback when allowPrivate=false")
 	}
 
-	// 4. Spin up ControlPlane with real SQLite + Vault + SWE Bot
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	defer st.Close()
-
+	// 4. Spin up the control plane with a SWE employee, the vault and a mock computer.
 	runnerMock := &zeroSecretRunnerMock{}
-	var step atomic.Int32
-	prov := scriptedBotProvider{fn: func(_ llm.StreamRequest) llm.StreamResult {
-		switch step.Add(1) {
-		case 1:
-			// Step 1: Call read-only MCP tool (`list_tickets`) + `pr_fetch` -> both allowed immediately!
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{ID: "c_mcp_ro", Name: "mcp__tracker__list_tickets", Arguments: json.RawMessage(`{}`)},
-					{ID: "c_pr_ro", Name: "pr_fetch", Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":7}`)},
-				},
-				StopReason: "tool_use",
-			}
-		case 2:
-			// Step 2: Call `swe_propose_pr` -> suspends into Pending Inbox with Diff + Sensitive File warning!
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
-					{
-						ID:        "c_swe_pr",
-						Name:      "swe_propose_pr",
-						Arguments: json.RawMessage(`{"repo":"acme/vbot","branch_name":"auth-fix","title":"Draft title","body":"Initial PR body"}`),
-					},
-				},
-				StopReason: "tool_use",
-			}
-		default:
-			return llm.StreamResult{Text: "PR #42 created cleanly!", StopReason: "end_turn"}
-		}
-	}}
+	var approvedResult atomic.Value
+	prov := llm.NewScriptedProvider(
+		// Read-only MCP tool + pr_fetch run at once.
+		toolCallStep(
+			llm.ToolCall{ID: "c_mcp_ro", Name: "mcp__tracker__list_tickets", Arguments: json.RawMessage(`{}`)},
+			llm.ToolCall{ID: "c_pr_ro", Name: "pr_fetch", Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":7}`)},
+		),
+		// swe_propose_pr always asks: a pending approval with frozen args.
+		toolCallStep(llm.ToolCall{
+			ID:        "c_swe_pr",
+			Name:      "swe_propose_pr",
+			Arguments: json.RawMessage(`{"repo":"acme/vbot","branch_name":"auth-fix","title":"Draft title","body":"Initial PR body"}`),
+		}),
+		sendStep("已提交 PR 审批，等你确认 Diff。"),
+		sleepStep(),
+		// Woken by the approval result.
+		func(req llm.StreamRequest) (llm.StreamResult, error) {
+			approvedResult.Store(m3LastUserText(req))
+			return sendStep("PR #42 已创建。")(req)
+		},
+		sleepStep(),
+	)
 
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	engine := office.MustNewEngine(st, runnerMock, prov, loop.Config{})
-	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
+	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("unit-test-master-secret-2026"))
 	cp.AllowPrivateEndpoints = true // allow local httptest servers
 	cp.RunnerExec = runnerMock
@@ -313,16 +297,17 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		t.Fatalf("unexpected discovered MCP tools: %+v", toolsWrap.Tools)
 	}
 
-	// 6. Create SWE Bot bound to runner & grant both connections
-	rawBot := rpcCall("bot.create", map[string]any{
-		"template_id": "swe-engineer",
-		"runner_id":   "vm-swe-1",
-	})
+	// 6. Create SWE Bot on its cloud computer & grant both connections
+	rawBot := rpcCall("bot.create", map[string]any{"template_id": "swe-engineer"})
 	var sweBot bot.Bot
 	_ = json.Unmarshal(rawBot, &sweBot)
-	// Manually set runner_id on session since no sandbox pool is attached in this unit test
-	db, _ := st.Database()
-	_, _ = db.Exec(`UPDATE sessions SET runner_id = 'vm-swe-1' WHERE session_id = ?`, sweBot.SessionID)
+	if sweBot.Role != "swe" {
+		t.Fatalf("expected swe-engineer template, got %+v", sweBot)
+	}
+	// No sandbox pool in this unit test: bind the session to the mock computer directly.
+	if err := cp.Agent.Store().SetRunner(context.Background(), sweBot.SessionID, "vm-swe-1"); err != nil {
+		t.Fatal(err)
+	}
 
 	rpcCall("bot.grants.save", map[string]any{
 		"bot_id":        sweBot.BotID,
@@ -335,28 +320,38 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		"enabled":       true,
 	})
 
-	// 7. Submit turn -> runs `mcp__tracker__list_tickets` + `pr_fetch`, then suspends on `swe_propose_pr`!
+	// 7. User message -> runs `mcp__tracker__list_tickets` + `pr_fetch`, then `swe_propose_pr` becomes a pending approval.
 	rpcCall("turn.submit", map[string]any{
 		"session_id": sweBot.SessionID,
 		"prompt":     "Check PR #7 and open fix PR",
 	})
+	waitFor(t, "first run to sleep", func() bool { return len(sentToUser(t, cp, sweBot.SessionID)) == 1 })
+	waitSessionIdle(t, cp, sweBot.SessionID)
 
 	var inbox []PendingInboxItem
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
+	{
 		res := rpcCall("pending.list", map[string]any{})
 		var wrap struct {
 			Items []PendingInboxItem `json:"items"`
 		}
 		_ = json.Unmarshal(res, &wrap)
-		if len(wrap.Items) > 0 {
-			inbox = wrap.Items
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+		inbox = wrap.Items
 	}
 	if len(inbox) != 1 || inbox[0].ToolName != "swe_propose_pr" {
 		t.Fatalf("expected swe_propose_pr in Pending Inbox, got %+v", inbox)
+	}
+	if inbox[0].GateKind != agent.ActionApproval || inbox[0].BotID != sweBot.BotID {
+		t.Fatalf("expected an approval action of the SWE bot, got %+v", inbox[0])
+	}
+	if sess, _ := cp.Agent.Store().GetSession(context.Background(), sweBot.SessionID); sess.Status != agent.SessionWaiting {
+		t.Fatalf("expected session awaiting_action while the approval is pending, got %q", sess.Status)
+	}
+	if createdPRTitle.Load() != nil {
+		t.Fatalf("swe_propose_pr must not run before approval")
+	}
+	// The MCP read-only tool and pr_fetch ran without asking.
+	if len(prov.Reqs) < 2 || !strings.Contains(m3ToolResults(prov.Reqs[1]), "TICKET-101: Open") || !strings.Contains(m3ToolResults(prov.Reqs[1]), "Fix token refresh race") {
+		t.Fatalf("expected MCP list_tickets and pr_fetch results in the next model call")
 	}
 	if !strings.Contains(string(inbox[0].OutboundRequest), ".github/workflows/ci.yml") {
 		t.Fatalf("expected sensitive workflow path warning in outbound_request, got %s", string(inbox[0].OutboundRequest))
@@ -375,13 +370,7 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		},
 	})
 
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if createdPRTitle.Load() != nil {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitFor(t, "approved PR to be created", func() bool { return createdPRTitle.Load() != nil })
 
 	if gotRef, _ := createdRef.Load().(string); gotRef != "refs/heads/swe/verified-auth-fix" {
 		t.Fatalf("expected branch refs/heads/swe/verified-auth-fix, got %q", gotRef)
@@ -393,6 +382,16 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 		t.Fatalf("expected GitHub server to receive decrypted PAT from ControlPlane, got %q", gotAuth)
 	}
 
+	// The outcome reaches the employee as an action_result and it reports back.
+	waitFor(t, "report after approval", func() bool { return len(sentToUser(t, cp, sweBot.SessionID)) == 2 })
+	waitSessionIdle(t, cp, sweBot.SessionID)
+	if got, _ := approvedResult.Load().(string); !strings.Contains(got, "系统已执行") || !strings.Contains(got, "pull/42") {
+		t.Fatalf("expected approval result with PR URL in the employee's inbox, got %q", got)
+	}
+	if acts, _ := cp.Agent.Store().PendingActions(context.Background(), sweBot.SessionID); len(acts) != 0 {
+		t.Fatalf("expected no pending actions after approval, got %+v", acts)
+	}
+
 	// 9. CRITICAL SECURITY INVARIANT: Verify ZERO bytes of `secretPAT` ever entered Runner arguments!
 	runnerMock.mu.Lock()
 	allRunnerInputs := strings.Join(runnerMock.rawInput, "\n")
@@ -400,4 +399,34 @@ func TestM3_SSRFGuard_VaultEncryption_StreamableMCP_AndZeroSecretSWEPR(t *testin
 	if strings.Contains(allRunnerInputs, secretPAT) {
 		t.Fatalf("SECURITY VIOLATION: GitHub PAT leaked into Runner tool arguments!")
 	}
+}
+
+// m3LastUserText is the text of the last user-role message of a model call.
+func m3LastUserText(req llm.StreamRequest) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role != llm.RoleUser {
+			continue
+		}
+		var b strings.Builder
+		for _, blk := range req.Messages[i].Blocks {
+			b.WriteString(blk.Text)
+			b.WriteString(blk.Content)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// m3ToolResults concatenates every tool result the model sees in a call.
+func m3ToolResults(req llm.StreamRequest) string {
+	var b strings.Builder
+	for _, m := range req.Messages {
+		for _, blk := range m.Blocks {
+			if blk.Type == "tool_result" {
+				b.WriteString(blk.Content)
+				b.WriteString("\n")
+			}
+		}
+	}
+	return b.String()
 }

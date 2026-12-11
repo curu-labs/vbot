@@ -14,25 +14,20 @@ import (
 	"sync"
 	"time"
 
-	coreeco "github.com/curu-labs/agent-core/ecosystem"
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/profiles/coding"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/scenario"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/channel"
-	"github.com/curu-labs/vbot-controld/control/delegate"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/gitforge"
-	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/control/sso"
 	"github.com/curu-labs/vbot-controld/control/takeover"
 	"github.com/curu-labs/vbot-controld/control/vcodercloud"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/internal/websearch"
+	"github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/gorilla/websocket"
 )
 
@@ -45,14 +40,15 @@ const (
 // ControlPlane exposes `/ws/runner`, `/ws/client`, `/rpc`, `/internal/runner-rpc`, `/auth/*`, `/healthz`,
 // dynamic Cloud Sandbox VM provisioning, and optional static Web Bot SPA hosting (`WebDistDir`).
 type ControlPlane struct {
-	Store                 session.Store
-	DB                    *sql.DB
-	IsPostgres            bool
-	Runners               *runner.Hub
-	Engine                *loop.Engine
+	// Agent runs every employee (docs/design/digital-employee.md).
+	Agent      *agent.Runtime
+	DB         *sql.DB
+	IsPostgres bool
+	Runners    *runner.Hub
+	// Provider is the platform model provider for users without their own.
+	Provider              llm.Provider
 	Authn                 *tenant.Authenticator
-	WebSearch             *coreeco.WebSearchManager
-	MCP                   coding.MCPSource
+	WebSearch             *websearch.Search
 	Catalog               *llm.ModelCatalog
 	DefaultModel          string
 	OIDC                  *sso.OIDCProvider
@@ -61,7 +57,6 @@ type ControlPlane struct {
 	Bots                  *bot.SQLStore
 	Apps                  *ecosystem.AppStore
 	Forge                 *gitforge.Client
-	Delegates             *delegate.Store
 	Feishu                *channel.FeishuBridge
 	Takeovers             *takeover.Coordinator
 	VCoderCloud           *vcodercloud.Client
@@ -99,19 +94,20 @@ type ControlPlane struct {
 	upgrader              websocket.Upgrader
 }
 
-func NewControlPlane(store session.Store, runners *runner.Hub, engine *loop.Engine) *ControlPlane {
-	return NewAuthenticatedControlPlane(store, runners, engine, tenant.NewAuthenticator(""))
+func NewControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider) *ControlPlane {
+	return NewAuthenticatedControlPlane(rt, runners, provider, tenant.NewAuthenticator(""))
 }
 
-func NewAuthenticatedControlPlane(store session.Store, runners *runner.Hub, engine *loop.Engine, authn *tenant.Authenticator) *ControlPlane {
+// NewAuthenticatedControlPlane wires the control plane as the runtime's host.
+func NewAuthenticatedControlPlane(rt *agent.Runtime, runners *runner.Hub, provider llm.Provider, authn *tenant.Authenticator) *ControlPlane {
 	if authn == nil {
 		authn = tenant.NewAuthenticator("")
 	}
 	cat, defModel := LoadPlatformCatalogFromEnv(os.Getenv)
 	cp := &ControlPlane{
-		Store:        store,
+		Agent:        rt,
 		Runners:      runners,
-		Engine:       engine,
+		Provider:     provider,
 		Authn:        authn,
 		Catalog:      cat,
 		DefaultModel: defModel,
@@ -119,42 +115,12 @@ func NewAuthenticatedControlPlane(store session.Store, runners *runner.Hub, engi
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
-	if engine != nil {
-		_ = engine.SetProfiles(cp.ProfileResolver())
+	if rt != nil {
+		rt.SetHost(cp)
+		cp.DB, cp.IsPostgres = rt.Store().DB()
 	}
 	_ = cp.ensureBotStore()
 	return cp
-}
-
-// ProfileResolver builds VBot's scenario.ProfileResolver across office colleagues,
-// SWE colleagues, and standalone coding sessions.
-func (cp *ControlPlane) ProfileResolver() scenario.ProfileResolver {
-	return office.Resolver(cp, office.Options{
-		MCP: cp.MCP,
-		WebSearch: func() *scenario.Tool {
-			if cp.WebSearch == nil {
-				return nil
-			}
-			return cp.WebSearch.Tool(time.Now())
-		},
-		RunnerSandboxed: func(ctx context.Context, runnerID string) (bool, bool) {
-			if cp.Runners == nil {
-				return false, false
-			}
-			info, ok := cp.Runners.RunnerInfo(ctx, runnerID)
-			return info.Sandboxed, ok
-		},
-		PermissionMode: func(ctx context.Context, sessionID string) protocol.PermissionMode {
-			if cp.Store == nil {
-				return protocol.PermissionModeDefault
-			}
-			meta, err := cp.Store.GetSession(ctx, sessionID)
-			if err != nil {
-				return protocol.PermissionModeDefault
-			}
-			return meta.PermissionMode
-		},
-	})
 }
 
 // SetVault seals the pre-derived AES-256-GCM credential vault onto the ControlPlane
@@ -286,9 +252,8 @@ func (cp *ControlPlane) authenticateRequest(r *http.Request) (tenant.Principal, 
 	return prin, nil
 }
 
-// AttachSQLDB binds the vbot-controld-owned *sql.DB directly onto ControlPlane
-// so business subsystems (bots, apps, delegates, feishu, sandboxes, OIDC) never
-// depend on session.Store exposing a raw SQL connection.
+// AttachSQLDB binds the database shared by the business stores (bots, apps,
+// feishu, sandboxes, OIDC).
 func (cp *ControlPlane) AttachSQLDB(db *sql.DB, isPostgres bool) {
 	cp.DB = db
 	cp.IsPostgres = isPostgres
@@ -299,14 +264,9 @@ func (cp *ControlPlane) sqlDatabase() (*sql.DB, bool, bool) {
 	if cp.DB != nil {
 		return cp.DB, cp.IsPostgres, true
 	}
-	if cp.Store == nil {
-		return nil, false, false
-	}
-	if dbProvider, ok := cp.Store.(interface{ Database() (*sql.DB, bool) }); ok {
-		db, pg := dbProvider.Database()
-		if db != nil {
-			return db, pg, true
-		}
+	if cp.Agent != nil {
+		db, pg := cp.Agent.Store().DB()
+		return db, pg, db != nil
 	}
 	return nil, false, false
 }
@@ -571,21 +531,22 @@ func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
 				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid session.subscribe"}
 			}
-			if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
+			if _, err := cp.authorizedSession(ctx, caller, p.SessionID); err != nil {
 				return nil, mapDomainError(err)
 			}
+			events := cp.Agent.Store()
 
 			// JS callers use MAX_SAFE_INTEGER to request live-only mode. Capture
 			// a real stream cursor before subscribing, then replay the gap below.
 			afterSeq := p.AfterSeq
 			if afterSeq == 9007199254740991 {
-				tail, tailErr := cp.Store.LatestEventSeq(ctx, p.SessionID)
+				tail, tailErr := events.LatestEventSeq(ctx, p.SessionID)
 				if tailErr != nil {
 					return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: tailErr.Error()}
 				}
 				afterSeq = tail
 			}
-			liveCh, unsub := cp.Store.SubscribeEvents(p.SessionID)
+			liveCh, unsub := events.SubscribeEvents(p.SessionID)
 			forwardCtx, cancelForward := context.WithCancel(context.Background())
 			stopSub := func() {
 				cancelForward()
@@ -604,7 +565,7 @@ func (cp *ControlPlane) serveClientWS(w http.ResponseWriter, r *http.Request) {
 				prevStop()
 			}
 
-			history, err := cp.Store.ListEventsSince(ctx, p.SessionID, afterSeq)
+			history, err := events.ListEventsSince(ctx, p.SessionID, afterSeq)
 			if err != nil {
 				subsMu.Lock()
 				delete(activeSubs, p.SessionID)
@@ -710,7 +671,6 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		cp.handleMemoryGovRPC,
 		cp.handleBotRPC,
 		cp.handleEcosystemRPC,
-		cp.handleDelegationRPC,
 		cp.handleTakeoverRPC,
 		cp.handleFeishuRPC,
 		cp.handleSkillsRPC,
@@ -784,211 +744,10 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 		}
 		return map[string]any{"released": true}, nil
 
-	case "session.create":
-		var p protocol.SessionCreateParams
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: err.Error()}
-		}
-		if p.RunnerID == "auto:vm" {
-			if cp.Sandboxes == nil {
-				return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "auto:vm requested but sandbox pool is disabled"}
-			}
-			inst, err := cp.Sandboxes.Provision(ctx, caller, sandboxprovider.ProvisionRequest{})
-			if err != nil {
-				return nil, mapDomainError(err)
-			}
-			p.RunnerID = inst.SandboxID
-		}
-		if err := cp.authorizeRunner(ctx, caller, p.RunnerID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		model, rpcErr := cp.platformModel(ctx, caller, p.Model)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		p.Model = model
-		meta, err := cp.Store.CreateSession(ctx, session.SessionMeta{
-			OrgID:          caller.OrgID,
-			UserID:         caller.UserID,
-			RunnerID:       p.RunnerID,
-			Model:          p.Model,
-			PermissionMode: p.PermissionMode,
-			SystemPrompt:   p.SystemPrompt,
-		})
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		return protocol.SessionCreateResult{SessionID: meta.SessionID}, nil
-
-	case "session.fork":
-		var p protocol.SessionForkParams
-		if err := json.Unmarshal(params, &p); err != nil || p.SourceSessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid session.fork"}
-		}
-		src, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SourceSessionID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if err := cp.authorizeRunner(ctx, caller, src.RunnerID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		meta, err := cp.Store.ForkSession(ctx, p.SourceSessionID, p.FromEntryID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		return protocol.SessionCreateResult{SessionID: meta.SessionID}, nil
-
-	case "session.rewind":
-		var p protocol.SessionRewindParams
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid session.rewind"}
-		}
-		meta, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		rewindCode := p.RewindCode == nil || *p.RewindCode
-		rewindConversation := p.RewindConversation == nil || *p.RewindConversation
-		if rewindCode && meta.RunnerID != "" {
-			if err := cp.authorizeRunner(ctx, caller, meta.RunnerID); err != nil {
-				return nil, mapDomainError(err)
-			}
-		}
-
-		// Hold an exclusive cross-pod `rewinding` lease across both Runner I/O and SQL DAG rewind
-		// so no concurrent `turn.submit` can start or corrupt workspace/conversation consistency.
-		rewindID, err := cp.Store.BeginRewind(ctx, p.SessionID, p.ToEntryID, rewindConversation)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		committed := false
-		defer func() {
-			if !committed {
-				_ = cp.Store.AbortRewind(context.Background(), p.SessionID, rewindID)
-			}
-		}()
-
-		var wsRewind protocol.WorkspaceRewindResult
-		if rewindCode && meta.RunnerID != "" {
-			wsRewind, err = cp.Runners.RewindWorkspace(ctx, meta.RunnerID, protocol.WorkspaceRewindParams{
-				SessionID:  p.SessionID,
-				FromTurnID: p.FromTurnID,
-				TurnIDs:    p.TurnIDs,
-			})
-			if err != nil {
-				return nil, mapDomainError(err)
-			}
-		}
-		if err := cp.Store.CompleteRewind(context.Background(), p.SessionID, rewindID, p.ToEntryID, rewindConversation); err != nil {
-			return nil, mapDomainError(err)
-		}
-		committed = true
-		_, _ = cp.Store.AppendEvent(ctx, p.SessionID, "", "session_rewound", map[string]any{
-			"to_entry_id":         p.ToEntryID,
-			"from_turn_id":        p.FromTurnID,
-			"turn_ids":            p.TurnIDs,
-			"rewind_code":         rewindCode,
-			"rewind_conversation": rewindConversation,
-			"restored_files":      wsRewind.RestoredFiles,
-			"deleted_new_files":   wsRewind.DeletedNewFiles,
-			"failed_files":        wsRewind.FailedFiles,
-		})
-		return wsRewind, nil
-
-	case "session.get":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing session_id"}
-		}
-		meta, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		return meta, nil
-
-	case "session.list":
-		var p struct {
-			Limit int `json:"limit,omitempty"`
-		}
-		if len(params) > 0 {
-			_ = json.Unmarshal(params, &p)
-		}
-		list, err := cp.Store.ListSessions(ctx, caller, p.Limit)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if list == nil {
-			list = []session.SessionSummary{}
-		}
-		return map[string]any{"sessions": list}, nil
-
-	case "session.history":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing session_id"}
-		}
-		snap, rpcErr := cp.buildSessionHistory(ctx, caller, p.SessionID)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		return snap, nil
-
-	case "session.delete":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "missing session_id"}
-		}
-		if err := cp.Store.DeleteSession(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		return map[string]any{"deleted": true}, nil
-
-	case "session.set_mode":
-		var p struct {
-			SessionID      string                  `json:"session_id"`
-			PermissionMode protocol.PermissionMode `json:"permission_mode"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.PermissionMode == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid session.set_mode"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		if err := cp.Store.UpdatePermissionMode(ctx, p.SessionID, p.PermissionMode); err != nil {
-			return nil, mapDomainError(err)
-		}
-		_, _ = cp.Store.AppendEvent(ctx, p.SessionID, "", "permission_mode_changed", map[string]any{"mode": p.PermissionMode})
-		return map[string]any{"ok": true, "permission_mode": p.PermissionMode}, nil
-
-	case "session.set_model":
-		var p struct {
-			SessionID string `json:"session_id"`
-			Model     string `json:"model"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.Model == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid session.set_model"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		model, rpcErr := cp.platformModel(ctx, caller, p.Model)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		p.Model = model
-		if err := cp.Store.UpdateModel(ctx, p.SessionID, p.Model); err != nil {
-			return nil, mapDomainError(err)
-		}
-		if bots := cp.ensureBotStore(); bots != nil {
-			_ = bots.UpdateBotModelBySession(ctx, caller, p.SessionID, p.Model)
-		}
-		return map[string]any{"ok": true, "model": p.Model}, nil
+	case "session.get", "session.list", "session.history", "session.delete", "session.set_model",
+		"turn.submit", "turn.cancel", "queue.remove", "queue.clear", "queue.steer", "queue.update",
+		"approval.respond", "question.respond", "session.notes":
+		return cp.handleSessionRPC(ctx, caller, method, params)
 
 	case "runner.list":
 		runners := cp.Runners.ListRunners(ctx, caller)
@@ -1043,167 +802,6 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 			return nil, &protocol.RpcError{Code: protocol.CodeInternalError, Message: res.Output}
 		}
 		return map[string]any{"path": p.Path, "content": res.Output}, nil
-
-	case "turn.submit":
-		var p protocol.TurnSubmitParams
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.Prompt == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid turn.submit"}
-		}
-		meta, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if err := cp.authorizeRunner(ctx, caller, meta.RunnerID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		if cp.Sandboxes != nil {
-			cp.Sandboxes.Touch(meta.RunnerID)
-		}
-		if fb := cp.ensureFeishuBridge(); fb != nil {
-			fb.ClearAwayIfActive(ctx, caller)
-		}
-		if bots := cp.ensureBotStore(); bots != nil {
-			_ = bots.ClearFirstSkillBySession(ctx, p.SessionID)
-		}
-		res, err := cp.Engine.Submit(ctx, p)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		return res, nil
-
-	case "turn.cancel":
-		var p protocol.TurnCancelParams
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid turn.cancel"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		return map[string]any{"cancelled": cp.Engine.Cancel(ctx, p.SessionID)}, nil
-
-	case "queue.remove":
-		var p struct {
-			SessionID string `json:"session_id"`
-			MessageID string `json:"message_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.MessageID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid queue.remove"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		removed, err := cp.Store.RemoveQueuedMessage(ctx, p.SessionID, p.MessageID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if removed {
-			_, _ = cp.Store.AppendEvent(ctx, p.SessionID, "", "messages_cancelled", map[string]any{"message_ids": []string{p.MessageID}})
-		}
-		return map[string]any{"removed": removed}, nil
-
-	case "queue.clear":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid queue.clear"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		removedIDs, err := cp.Store.ClearQueuedMessages(ctx, p.SessionID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if len(removedIDs) > 0 {
-			_, _ = cp.Store.AppendEvent(ctx, p.SessionID, "", "messages_cancelled", map[string]any{"message_ids": removedIDs})
-		}
-		return map[string]any{"removed_ids": removedIDs}, nil
-
-	case "queue.steer":
-		var p struct {
-			SessionID string `json:"session_id"`
-			MessageID string `json:"message_id"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.MessageID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid queue.steer"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		updated, err := cp.Store.SteerQueuedMessage(ctx, p.SessionID, p.MessageID)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if updated {
-			_, _ = cp.Store.AppendEvent(ctx, p.SessionID, "", "queue_updated", map[string]any{"message_id": p.MessageID, "priority": "now"})
-			if cp.Engine != nil {
-				cp.Engine.NotifyUrgentSteering(p.SessionID)
-			}
-		}
-		return map[string]any{"updated": updated}, nil
-
-	case "queue.update":
-		var p struct {
-			SessionID string `json:"session_id"`
-			MessageID string `json:"message_id"`
-			Prompt    string `json:"prompt"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.MessageID == "" || strings.TrimSpace(p.Prompt) == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid queue.update"}
-		}
-		if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-			return nil, mapDomainError(err)
-		}
-		updated, err := cp.Store.UpdateQueuedMessage(ctx, p.SessionID, p.MessageID, p.Prompt)
-		if err != nil {
-			return nil, mapDomainError(err)
-		}
-		if updated {
-			_, _ = cp.Store.AppendEvent(ctx, p.SessionID, "", "queue_updated", map[string]any{"message_id": p.MessageID, "prompt": p.Prompt})
-		}
-		return map[string]any{"updated": updated}, nil
-
-	case "approval.respond":
-		var p protocol.ApprovalRespondParams
-		if err := json.Unmarshal(params, &p); err != nil || p.ApprovalID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid approval.respond"}
-		}
-		if p.SessionID != "" {
-			if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-				return nil, mapDomainError(err)
-			}
-		}
-		var alwaysAllow struct {
-			AlwaysAllowTool bool `json:"always_allow_tool"`
-		}
-		_ = json.Unmarshal(params, &alwaysAllow)
-		if alwaysAllow.AlwaysAllowTool && p.Decision != protocol.ApprovalDeny {
-			if err := cp.persistMcpToolAllow(ctx, caller, p.ApprovalID); err != nil {
-				return nil, mapDomainError(err)
-			}
-		}
-		if err := cp.Engine.RespondApproval(ctx, p); err != nil {
-			return nil, mapDomainError(err)
-		}
-		cp.syncFeishuApprovalResolved(ctx, p.ApprovalID, "desktop", string(p.Decision))
-		return map[string]any{"ok": true}, nil
-
-	case "question.respond":
-		var p protocol.QuestionRespondParams
-		if err := json.Unmarshal(params, &p); err != nil || p.QuestionID == "" {
-			return nil, &protocol.RpcError{Code: protocol.CodeInvalidParams, Message: "invalid question.respond"}
-		}
-		if p.SessionID != "" {
-			if _, err := cp.Store.GetSessionAuthorized(ctx, caller, p.SessionID); err != nil {
-				return nil, mapDomainError(err)
-			}
-		}
-		if err := cp.Engine.RespondQuestion(ctx, p); err != nil {
-			return nil, mapDomainError(err)
-		}
-		cp.syncFeishuApprovalResolved(ctx, p.QuestionID, "desktop", "answered")
-		return map[string]any{"ok": true}, nil
 
 	default:
 		return nil, &protocol.RpcError{Code: protocol.CodeMethodNotFound, Message: method}

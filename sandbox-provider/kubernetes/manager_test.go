@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/kubernetes"
 )

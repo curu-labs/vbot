@@ -3,35 +3,38 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
+// modelRecordingProvider records the model of every call. It answers a fresh
+// inbox batch with a send to the user and ends the run after the tool result.
 type modelRecordingProvider struct {
 	mu     sync.Mutex
 	models []string
 }
 
-func (m *modelRecordingProvider) StreamTurn(_ context.Context, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
+func (m *modelRecordingProvider) StreamTurn(_ context.Context, req llm.StreamRequest, _ llm.StreamCallbacks) (llm.StreamResult, error) {
 	m.mu.Lock()
 	m.models = append(m.models, req.Model)
 	m.mu.Unlock()
-	if cb.OnTextDelta != nil {
-		cb.OnTextDelta("ok")
+	if n := len(req.Messages); n > 0 {
+		for _, b := range req.Messages[n-1].Blocks {
+			if b.Type == "tool_result" {
+				return llm.StreamResult{Text: "ok"}, nil
+			}
+		}
 	}
-	return llm.StreamResult{Text: "ok"}, nil
+	args, _ := json.Marshal(map[string]string{"to": "user", "text": "ok"})
+	return llm.StreamResult{ToolCalls: []llm.ToolCall{{ID: "c_send_ok", Name: agent.ToolSend, Arguments: args}}}, nil
 }
 
 func (m *modelRecordingProvider) recordedModels() []string {
@@ -42,36 +45,14 @@ func (m *modelRecordingProvider) recordedModels() []string {
 	return out
 }
 
-func waitSessionTurnDone(t *testing.T, store session.Store, sessionID string, minEntries int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		meta, err := store.GetSession(context.Background(), sessionID)
-		entries, _ := store.ProjectActiveChain(context.Background(), sessionID)
-		if err == nil && meta.TurnStatus != session.TurnRunning && len(entries) >= minEntries {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for session %s turn to finish", sessionID)
-}
-
 func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "model_sync.sqlite")
-	store, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	authn := tenant.NewAuthenticator("model-sync-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	prov := &modelRecordingProvider{}
-	eng := office.MustNewEngine(store, hub, prov, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("model-sync-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 	if _, err := cp.SyncHub(context.Background(), true); err != nil {
@@ -95,6 +76,33 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	if primary.Model != "" {
 		t.Fatalf("expected empty initial bot.model, got %q", primary.Model)
 	}
+	waitSessionIdle(t, cp, primary.SessionID)
+
+	// submit sends a message and returns the models of the calls it caused.
+	submit := func(prompt string) []string {
+		t.Helper()
+		before := len(prov.recordedModels())
+		sent := len(sentToUser(t, cp, primary.SessionID))
+		resp := callRPC(t, handler, aliceTok, "turn.submit", map[string]any{"session_id": primary.SessionID, "prompt": prompt})
+		if resp.Error != nil {
+			t.Fatalf("turn.submit %q failed: %+v", prompt, resp.Error)
+		}
+		waitFor(t, "reply to "+prompt, func() bool { return len(sentToUser(t, cp, primary.SessionID)) > sent })
+		waitSessionIdle(t, cp, primary.SessionID)
+		models := prov.recordedModels()[before:]
+		if len(models) == 0 {
+			t.Fatalf("no model call for %q", prompt)
+		}
+		return models
+	}
+	assertModel := func(models []string, want string) {
+		t.Helper()
+		for _, m := range models {
+			if m != want {
+				t.Fatalf("expected every call to use %q, got %v", want, models)
+			}
+		}
+	}
 
 	// 2. Save user default_model WITHOUT enabling custom BYOK provider. On the
 	// platform gateway it is stored under its catalogue ID.
@@ -106,19 +114,7 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	if saveResp.Error != nil {
 		t.Fatalf("user.llm.save failed: %+v", saveResp.Error)
 	}
-
-	sub1 := callRPC(t, handler, aliceTok, "turn.submit", map[string]any{
-		"session_id": primary.SessionID,
-		"prompt":     "hello with user default model",
-	})
-	if sub1.Error != nil {
-		t.Fatalf("turn.submit #1 failed: %+v", sub1.Error)
-	}
-	waitSessionTurnDone(t, store, primary.SessionID, 2)
-	models := prov.recordedModels()
-	if len(models) != 1 || models[0] != "claude-sonnet-5.5" {
-		t.Fatalf("expected Engine to use user default_model 'claude-sonnet-5.5', got %v", models)
-	}
+	assertModel(submit("hello with user default model"), "claude-sonnet-5.5")
 
 	// 3. Select a session model in chat dialog (`session.set_model`) -> must sync both session.model & bot.model.
 	setResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{
@@ -128,25 +124,12 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	if setResp.Error != nil {
 		t.Fatalf("session.set_model failed: %+v", setResp.Error)
 	}
-
 	listAfterSet := callRPC(t, handler, aliceTok, "bot.list", map[string]any{})
 	_ = json.Unmarshal(listAfterSet.Result, &listOut)
 	if listOut.Bots[0].Model != "claude-opus-5.5" {
 		t.Fatalf("expected bot.model synced to 'claude-opus-5.5', got %q", listOut.Bots[0].Model)
 	}
-
-	sub2 := callRPC(t, handler, aliceTok, "turn.submit", map[string]any{
-		"session_id": primary.SessionID,
-		"prompt":     "hello with explicit session model",
-	})
-	if sub2.Error != nil {
-		t.Fatalf("turn.submit #2 failed: %+v", sub2.Error)
-	}
-	waitSessionTurnDone(t, store, primary.SessionID, 4)
-	models = prov.recordedModels()
-	if len(models) != 2 || models[1] != "claude-opus-5.5" {
-		t.Fatalf("expected Engine to use explicit model 'claude-opus-5.5', got %v", models)
-	}
+	assertModel(submit("hello with explicit session model"), "claude-opus-5.5")
 
 	// 4. Clear Bot model back to "" ("留空使用系统默认") via `bot.update` -> must clear session.model too.
 	updResp := callRPC(t, handler, aliceTok, "bot.update", map[string]any{
@@ -156,17 +139,8 @@ func TestModelSync_DefaultModelAndSessionBotConsistency(t *testing.T) {
 	if updResp.Error != nil {
 		t.Fatalf("bot.update failed: %+v", updResp.Error)
 	}
-
-	sub3 := callRPC(t, handler, aliceTok, "turn.submit", map[string]any{
-		"session_id": primary.SessionID,
-		"prompt":     "hello after clearing bot model",
-	})
-	if sub3.Error != nil {
-		t.Fatalf("turn.submit #3 failed: %+v", sub3.Error)
+	if s, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); s.Model != "" {
+		t.Fatalf("expected session.model cleared with bot.model, got %q", s.Model)
 	}
-	waitSessionTurnDone(t, store, primary.SessionID, 6)
-	models = prov.recordedModels()
-	if len(models) != 3 || models[2] != "claude-sonnet-5.5" {
-		t.Fatalf("expected Engine to fall back to user default_model 'claude-sonnet-5.5' after clearing bot.model, got %v", models)
-	}
+	assertModel(submit("hello after clearing bot model"), "claude-sonnet-5.5")
 }

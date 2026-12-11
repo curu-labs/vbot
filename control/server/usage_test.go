@@ -3,30 +3,23 @@ package server
 import (
 	"context"
 	"encoding/json"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestUserUsageSummary_CrossBotParityTimezoneAndValidation(t *testing.T) {
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
 	authn := tenant.NewAuthenticator("vbot7-test-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	alicePrin := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
 	aliceTok, _ := authn.SignToken(alicePrin)
 
-	cp := NewAuthenticatedControlPlane(st, nil, nil, authn)
+	cp := newTestCP(t, nil, nil, nil, authn)
 	cp.SetVault(ecosystem.NewVault("vbot7-vault"))
 	handler := cp.Handler()
 

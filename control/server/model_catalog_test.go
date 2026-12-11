@@ -3,37 +3,27 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 // Clients list the platform's models with llm.models, and a model the platform
 // gateway does not serve is refused where it is chosen instead of failing every
 // turn later. A user on their own gateway picks any model.
 func TestPlatformModelCatalogue(t *testing.T) {
-	store, err := sessionsqlite.Open(filepath.Join(t.TempDir(), "catalogue.sqlite"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
 	authn := tenant.NewAuthenticator("catalogue-secret")
 	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: time.Now().Add(time.Hour).Unix()})
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, &modelRecordingProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, &modelRecordingProvider{}, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("catalogue-vault-key"))
 	cp.AllowPrivateEndpoints = true // the user's gateway below is an httptest server
 	cp.HubDir = resolveTestHubDir(t)
@@ -71,12 +61,11 @@ func TestPlatformModelCatalogue(t *testing.T) {
 	refused("bot.create", call("bot.create", map[string]any{"name": "B", "model": "default"}))
 	refused("bot.update", call("bot.update", map[string]any{"bot_id": primary.BotID, "model": "gpt-4.1"}))
 	refused("user.llm.save", call("user.llm.save", map[string]any{"provider_kind": "openai", "default_model": "gpt-4.1", "enabled": false}))
-	refused("session.create", call("session.create", map[string]any{"runner_id": "r1", "model": "gpt-4.1"}))
 
 	if resp := call("session.set_model", map[string]any{"session_id": primary.SessionID, "model": "Claude-Opus-5-5"}); resp.Error != nil {
 		t.Fatalf("session.set_model with a catalogue alias: %+v", resp.Error)
 	}
-	if meta, _ := store.GetSession(context.Background(), primary.SessionID); meta.Model != "claude-opus-5.5" {
+	if meta, _ := cp.Agent.Store().GetSession(context.Background(), primary.SessionID); meta.Model != "claude-opus-5.5" {
 		t.Fatalf("session model = %q, want the catalogue ID", meta.Model)
 	}
 

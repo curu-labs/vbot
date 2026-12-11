@@ -6,20 +6,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
 )
 
@@ -44,11 +42,7 @@ func (f *fakeRunnerForPatch) snapshot() []string {
 	return out
 }
 
-func (f *fakeRunnerForPatch) WorkspaceSnapshot(_ context.Context, _ string, _ protocol.WorkspaceSnapshotParams) (protocol.WorkspaceSnapshotResult, error) {
-	return protocol.WorkspaceSnapshotResult{WorkspaceRoot: "/workspace"}, nil
-}
-
-func (f *fakeRunnerForPatch) ExecuteTool(_ context.Context, _ string, p protocol.ToolExecuteParams, _ runner.StreamCallback) (protocol.ToolExecuteResult, error) {
+func (f *fakeRunnerForPatch) ExecuteTool(_ context.Context, _ string, p protocol.ToolExecuteParams, _ func(protocol.ToolStreamParams)) (protocol.ToolExecuteResult, error) {
 	f.mu.Lock()
 	f.executedArgs = append(f.executedArgs, string(p.Arguments))
 	f.mu.Unlock()
@@ -60,12 +54,6 @@ func (f *fakeRunnerForPatch) ExecuteTool(_ context.Context, _ string, p protocol
 }
 
 func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) {
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	defer st.Close()
-
 	fakeRun := &fakeRunnerForPatch{}
 	var callNum atomic.Int32
 	prov := scriptedBotProvider{fn: func(_ llm.StreamRequest) llm.StreamResult {
@@ -83,8 +71,7 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}}
 
 	hub := runner.NewHub("")
-	eng := office.MustNewEngine(st, fakeRun, prov, loop.Config{})
-	cp := NewAuthenticatedControlPlane(st, hub, eng, tenant.NewAuthenticator(""))
+	cp := newTestCP(t, prov, hub, fakeRun, tenant.NewAuthenticator(""))
 	cp.Sandboxes = sandboxprovider.NewManager(
 		local.NewDriver("", t.TempDir()),
 		tenant.NewAuthenticator(""),
@@ -132,6 +119,10 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		t.Fatalf("expected auto-bootstrapped Chief Bot, got %+v", bots)
 	}
 	chief := bots[0]
+	chiefSess, err := cp.Agent.Store().GetSession(context.Background(), chief.SessionID)
+	if err != nil || chiefSess.BotID != chief.BotID || chiefSess.OrgID != "org_acme" || chiefSess.UserID != "alice" {
+		t.Fatalf("expected the chief's resident session bound to the bot and owner, got %+v (%v)", chiefSess, err)
+	}
 
 	// 2. Verify dedicated persistent Machine was created in `ready` state
 	machStatus := rpcCall("machine.status", map[string]any{})
@@ -146,7 +137,8 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		"require_rules": []string{`git push`},
 	})
 
-	// 4. Submit a task that hits Chief Bot's `git push` require_rule -> lands in Global Pending Inbox
+	// 4. Submit a task that hits Chief Bot's `git push` require_rule -> a pending
+	// action with frozen arguments, listed across the user's sessions.
 	rpcCall("turn.submit", map[string]any{
 		"session_id": chief.SessionID,
 		"prompt":     "推送当前分支",
@@ -163,8 +155,11 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(inbox) != 1 || inbox[0].BotID != chief.BotID || inbox[0].BotName != "首席助理" {
+	if len(inbox) != 1 || inbox[0].BotID != chief.BotID || inbox[0].BotName != "首席助理" || inbox[0].SessionID != chief.SessionID || inbox[0].ToolName != "Bash" {
 		t.Fatalf("expected 1 item in Global Pending Inbox for Chief Bot, got %+v", inbox)
+	}
+	if got := fakeRun.snapshot(); len(got) != 0 {
+		t.Fatalf("gated call must not run before approval, runner got %+v", got)
 	}
 
 	// 5. Approve WITH PATCH (`allow_with_patch` + `modified_arguments`) and verify Runner receives patched command!
@@ -186,5 +181,34 @@ func TestBotFirstRPC_AutoBootstrap_PendingInbox_AndAllowWithPatch(t *testing.T) 
 	}
 	if len(gotArgs) != 1 || gotArgs[0] != `{"command":"git push origin swe/safe-branch"}` {
 		t.Fatalf("expected runner to execute patched arguments, got %+v", gotArgs)
+	}
+
+	// The outcome reaches the employee as an action_result in its stream, and
+	// nothing is pending any more.
+	waitFor(t, "action result in the stream", func() bool {
+		entries, _ := cp.Agent.Store().ListEntries(context.Background(), chief.SessionID, 0, 0, 0)
+		for _, e := range entries {
+			for _, b := range e.Blocks {
+				if e.Kind == "inbox" && strings.Contains(b.Text, inbox[0].GateID) && strings.Contains(b.Text, "patched-ok") {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	waitSessionIdle(t, cp, chief.SessionID)
+	if acts, _ := cp.Agent.Store().PendingActions(context.Background(), chief.SessionID); len(acts) != 0 {
+		t.Fatalf("expected no pending action after approval, got %+v", acts)
+	}
+
+	// 6. bot.create gives a new employee its own resident session.
+	created := rpcCall("bot.create", map[string]any{"name": "评审员"})
+	newBotID, _ := created["bot_id"].(string)
+	newSID, _ := created["session_id"].(string)
+	if newBotID == "" || newSID == "" || newSID == chief.SessionID {
+		t.Fatalf("bot.create = %+v", created)
+	}
+	if s, err := cp.Agent.Store().GetSession(context.Background(), newSID); err != nil || s.BotID != newBotID || s.UserID != "alice" {
+		t.Fatalf("expected bot.create to create the employee's session, got %+v (%v)", s, err)
 	}
 }

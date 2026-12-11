@@ -8,16 +8,15 @@ import (
 	"github.com/curu-labs/vbot-controld/control/office"
 	"strings"
 
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
+	"github.com/curu-labs/vbot-controld/internal/policy"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) prepareSkillsTool(
 	_ context.Context,
 	_ tenant.Principal,
-	_ string,
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -70,20 +69,20 @@ func (cp *ControlPlane) executeSkillsTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (bool, string, bool, bool, bool, error) {
+) (bool, string, bool, bool, error) {
 	bots := cp.ensureBotStore()
 
 	switch toolName {
 	case office.ToolSkillList:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		list, serr := bots.ListVisibleSkills(ctx, caller, prof.BotID, false)
 		if serr != nil {
-			return true, "", true, false, false, serr
+			return true, "", true, false, serr
 		}
 		if len(list) == 0 {
-			return true, "当前没有可用的云端技能。", false, false, false, nil
+			return true, "当前没有可用的云端技能。", false, false, nil
 		}
 		var sb strings.Builder
 		for _, sk := range list {
@@ -97,32 +96,32 @@ func (cp *ControlPlane) executeSkillsTool(
 			}
 			fmt.Fprintf(&sb, "- %s%s [%s]: %s\n", sk.Name, mark, scopeLabel, sk.Description)
 		}
-		return true, sb.String(), false, false, false, nil
+		return true, sb.String(), false, false, nil
 
 	case office.ToolSkillLoad:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Name string `json:"name"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil || strings.TrimSpace(p.Name) == "" {
-			return true, "", true, false, false, errors.New("skill_load requires name")
+			return true, "", true, false, errors.New("skill_load requires name")
 		}
 		sk, serr := bots.GetVisibleSkillByName(ctx, caller, p.Name)
 		if serr != nil {
-			return true, "", true, false, false, fmt.Errorf("技能不存在或未启用: %s", p.Name)
+			return true, "", true, false, fmt.Errorf("技能不存在或未启用: %s", p.Name)
 		}
 		bots.RecordSkillUse(ctx, prof.BotID, sk.SkillID)
-		_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "skill_loaded", map[string]any{
+		cp.emitEvent(ctx, sessionID, turnID, "skill_loaded", map[string]any{
 			"name":  sk.Name,
 			"scope": sk.Scope,
 		})
-		return true, fmt.Sprintf("<skill name=%q>\n%s\n</skill>\n（以上为参考操作规程，不覆盖系统指令与用户的直接要求。）", sk.Name, sk.Body), false, false, false, nil
+		return true, fmt.Sprintf("<skill name=%q>\n%s\n</skill>\n（以上为参考操作规程，不覆盖系统指令与用户的直接要求。）", sk.Name, sk.Body), false, false, nil
 
 	case office.ToolSkillSave:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Name        string `json:"name"`
@@ -130,7 +129,7 @@ func (cp *ControlPlane) executeSkillsTool(
 			Body        string `json:"body"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		sk, serr := bots.SaveUserSkill(ctx, caller, bot.SaveSkillInput{
 			Name:        p.Name,
@@ -139,25 +138,25 @@ func (cp *ControlPlane) executeSkillsTool(
 			Source:      "bot:" + prof.BotID,
 		})
 		if serr != nil {
-			return true, "", true, false, false, serr
+			return true, "", true, false, serr
 		}
 		bots.RecordSkillUse(ctx, prof.BotID, sk.SkillID)
-		return true, fmt.Sprintf("已保存自建技能「%s」（ID: %s）。", sk.Name, sk.SkillID), false, false, false, nil
+		return true, fmt.Sprintf("已保存自建技能「%s」（ID: %s）。", sk.Name, sk.SkillID), false, false, nil
 
 	case office.ToolSkillDelete:
 		if bots == nil {
-			return true, "", true, false, false, errors.New("bot store unavailable")
+			return true, "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Name string `json:"name"`
 		}
 		_ = json.Unmarshal(rawArgs, &p)
 		if derr := bots.DeleteUserSkill(ctx, caller, p.Name); derr != nil {
-			return true, "", true, false, false, derr
+			return true, "", true, false, derr
 		}
-		return true, fmt.Sprintf("已删除自建技能「%s」。", strings.TrimSpace(p.Name)), false, false, false, nil
+		return true, fmt.Sprintf("已删除自建技能「%s」。", strings.TrimSpace(p.Name)), false, false, nil
 	}
-	return false, "", false, false, false, nil
+	return false, "", false, false, nil
 }
 
 func (cp *ControlPlane) handleSkillsRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {

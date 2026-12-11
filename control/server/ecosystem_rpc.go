@@ -5,18 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/office"
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
-	"github.com/curu-labs/vbot-controld/control/delegate"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/gitforge"
+	"github.com/curu-labs/vbot-controld/control/office"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/policy"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) ensureAppStore() *ecosystem.AppStore {
@@ -98,39 +97,21 @@ func (cp *ControlPlane) ResolveBotCloudTools(ctx context.Context, caller tenant.
 	return out
 }
 
-func (cp *ControlPlane) OnGateCreated(
-	ctx context.Context,
-	caller tenant.Principal,
-	sessionID, gateID, gateKind, botName, toolName, reason string,
-	rawArgs json.RawMessage,
-) {
-	fb := cp.ensureFeishuBridge()
-	if fb == nil {
-		return
-	}
-	switch gateKind {
-	case "approval", "takeover":
-		_, _ = fb.PushApprovalCard(ctx, caller, sessionID, gateID, botName, toolName, reason)
-	case "question":
-		_, _ = fb.PushQuestionCard(ctx, caller, sessionID, gateID, botName, rawArgs)
-	}
-}
-
 func (cp *ControlPlane) PrepareBotCloudTool(
 	ctx context.Context,
 	caller tenant.Principal,
-	sessionID, turnID, runnerID string,
+	sessionID, runnerID string,
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
 ) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error) {
-	for _, prep := range []func(context.Context, tenant.Principal, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
+	for _, prep := range []func(context.Context, tenant.Principal, office.BotRuntimeProfile, string, json.RawMessage) (bool, policy.Verdict, string, any, error){
 		cp.prepareSkillsTool,
 		cp.prepareMarketShareTool,
 		cp.prepareAppCatalogTool,
 		cp.prepareFeishuTool,
 	} {
-		if handled, verdict, reason, outboundPreview, err = prep(ctx, caller, turnID, prof, toolName, rawArgs); handled {
+		if handled, verdict, reason, outboundPreview, err = prep(ctx, caller, prof, toolName, rawArgs); handled {
 			return handled, verdict, reason, outboundPreview, err
 		}
 	}
@@ -138,47 +119,13 @@ func (cp *ControlPlane) PrepareBotCloudTool(
 		return handled, verdict, reason, outboundPreview, err
 	}
 	switch toolName {
-	case office.ToolSendMessage:
-		bots := cp.ensureBotStore()
-		delegs := cp.ensureDelegateStore()
-		if bots == nil || delegs == nil || cp.Engine == nil {
-			return true, "", "", nil, errors.New("delegation subsystem unavailable")
-		}
-		var p struct {
-			Bot     string `json:"bot"`
-			Message string `json:"message"`
-		}
-		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", "", nil, fmt.Errorf("invalid send_message arguments: %w", jerr)
-		}
-		if strings.TrimSpace(p.Message) == "" {
-			return true, "", "", nil, errors.New("send_message requires non-empty message")
-		}
-		target, rerr := delegate.ResolveTargetBot(ctx, bots, caller, prof.BotID, p.Bot)
-		if rerr != nil {
-			return true, "", "", nil, rerr
-		}
-		if _, verr := delegs.ValidateAndPrepare(ctx, caller, turnID, prof.BotID, prof.Name, target, delegate.KindSendMessage); verr != nil {
-			return true, "", "", nil, verr
-		}
-		// Return VerdictAsk so Engine parks caller in a zero-goroutine `delegation` TurnCheckpoint
-		// BEFORE `DispatchCheckpointedDelegation` launches the colleague's Turn!
-		return true, policy.VerdictAsk, fmt.Sprintf("等待同事 %s 回复", target.Name), map[string]any{
-			"kind":      "delegation",
-			"to_bot":    target.Name,
-			"to_bot_id": target.BotID,
-		}, nil
-
-	case office.ToolHandoff, office.ToolNotifyFeishu, office.ToolDeliverFile:
+	case office.ToolNotifyFeishu, office.ToolDeliverFile:
 		return true, policy.VerdictAllow, "", nil, nil
 
 	case office.ToolScheduleCreate:
 		bots := cp.ensureBotStore()
 		if bots == nil {
 			return true, "", "", nil, errors.New("bot store unavailable")
-		}
-		if delegs := cp.ensureDelegateStore(); delegs != nil && delegs.ChainForTurn(ctx, turnID).Depth > 0 {
-			return true, "", "", nil, errors.New("只能在与用户的直接会话中创建例行任务（同事委派或移交任务中禁止创建）")
 		}
 		var p struct {
 			Name     string `json:"name"`
@@ -408,39 +355,32 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (output string, isError bool, taintTurn bool, concludeTurn bool, err error) {
-	for _, exec := range []func(context.Context, tenant.Principal, string, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, bool, error){
+) (output string, isError bool, taint bool, err error) {
+	for _, exec := range []func(context.Context, tenant.Principal, string, string, office.BotRuntimeProfile, string, json.RawMessage) (bool, string, bool, bool, error){
 		cp.executeSkillsTool,
 		cp.executeMarketShareTool,
 		cp.executeAppCatalogTool,
 		cp.executeFeishuTool,
 	} {
-		if handled, out, isErr, taint, conclude, derr := exec(ctx, caller, sessionID, turnID, prof, toolName, rawArgs); handled {
-			return out, isErr, taint, conclude, derr
+		if handled, out, isErr, taint, derr := exec(ctx, caller, sessionID, turnID, prof, toolName, rawArgs); handled {
+			return out, isErr, taint, derr
 		}
 	}
-	if vcHandled, vcOut, vcIsErr, vcTaint, vcConclude, vcErr := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); vcHandled {
-		return vcOut, vcIsErr, vcTaint, vcConclude, vcErr
+	if vcHandled, vcOut, vcIsErr, vcTaint, vcErr := cp.executeVCoderCloudTool(ctx, caller, sessionID, prof, toolName, rawArgs); vcHandled {
+		return vcOut, vcIsErr, vcTaint, vcErr
 	}
 	switch toolName {
-	case office.ToolHandoff, office.ToolSendMessage:
-		out, concluded, derr := cp.executeDelegationTool(ctx, caller, sessionID, turnID, prof, toolName, rawArgs)
-		if derr != nil {
-			return "", true, false, false, derr
-		}
-		return out, false, false, concluded, nil
-
 	case office.ToolDeliverFile:
 		bots := cp.ensureBotStore()
 		if bots == nil {
-			return "", true, false, false, errors.New("bot store unavailable")
+			return "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Path string `json:"path"`
 			Note string `json:"note"`
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, false, fmt.Errorf("invalid deliver_file arguments: %w", err)
+			return "", true, false, fmt.Errorf("invalid deliver_file arguments: %w", err)
 		}
 		wsRoot := "/workspace"
 		if runnerID != "" && cp.Runners != nil {
@@ -450,7 +390,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		normPath := bot.NormalizeDeliverPath(wsRoot, p.Path)
 		if normPath == "" {
-			return "", true, false, false, fmt.Errorf("只能交付工作区 (%s) 下的文件，路径不合法: %s", wsRoot, p.Path)
+			return "", true, false, fmt.Errorf("只能交付工作区 (%s) 下的文件，路径不合法: %s", wsRoot, p.Path)
 		}
 		deliv, derr := bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
 			BotID:     prof.BotID,
@@ -460,21 +400,21 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			Note:      p.Note,
 		})
 		if derr != nil {
-			return "", true, false, false, derr
+			return "", true, false, derr
 		}
-		_, _ = cp.Store.AppendEvent(ctx, sessionID, turnID, "file_delivered", map[string]any{
+		cp.emitEvent(ctx, sessionID, turnID, "file_delivered", map[string]any{
 			"deliverable_id": deliv.DeliverableID,
 			"bot_id":         prof.BotID,
 			"name":           deliv.Name,
 			"path":           deliv.TargetRef,
 			"note":           deliv.Note,
 		})
-		return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), false, false, false, nil
+		return fmt.Sprintf("已登记交付物 %s（ID: %s），用户可在抽屉「交付物」面板查看，无需在正文中重复粘贴全文。", deliv.TargetRef, deliv.DeliverableID), false, false, nil
 
 	case office.ToolScheduleCreate:
 		bots := cp.ensureBotStore()
 		if bots == nil {
-			return "", true, false, false, errors.New("bot store unavailable")
+			return "", true, false, errors.New("bot store unavailable")
 		}
 		var p struct {
 			Name     string `json:"name"`
@@ -482,7 +422,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			Prompt   string `json:"prompt"`
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, false, fmt.Errorf("invalid schedule_create arguments: %w", err)
+			return "", true, false, fmt.Errorf("invalid schedule_create arguments: %w", err)
 		}
 		sc, serr := bots.SaveSchedule(ctx, caller, bot.SaveScheduleInput{
 			BotID:    prof.BotID,
@@ -491,44 +431,44 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			Prompt:   p.Prompt,
 		}, time.Now())
 		if serr != nil {
-			return "", true, false, false, serr
+			return "", true, false, serr
 		}
 		nextStr := time.UnixMilli(sc.NextRunMs).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
-		return fmt.Sprintf("已创建例行任务「%s」（ID: %s），下次执行时间：%s。", sc.Name, sc.ScheduleID, nextStr), false, false, false, nil
+		return fmt.Sprintf("已创建例行任务「%s」（ID: %s），下次执行时间：%s。", sc.Name, sc.ScheduleID, nextStr), false, false, nil
 
 	case office.ToolNotifyFeishu:
 		var p struct {
 			Message string `json:"message"`
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil || strings.TrimSpace(p.Message) == "" {
-			return "", true, false, false, errors.New("notify_feishu requires non-empty message")
+			return "", true, false, errors.New("notify_feishu requires non-empty message")
 		}
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
-			return "", true, false, false, errors.New("feishu bridge unavailable")
+			return "", true, false, errors.New("feishu bridge unavailable")
 		}
 		if err := fb.SendPrivateText(ctx, caller, prof.Name, p.Message); err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
-		return "已将通知发送至用户的飞书私聊。", false, false, false, nil
+		return "已将通知发送至用户的飞书私聊。", false, false, nil
 	}
 
 	if office.IsBrowserTool(toolName) {
 		if tk := cp.ensureTakeoverCoordinator(); tk != nil && tk.IsTakenOver(prof.BotID) {
-			return "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, false, nil
+			return "用户正在亲自操作电脑屏幕，请等待用户交还桌面后再试。", true, false, nil
 		}
 		out, berr := cp.executeBrowserToolOnRunner(ctx, sessionID, prof.BotID, runnerID, toolName, rawArgs)
 		if berr != nil {
-			return "", true, false, false, berr
+			return "", true, false, berr
 		}
 		// External web pages are untrusted input -> mark turn tainted!
-		return out, false, true, false, nil
+		return out, false, true, nil
 	}
 
 	apps := cp.ensureAppStore()
 	forge := cp.ensureForgeClient()
 	if apps == nil || forge == nil {
-		return "", true, false, false, errors.New("ecosystem store unavailable")
+		return "", true, false, errors.New("ecosystem store unavailable")
 	}
 
 	switch toolName {
@@ -548,9 +488,9 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			return nil
 		})
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
-		return out, false, false, false, nil
+		return out, false, false, nil
 
 	case office.ToolPRList:
 		var p struct {
@@ -558,7 +498,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			gitforge.ListPullRequestsInput
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		var formatted string
 		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
@@ -567,9 +507,9 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			return lerr
 		})
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
-		return formatted, false, false, false, nil
+		return formatted, false, false, nil
 
 	case office.ToolPRFetch:
 		var p struct {
@@ -578,7 +518,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			ConnectionID string `json:"connection_id"`
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		var view gitforge.PullRequestView
 		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
@@ -587,11 +527,11 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			return ferr
 		})
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		formatted, _ := json.MarshalIndent(view, "", "  ")
 		// PR bodies and diffs come from external repository contributors -> mark turn tainted!
-		return string(formatted), false, true, false, nil
+		return string(formatted), false, true, nil
 
 	case office.ToolPRComment:
 		var p struct {
@@ -599,7 +539,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			gitforge.CreateReviewInput
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		var reviewURL string
 		err := apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
@@ -608,9 +548,9 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			return serr
 		})
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
-		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, false, nil
+		return fmt.Sprintf("Published PR review to %s#%d: %s", p.Repo, p.PRNumber, reviewURL), false, false, nil
 
 	case office.ToolSWEProposePR:
 		var p struct {
@@ -623,15 +563,15 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			Body          string `json:"body"`
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		normBranch, err := gitforge.NormalizeSWEBranch(p.BranchName, prof.BotID)
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		summary, err := gitforge.CollectWorkspaceChanges(ctx, cp.resolveRunnerExecutor(), runnerID, sessionID, true)
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		var pubRes gitforge.PublishPRResult
 		err = apps.WithGrantedForgeSecret(ctx, caller, prof.BotID, p.ConnectionID, func(conn ecosystem.AppConnection, secret string) error {
@@ -648,7 +588,7 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 			return perr
 		})
 		if err != nil {
-			return "", true, false, false, err
+			return "", true, false, err
 		}
 		if bots := cp.ensureBotStore(); bots != nil && pubRes.HTMLURL != "" {
 			_, _ = bots.UpsertDeliverable(ctx, caller, bot.UpsertDeliverableInput{
@@ -662,20 +602,20 @@ func (cp *ControlPlane) ExecuteBotCloudTool(
 		}
 		resJSON, _ := json.MarshalIndent(pubRes, "", "  ")
 		return fmt.Sprintf("Successfully pushed branch %s (commit %s) and opened PR #%d: %s\n%s",
-			pubRes.BranchName, pubRes.CommitSHA, pubRes.PRNumber, pubRes.HTMLURL, string(resJSON)), false, false, false, nil
+			pubRes.BranchName, pubRes.CommitSHA, pubRes.PRNumber, pubRes.HTMLURL, string(resJSON)), false, false, nil
 	}
 
 	if strings.HasPrefix(toolName, "mcp__") {
 		_, routes := apps.ResolveBotMcpTools(ctx, caller, prof.BotID)
 		rt, ok := routes[toolName]
 		if !ok {
-			return "", true, false, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
+			return "", true, false, fmt.Errorf("MCP tool %q is not granted to this Bot", toolName)
 		}
 		out, isErr, err := apps.CallGrantedMcpTool(ctx, caller, prof.BotID, rt, rawArgs)
-		return out, isErr, true, false, err
+		return out, isErr, true, err
 	}
 
-	return "", true, false, false, fmt.Errorf("unknown cloud tool %q", toolName)
+	return "", true, false, fmt.Errorf("unknown cloud tool %q", toolName)
 }
 
 // --- JSON-RPC Handlers for Multi-User Connections & Per-Bot Grants ---
@@ -696,12 +636,12 @@ func (cp *ControlPlane) persistMcpToolAllow(ctx context.Context, caller tenant.P
 	if apps == nil {
 		return errors.New("ecosystem store unavailable")
 	}
-	gate, err := cp.Store.Checkpoint(ctx, approvalID)
+	gate, err := cp.Agent.Store().GetAction(ctx, approvalID)
 	if err != nil {
 		return err
 	}
-	if gate.OrgID != caller.OrgID || gate.UserID != caller.UserID {
-		return tenant.ErrForbidden
+	if _, err := cp.authorizedSession(ctx, caller, gate.SessionID); err != nil {
+		return err
 	}
 	var pv struct {
 		Kind         string `json:"kind"`
@@ -709,7 +649,7 @@ func (cp *ControlPlane) persistMcpToolAllow(ctx context.Context, caller tenant.P
 		BotID        string `json:"bot_id"`
 		ToolName     string `json:"tool_name"`
 	}
-	if json.Unmarshal(gate.OutboundRequest, &pv) != nil || pv.Kind != "mcp_call" || pv.ConnectionID == "" || pv.BotID == "" || pv.ToolName == "" {
+	if json.Unmarshal(gate.Preview, &pv) != nil || pv.Kind != "mcp_call" || pv.ConnectionID == "" || pv.BotID == "" || pv.ToolName == "" {
 		return errors.New("always-allow applies only to external app tool calls")
 	}
 	grants, err := apps.ListBotGrants(ctx, caller, pv.BotID)

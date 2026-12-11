@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 const defaultFeishuAPIBase = "https://open.feishu.cn"

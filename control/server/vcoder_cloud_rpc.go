@@ -5,15 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/office"
 	"strings"
+	"time"
 
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/office"
 	"github.com/curu-labs/vbot-controld/control/vcodercloud"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/policy"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) ensureVCoderCloudClient() *vcodercloud.Client {
@@ -61,32 +63,44 @@ func (cp *ControlPlane) resolveCoderCredentials(ctx context.Context, caller tena
 	return endpoint, secret, err
 }
 
-func (cp *ControlPlane) probeVCoderTaskWakeup(ctx context.Context, sessionID, taskID string) (ready bool, code int, notFound bool) {
+// taskKindVCoder marks background tasks that are VCoder Cloud coding tasks.
+const taskKindVCoder = "vcoder"
+
+// vcoderTaskTimeout bounds how long a dispatched coding task is followed.
+const vcoderTaskTimeout = 24 * time.Hour
+
+// pollVCoderTask reports whether a dispatched coding task reached a state the
+// employee must act on (done, failed, or waiting for the user's approval).
+func (cp *ControlPlane) pollVCoderTask(ctx context.Context, s agent.Session, taskID string) (bool, bool, string, error) {
 	cli := cp.ensureVCoderCloudClient()
-	if cli == nil || !cli.Enabled() || cp.Store == nil {
-		return false, 0, false
+	if cli == nil || !cli.Enabled() {
+		return false, false, "", errors.New("vcoder-cloud is not configured")
 	}
-	meta, err := cp.Store.GetSession(ctx, sessionID)
-	if err != nil {
-		return false, 0, false
-	}
-	detail, err := cli.GetTask(ctx, tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}, taskID)
+	detail, err := cli.GetTask(ctx, s.Principal(), taskID)
 	if err != nil {
 		if strings.Contains(err.Error(), "404") || strings.Contains(strings.ToLower(err.Error()), "not found") {
-			return false, 0, true
+			return true, true, fmt.Sprintf("VCoder Cloud 编程任务 %s 已找不到。", taskID), nil
 		}
-		return false, 0, false
+		return false, false, "", err
 	}
-	switch detail.Task.Status {
+	t := detail.Task
+	switch t.Status {
 	case "completed":
-		return true, 0, false
+		msg := fmt.Sprintf("VCoder Cloud 编程任务 %s（%s）已完成。", taskID, t.Title)
+		if t.PRURL != "" {
+			msg += "\nPR：" + t.PRURL
+		}
+		return true, false, msg + "\n用 vcoder_task_status 查看结果摘要后告诉用户。", nil
 	case "awaiting_approval", "awaiting_question":
-		return true, 2, false
+		return true, false, fmt.Sprintf("VCoder Cloud 编程任务 %s（%s）在等用户审批或回答；用 vcoder_task_status 查看详情并转告用户。", taskID, t.Title), nil
 	case "failed", "cancelled":
-		return true, 1, false
-	default:
-		return false, 0, false
+		msg := fmt.Sprintf("VCoder Cloud 编程任务 %s（%s）%s。", taskID, t.Title, t.Status)
+		if t.CoderWebIDEURL != "" {
+			msg += "\n现场：" + t.CoderWebIDEURL
+		}
+		return true, true, msg, nil
 	}
+	return false, false, "", nil
 }
 
 func (cp *ControlPlane) prepareVCoderCloudTool(
@@ -179,9 +193,9 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 	prof office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (handled bool, output string, isError bool, taintTurn bool, concludeTurn bool, err error) {
+) (handled bool, output string, isError bool, taintTurn bool, err error) {
 	if !office.IsVCoderCloudTool(toolName) {
-		return false, "", false, false, false, nil
+		return false, "", false, false, nil
 	}
 	cli := cp.ensureVCoderCloudClient()
 
@@ -189,14 +203,14 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 	case office.ToolCoderWorkspacesList:
 		coderURL, coderTok, cerr := cp.resolveCoderCredentials(ctx, caller, prof.BotID)
 		if cerr != nil {
-			return true, "", true, false, false, cerr
+			return true, "", true, false, cerr
 		}
 		list, lerr := cli.ListCoderWorkspaces(ctx, caller, coderURL, coderTok)
 		if lerr != nil {
-			return true, "", true, false, false, lerr
+			return true, "", true, false, lerr
 		}
 		raw, _ := json.MarshalIndent(list, "", "  ")
-		return true, string(raw), false, false, false, nil
+		return true, string(raw), false, false, nil
 
 	case office.ToolCoderWorkspaceWake:
 		var p struct {
@@ -204,31 +218,31 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 			WorkspaceName  string `json:"workspace_name"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		coderURL, coderTok, cerr := cp.resolveCoderCredentials(ctx, caller, prof.BotID)
 		if cerr != nil {
-			return true, "", true, false, false, cerr
+			return true, "", true, false, cerr
 		}
 		res, werr := cli.WakeCoderWorkspace(ctx, caller, coderURL, coderTok, p.WorkspaceOwner, p.WorkspaceName)
 		if werr != nil {
-			return true, "", true, false, false, werr
+			return true, "", true, false, werr
 		}
 		raw, _ := json.MarshalIndent(res, "", "  ")
-		return true, string(raw), false, false, false, nil
+		return true, string(raw), false, false, nil
 
 	case office.ToolVCoderTaskDispatch:
 		var p vcodercloud.DispatchTaskRequest
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		req, berr := cp.buildDispatchRequestWithVaultSecrets(ctx, caller, prof.BotID, p)
 		if berr != nil {
-			return true, "", true, false, false, berr
+			return true, "", true, false, berr
 		}
 		detail, derr := cli.DispatchTask(ctx, caller, req)
 		if derr != nil {
-			return true, "", true, false, false, derr
+			return true, "", true, false, derr
 		}
 		if detail.Task.CoderWebIDEURL != "" {
 			if bots := cp.ensureBotStore(); bots != nil {
@@ -242,19 +256,22 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 				})
 			}
 		}
+		if cp.Agent != nil {
+			_, _ = cp.Agent.TrackRemoteTask(ctx, sessionID, taskKindVCoder, detail.Task.TaskID, "VCoder: "+detail.Task.Title, vcoderTaskTimeout)
+		}
 		raw, _ := json.MarshalIndent(detail, "", "  ")
-		return true, string(raw), false, false, false, nil
+		return true, string(raw) + "\n\n任务在后台执行，完成、失败或需要用户审批时会有消息进你的收件箱。", false, false, nil
 
 	case office.ToolVCoderTaskStatus:
 		var p struct {
 			TaskID string `json:"task_id"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		detail, gerr := cli.GetTask(ctx, caller, p.TaskID)
 		if gerr != nil {
-			return true, "", true, false, false, gerr
+			return true, "", true, false, gerr
 		}
 		if detail.Task.PRURL != "" {
 			if bots := cp.ensureBotStore(); bots != nil {
@@ -269,7 +286,7 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 			}
 		}
 		raw, _ := json.MarshalIndent(detail, "", "  ")
-		return true, string(raw), false, false, false, nil
+		return true, string(raw), false, false, nil
 
 	case office.ToolVCoderTaskSteer:
 		var p struct {
@@ -278,30 +295,30 @@ func (cp *ControlPlane) executeVCoderCloudTool(
 			Priority string `json:"priority"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		res, serr := cli.SteerTask(ctx, caller, p.TaskID, p.Prompt, p.Priority)
 		if serr != nil {
-			return true, "", true, false, false, serr
+			return true, "", true, false, serr
 		}
 		raw, _ := json.Marshal(res)
-		return true, string(raw), false, false, false, nil
+		return true, string(raw), false, false, nil
 
 	case office.ToolVCoderTaskCancel:
 		var p struct {
 			TaskID string `json:"task_id"`
 		}
 		if jerr := json.Unmarshal(rawArgs, &p); jerr != nil {
-			return true, "", true, false, false, jerr
+			return true, "", true, false, jerr
 		}
 		res, cerr := cli.CancelTask(ctx, caller, p.TaskID)
 		if cerr != nil {
-			return true, "", true, false, false, cerr
+			return true, "", true, false, cerr
 		}
 		raw, _ := json.Marshal(res)
-		return true, string(raw), false, false, false, nil
+		return true, string(raw), false, false, nil
 	}
-	return false, "", false, false, false, nil
+	return false, "", false, false, nil
 }
 
 func (cp *ControlPlane) handleVCoderCloudRPC(

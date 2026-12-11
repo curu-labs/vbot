@@ -6,15 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"github.com/curu-labs/vbot-controld/control/office"
+	"github.com/curu-labs/vbot-controld/internal/agent"
 	"io"
 	"net/http"
 	"strings"
 
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/channel"
+	"github.com/curu-labs/vbot-controld/internal/policy"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func (cp *ControlPlane) ensureFeishuBridge() *channel.FeishuBridge {
@@ -58,7 +59,6 @@ func (cp *ControlPlane) syncFeishuApprovalResolved(ctx context.Context, approval
 func (cp *ControlPlane) prepareFeishuTool(
 	ctx context.Context,
 	caller tenant.Principal,
-	_ string,
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
@@ -113,29 +113,29 @@ func (cp *ControlPlane) executeFeishuTool(
 	_ office.BotRuntimeProfile,
 	toolName string,
 	rawArgs json.RawMessage,
-) (bool, string, bool, bool, bool, error) {
+) (bool, string, bool, bool, error) {
 	switch toolName {
 	case office.ToolSetAway:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
-			return true, "", true, false, false, errors.New("feishu bridge unavailable")
+			return true, "", true, false, errors.New("feishu bridge unavailable")
 		}
 		var p struct {
 			Away bool `json:"away"`
 		}
 		_ = json.Unmarshal(rawArgs, &p)
 		if err := fb.SetAway(ctx, caller, p.Away); err != nil {
-			return true, "", true, false, false, err
+			return true, "", true, false, err
 		}
 		if p.Away {
-			return true, "已开启飞书外出模式：待办与重要通知将推送至你的飞书私聊（回到桌面发消息会自动关闭外出模式）。", false, false, false, nil
+			return true, "已开启飞书外出模式：待办与重要通知将推送至你的飞书私聊（回到桌面发消息会自动关闭外出模式）。", false, false, nil
 		}
-		return true, "已关闭飞书外出模式。", false, false, false, nil
+		return true, "已关闭飞书外出模式。", false, false, nil
 
 	case office.ToolRequestFeishuConnect:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
-			return true, "", true, false, false, errors.New("feishu bridge unavailable")
+			return true, "", true, false, errors.New("feishu bridge unavailable")
 		}
 		cfg, _ := fb.GetConfig(ctx, caller)
 		if cfg.AppID != "" && cfg.HasSecret {
@@ -144,22 +144,22 @@ func (cp *ControlPlane) executeFeishuTool(
 				"app_id": cfg.AppID,
 				"paired": cfg.BoundOpenID != "",
 			})
-			return true, string(res), false, false, false, nil
+			return true, string(res), false, false, nil
 		}
-		return true, `{"status":"cancelled"}`, false, false, false, nil
+		return true, `{"status":"cancelled"}`, false, false, nil
 
 	case office.ToolRequestFeishuPair:
 		fb := cp.ensureFeishuBridge()
 		if fb == nil {
-			return true, "", true, false, false, errors.New("feishu bridge unavailable")
+			return true, "", true, false, errors.New("feishu bridge unavailable")
 		}
 		cfg, _ := fb.GetConfig(ctx, caller)
 		if cfg.BoundOpenID != "" {
-			return true, `{"status":"paired","paired":true}`, false, false, false, nil
+			return true, `{"status":"paired","paired":true}`, false, false, nil
 		}
-		return true, `{"status":"pending_bind"}`, false, false, false, nil
+		return true, `{"status":"pending_bind"}`, false, false, nil
 	}
-	return false, "", false, false, false, nil
+	return false, "", false, false, nil
 }
 
 func (cp *ControlPlane) handleFeishuRPC(ctx context.Context, caller tenant.Principal, method string, params json.RawMessage) (any, *protocol.RpcError, bool) {
@@ -340,7 +340,7 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 	bots := cp.ensureBotStore()
-	if bots == nil || cp.Engine == nil {
+	if bots == nil || cp.Agent == nil {
 		writeJSON(w, map[string]any{"ok": false})
 		return
 	}
@@ -374,11 +374,7 @@ func (cp *ControlPlane) serveFeishuEvents(w http.ResponseWriter, r *http.Request
 	routedID := ""
 	if chief != nil {
 		routedID = chief.BotID
-		_, _ = cp.Engine.Submit(r.Context(), protocol.TurnSubmitParams{
-			SessionID: chief.SessionID,
-			Prompt:    "【来自用户飞书私聊】\n" + text,
-			Priority:  protocol.PriorityNext,
-		})
+		_, _ = cp.deliverFromUser(r.Context(), caller, chief.SessionID, "【来自用户飞书私聊】\n"+text)
 	}
 	writeJSON(w, map[string]any{"ok": chief != nil, "routed_bot": routedID})
 }
@@ -439,48 +435,36 @@ func (cp *ControlPlane) serveFeishuCardAction(w http.ResponseWriter, r *http.Req
 	}
 	reqCtx := tenant.WithPrincipal(r.Context(), cardOwner)
 	val.SessionID = cardRec.SessionID
-	if val.QuestionID != "" && cp.Engine != nil {
+	if val.QuestionID != "" && cp.Agent != nil {
 		qKey := val.QuestionKey
 		if qKey == "" {
 			qKey = "default"
 		}
-		err := cp.Engine.RespondQuestion(reqCtx, protocol.QuestionRespondParams{
-			SessionID:  val.SessionID,
-			QuestionID: val.QuestionID,
-			Answers:    map[string]string{qKey: val.Answer},
-		})
-		if err != nil {
+		if rerr := cp.respondAction(reqCtx, cardOwner, val.QuestionID, agent.Decision{
+			Allow: true, Answers: map[string]string{qKey: val.Answer}, Via: "feishu",
+		}); rerr != nil {
 			writeJSON(w, map[string]any{
 				"toast": map[string]any{"type": "info", "content": "该问题已在桌面端或其他入口回答完毕"},
 			})
 			return
 		}
-		cp.syncFeishuApprovalResolved(reqCtx, val.QuestionID, "feishu", val.Answer)
 		writeJSON(w, map[string]any{
 			"toast": map[string]any{"type": "success", "content": "已在飞书提交回答，AI 同事继续执行"},
 		})
 		return
 	}
-	if val.ApprovalID == "" || cp.Engine == nil {
+	if val.ApprovalID == "" || cp.Agent == nil {
 		writeJSON(w, map[string]any{"toast": map[string]any{"type": "warning", "content": "无效的审批卡片参数"}})
 		return
 	}
-	dec := protocol.ApprovalAllowOnce
-	if val.Decision == "deny" {
-		dec = protocol.ApprovalDeny
-	}
-	err := cp.Engine.RespondApproval(reqCtx, protocol.ApprovalRespondParams{
-		SessionID:  val.SessionID,
-		ApprovalID: val.ApprovalID,
-		Decision:   dec,
-	})
-	if err != nil {
+	if rerr := cp.respondAction(reqCtx, cardOwner, val.ApprovalID, agent.Decision{
+		Allow: val.Decision != "deny", Via: "feishu",
+	}); rerr != nil {
 		writeJSON(w, map[string]any{
 			"toast": map[string]any{"type": "info", "content": "该事项已在桌面端或其他入口处理完毕"},
 		})
 		return
 	}
-	cp.syncFeishuApprovalResolved(r.Context(), val.ApprovalID, "feishu", string(dec))
 	writeJSON(w, map[string]any{
 		"toast": map[string]any{"type": "success", "content": "已在飞书完成审批，AI 同事继续执行"},
 	})

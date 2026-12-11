@@ -8,9 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/takeover"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"github.com/curu-labs/vbot-controld/sandbox"
 	"github.com/google/uuid"
 )
@@ -102,7 +103,7 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 			return nil, mapDomainError(err), true
 		}
 		lease := cp.ensureTakeoverCoordinator().Acquire(b.BotID, p.ConnID, p.TargetURL, time.Now())
-		_, _ = cp.Store.AppendEvent(ctx, b.SessionID, "", "desktop_taken", map[string]any{
+		cp.emitEvent(ctx, b.SessionID, "", "desktop_taken", map[string]any{
 			"bot_id":  b.BotID,
 			"conn_id": lease.ConnID,
 		})
@@ -136,19 +137,21 @@ func (cp *ControlPlane) handleTakeoverRPC(ctx context.Context, caller tenant.Pri
 			return nil, mapDomainError(err), true
 		}
 		released := cp.ensureTakeoverCoordinator().Release(b.BotID, p.ConnID)
-		_, _ = cp.Store.AppendEvent(ctx, b.SessionID, "", "desktop_released", map[string]any{
+		cp.emitEvent(ctx, b.SessionID, "", "desktop_released", map[string]any{
 			"bot_id": b.BotID,
 			"reason": "manual",
 		})
 		resumedGate := false
-		if activeCP, cerr := cp.Store.ActiveCheckpoint(ctx, b.SessionID); cerr == nil && activeCP != nil && activeCP.GateKind == "takeover" && cp.Engine != nil {
-			if rerr := cp.Engine.RespondApproval(ctx, protocol.ApprovalRespondParams{
-				SessionID:  b.SessionID,
-				ApprovalID: activeCP.GateID,
-				Decision:   protocol.ApprovalAllowOnce,
-			}); rerr == nil {
-				cp.syncFeishuApprovalResolved(ctx, activeCP.GateID, "desktop", "takeover_completed")
-				resumedGate = true
+		if cp.Agent != nil {
+			if pending, perr := cp.Agent.Store().PendingActions(ctx, b.SessionID); perr == nil {
+				for _, a := range pending {
+					if a.Kind != agent.ActionTakeover {
+						continue
+					}
+					if cp.respondAction(ctx, caller, a.ActionID, agent.Decision{Allow: true, Via: "desktop"}) == nil {
+						resumedGate = true
+					}
+				}
 			}
 		}
 		return map[string]any{"released": released, "resumed_gate": resumedGate}, nil, true

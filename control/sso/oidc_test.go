@@ -11,7 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 	"io"
 	"math/big"
 	"net/http"

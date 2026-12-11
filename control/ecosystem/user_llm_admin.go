@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 type UserLLMConfig struct {
@@ -186,7 +186,7 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 		if base == "" {
 			base = "https://api.openai.com"
 		}
-		p := llm.NewOpenAICompatibleProvider(base, apiKey)
+		p := llm.NewOpenAI(base, apiKey)
 		p.Client = s.httpClient
 		return p, cfg.DefaultModel
 	}
@@ -194,7 +194,7 @@ func (s *AppStore) BuildUserLLMProvider(ctx context.Context, caller tenant.Princ
 	if base == "" {
 		base = "https://api.anthropic.com"
 	}
-	p := llm.NewAnthropicProvider(base, apiKey)
+	p := llm.NewAnthropic(base, apiKey)
 	p.Client = s.httpClient
 	return p, cfg.DefaultModel
 }

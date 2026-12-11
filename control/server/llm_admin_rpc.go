@@ -7,12 +7,12 @@ import (
 	"os"
 	"strings"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/sandbox-provider"
 )
 
 func (cp *ControlPlane) isAdminPrincipal(ctx context.Context, caller tenant.Principal) bool {
@@ -285,15 +285,14 @@ func (cp *ControlPlane) handleAdminRPC(ctx context.Context, caller tenant.Princi
 			}
 		}
 		if bots != nil {
-			sids, _ := bots.DeleteAllUserDataAdmin(ctx, target.OrgID, target.UserID)
-			for _, sid := range sids {
-				_ = cp.Store.DeleteSession(ctx, target, sid)
-			}
+			_, _ = bots.DeleteAllUserDataAdmin(ctx, target.OrgID, target.UserID)
 		}
-		if cp.Store != nil {
-			if summaries, serr := cp.Store.ListSessions(ctx, target, 200); serr == nil {
-				for _, s := range summaries {
-					_ = cp.Store.DeleteSession(ctx, target, s.SessionID)
+		if cp.Agent != nil {
+			st := cp.Agent.Store()
+			if sessions, serr := st.ListSessions(ctx, target.OrgID, target.UserID, 500); serr == nil {
+				for _, s := range sessions {
+					cp.Agent.Cancel(ctx, s.SessionID)
+					_ = st.DeleteSession(ctx, s.SessionID)
 				}
 			}
 		}

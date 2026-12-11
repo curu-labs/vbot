@@ -1,28 +1,14 @@
 package office
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/policy"
-	"github.com/curu-labs/agent-core/profiles/coding"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vbot-controld/internal/llm"
 )
 
-// Scenario selects the scenario-specific prompt, tool set, and compaction
-// instruction used for a VBot colleague session.
-type Scenario string
-
-const (
-	ScenarioOffice Scenario = "office"
-	ScenarioSWE    Scenario = "swe"
-)
-
-// BotRuntimeProfile supplies the resolved identity, prompt augmentation, tool
-// allowlist, and layered regex approval rules for a persistent Bot's session.
+// BotRuntimeProfile is the resolved identity, prompt section, tool allowlist,
+// and approval rules of an employee.
 type BotRuntimeProfile struct {
 	BotID          string
 	Name           string
@@ -31,90 +17,21 @@ type BotRuntimeProfile struct {
 	ToolsAllowlist []string
 	RequireRules   []string
 	AllowRules     []string
-	Scenario       Scenario
 }
 
-func (p BotRuntimeProfile) EffectiveScenario() Scenario {
-	if p.Scenario == ScenarioSWE {
-		return ScenarioSWE
-	}
-	return ScenarioOffice
-}
-
-// BotHooks connects VBot's domain subsystems (Bots, Memory, Vault, GitForge,
-// Feishu, Takeover, Delegation, VCoder Cloud bridge) to the office ProfileResolver.
-type BotHooks interface {
-	ResolveSessionBot(ctx context.Context, sessionID string) (BotRuntimeProfile, bool)
-	SaveMemory(ctx context.Context, caller tenant.Principal, botID, content string) (memoryID string, err error)
-	ForgetMemory(ctx context.Context, caller tenant.Principal, botID, memoryID string) error
-	RegisterWakeup(ctx context.Context, sessionID, eventKind, processID string, minutes int, note, originPrompt string) (wakeupID string, err error)
-	MarkBotTurnFinished(ctx context.Context, sessionID string, seq uint64, quiet bool)
-	OnBotTurnTerminated(ctx context.Context, sessionID, turnID string, status session.TurnStatus)
-	EnsureRunnerAwake(ctx context.Context, sessionID, turnID, runnerID string) error
-
-	CheckBotDailyBudget(ctx context.Context, sessionID string) error
-	RecordBotUsage(ctx context.Context, sessionID, model string, usage llm.Usage)
-	DispatchCheckpointedDelegation(
-		ctx context.Context,
-		caller tenant.Principal,
-		fromSessionID, fromTurnID, gateID string,
-		prof BotRuntimeProfile,
-		rawArgs json.RawMessage,
-	) error
-
-	ResolveBotCloudTools(ctx context.Context, caller tenant.Principal, runnerID string, prof BotRuntimeProfile) []llm.ToolSpec
-	PrepareBotCloudTool(
-		ctx context.Context,
-		caller tenant.Principal,
-		sessionID, turnID, runnerID string,
-		prof BotRuntimeProfile,
-		toolName string,
-		rawArgs json.RawMessage,
-	) (handled bool, verdict policy.Verdict, reason string, outboundPreview any, err error)
-	ExecuteBotCloudTool(
-		ctx context.Context,
-		caller tenant.Principal,
-		sessionID, turnID, runnerID string,
-		prof BotRuntimeProfile,
-		toolName string,
-		rawArgs json.RawMessage,
-	) (output string, isError bool, taintTurn bool, concludeTurn bool, err error)
-	OnGateCreated(
-		ctx context.Context,
-		caller tenant.Principal,
-		sessionID, gateID, gateKind, botName, toolName, reason string,
-		rawArgs json.RawMessage,
-	)
-}
-
-type ScopedMemoryHooks interface {
-	ExecuteScopedMemoryTool(
-		ctx context.Context,
-		caller tenant.Principal,
-		sessionID, turnID string,
-		prof BotRuntimeProfile,
-		toolName string,
-		rawArgs json.RawMessage,
-	) (string, error)
-}
-
-type UserProviderResolver interface {
-	ResolveUserProvider(ctx context.Context, caller tenant.Principal) (provider llm.Provider, defaultModel string)
-}
+// TakeoverHandedBack is the result of an approved request_takeover: the user
+// finished on the desktop and handed it back.
+const TakeoverHandedBack = "用户已在远程桌面完成操作并交还控制权；可以先 browser_snapshot 再继续。"
 
 const (
 	ToolMemorySave      = "memory_save"
 	ToolMemoryForget    = "memory_forget"
 	ToolMemoryList      = "memory_list"
 	ToolMemoryRecall    = "memory_recall"
-	ToolWaitFor         = "wait_for"
-	ToolNoUpdate        = "no_update"
 	ToolDeliverFile     = "deliver_file"
 	ToolScheduleCreate  = "schedule_create"
 	ToolNotifyFeishu    = "notify_feishu"
 	ToolRequestTakeover = "request_takeover"
-	ToolSendMessage     = "send_message"
-	ToolHandoff         = "handoff"
 
 	ToolSkillList        = "skill_list"
 	ToolSkillLoad        = "skill_load"
@@ -164,14 +81,10 @@ var intrinsicColleagueTools = map[string]bool{
 	ToolMemoryForget:     true,
 	ToolMemoryList:       true,
 	ToolMemoryRecall:     true,
-	ToolWaitFor:          true,
-	ToolNoUpdate:         true,
 	ToolDeliverFile:      true,
 	ToolScheduleCreate:   true,
 	ToolNotifyFeishu:     true,
 	ToolRequestTakeover:  true,
-	ToolSendMessage:      true,
-	ToolHandoff:          true,
 	ToolSkillList:        true,
 	ToolSkillLoad:        true,
 	ToolSkillSave:        true,
@@ -185,8 +98,9 @@ var intrinsicColleagueTools = map[string]bool{
 	ToolSetAway:          true,
 }
 
-func OfficeBotToolSpecs(explicitAllow map[string]bool) []llm.ToolSpec {
-	base := []llm.ToolSpec{
+// ComputerToolSpecs are the catalogue operations offered on the employee's computer.
+func ComputerToolSpecs() []llm.ToolSpec {
+	return []llm.ToolSpec{
 		{
 			Name: "Read",
 			Description: `Reads a document, report, configuration, or data file from the Office VM workspace (/workspace).
@@ -232,30 +146,7 @@ func OfficeBotToolSpecs(explicitAllow map[string]bool) []llm.ToolSpec {
 			Description: `Stops a running background shell task by task_id.`,
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}`),
 		},
-		{
-			Name:        "TodoWrite",
-			Description: `Tracks structured checklist items on multi-step office or coordination workflows.`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"activeForm":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]}}},"required":["todos"],"additionalProperties":false}`),
-		},
-		{
-			Name:        "AskUserQuestion",
-			Description: `Asks the user structured multiple-choice questions to clarify ambiguous goals or confirm preferences.`,
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multiSelect":{"type":"boolean"}},"required":["question","options"]}}},"required":["questions"],"additionalProperties":false}`),
-		},
 	}
-
-	if len(explicitAllow) > 0 {
-		have := make(map[string]bool, len(base))
-		for _, sp := range base {
-			have[strings.ToLower(sp.Name)] = true
-		}
-		for _, cliSpec := range coding.ToolSpecs(nil) {
-			if !have[strings.ToLower(cliSpec.Name)] && explicitAllow[strings.ToLower(cliSpec.Name)] {
-				base = append(base, cliSpec)
-			}
-		}
-	}
-	return base
 }
 
 func BotIntrinsicToolSpecs() []llm.ToolSpec {
@@ -281,16 +172,6 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 			InputSchema: json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"空格分隔的检索关键词"},"scope":{"type":"string","enum":["all","bot","team"],"description":"可选检索范围，默认 all（检索团队与个人全部常驻及归档记忆）"}}}`),
 		},
 		{
-			Name:        ToolWaitFor,
-			Description: "登记一个自唤醒等待条件（等待指定分钟数、轻办公 VM 后台进程结束、或远端 VCoder Cloud 编程任务完成/待审），登记成功后请直接结束本轮对话；条件触发时系统会自动零协程唤醒你并带回 note。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["event","minutes","note"],"properties":{"event":{"type":"string","enum":["timer","process_exit","vcoder_task"],"description":"唤醒事件类型：timer | process_exit | vcoder_task"},"process_id":{"type":"string","description":"当 event='process_exit' 时填后台进程 ID；当 event='vcoder_task' 时填 vct_xxx 编程任务 ID"},"minutes":{"type":"integer","description":"等待时长或最长超时分钟数（1..1440）"},"note":{"type":"string","description":"留给醒来后的自己的待办说明"}}}`),
-		},
-		{
-			Name:        ToolNoUpdate,
-			Description: "在定时巡检或唤醒任务中，若检查发现一切正常、无新变化需要打扰用户，调用此工具静默完成本轮（不点亮未读红点）。",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string","description":"仅供审计记录的简短检查说明"}}}`),
-		},
-		{
 			Name:        ToolDeliverFile,
 			Description: "将工作区（/workspace）中已生成的报告、脚本或文档登记为正式「交付物」，用户可在抽屉的交付物面板随时查看与下载（无需在回复里大段粘贴文件全文）。",
 			InputSchema: json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"/workspace 下的文件路径"},"note":{"type":"string","description":"简短说明该交付物的内容与用途"}}}`),
@@ -299,16 +180,6 @@ func BotIntrinsicToolSpecs() []llm.ToolSpec {
 			Name:        ToolScheduleCreate,
 			Description: "在用户明确要求建立周期性例行任务时，生成定时调度草案并提交审批卡片（用户确认后生效，每个 Bot 最多 5 个例行任务）。",
 			InputSchema: json.RawMessage(`{"type":"object","required":["name","cron_expr","prompt"],"properties":{"name":{"type":"string","description":"例行任务名称"},"cron_expr":{"type":"string","description":"5段 Cron 表达式（最小间隔 >= 3 分钟），如 0 9 * * 1-5"},"prompt":{"type":"string","description":"每次触发时执行的完整指令与静默/汇报规则"}}}`),
-		},
-		{
-			Name:        ToolSendMessage,
-			Description: "向花名册中的另一位专职 AI 同事发起同步问询并挂起等待其回复（零协程占用，内置最大深度 3 层与互等死锁防护；不要向正在等你回复的同事反向调用）。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["bot","message"],"properties":{"bot":{"type":"string","description":"目标同事名称、Bot ID 或角色标识（如 SWE 工程师 / 代码评审员）"},"message":{"type":"string","description":"要请教或委托核查的具体问题与上下文"}}}`),
-		},
-		{
-			Name:        ToolHandoff,
-			Description: "将整项任务连同当前上下文摘要正式移交给花名册中的专职 AI 同事继续执行，调用成功后你当前的回合将自动收尾。",
-			InputSchema: json.RawMessage(`{"type":"object","required":["bot","task"],"properties":{"bot":{"type":"string","description":"接手同事名称、Bot ID 或角色标识"},"task":{"type":"string","description":"移交后的完整目标、约束与验收标准"}}}`),
 		},
 		{
 			Name:        ToolNotifyFeishu,
@@ -487,7 +358,7 @@ func BotVCoderCloudToolSpecs() []llm.ToolSpec {
 		},
 		{
 			Name:        ToolVCoderTaskDispatch,
-			Description: "将仓库级代码开发、Bug 修复、编译测试或 PR 提审任务派发给 VCoder Cloud（自动唤醒用户的常驻 K8s Coder 工作区，并在物理锁定的独立 Git Worktree ~/.vcoder/worktrees/<repo>-<task_id> 内执行，不触碰开发者主工作树）。派发成功后可配合 wait_for(event='vcoder_task', process_id=task_id) 异步等待完成。",
+			Description: "将仓库级代码开发、Bug 修复、编译测试或 PR 提审任务派发给 VCoder Cloud（自动唤醒用户的常驻 K8s Coder 工作区，并在物理锁定的独立 Git Worktree ~/.vcoder/worktrees/<repo>-<task_id> 内执行，不触碰开发者主工作树）。派发后任务在后台执行，完成时结果会作为消息进入你的收件箱，不需要轮询。",
 			InputSchema: json.RawMessage(`{"type":"object","required":["workspace_name","repo_path","prompt"],"properties":{"workspace_name":{"type":"string","description":"目标常驻 Coder 工作区名称"},"workspace_owner":{"type":"string","description":"可选 Coder 用户名"},"repo_path":{"type":"string","description":"Coder $HOME 下的仓库相对路径，如 workspace/order-svc"},"base_branch":{"type":"string","description":"基准分支，默认 main"},"title":{"type":"string","description":"任务简短标题"},"prompt":{"type":"string","description":"完整的工程需求背景、修改边界与测试验收标准"},"forge_repo":{"type":"string","description":"可选远端 GitHub/Gitea owner/repo，用于单测通过后提交 swe/* PR 审批卡"}}}`),
 		},
 		{
@@ -537,7 +408,7 @@ func IsForgeCloudTool(toolName string) bool {
 
 func IsBotCloudDispatchedTool(toolName string) bool {
 	switch toolName {
-	case ToolDeliverFile, ToolScheduleCreate, ToolSendMessage, ToolHandoff, ToolNotifyFeishu, ToolRequestTakeover,
+	case ToolDeliverFile, ToolScheduleCreate, ToolNotifyFeishu, ToolRequestTakeover,
 		ToolSkillList, ToolSkillLoad, ToolSkillSave, ToolSkillDelete,
 		ToolBotExport, ToolBotUpdateProfile, ToolCreateBot,
 		ToolAppConnect, ToolAppGrant, ToolAppRevoke,

@@ -4,24 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/control/office"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testing.T) {
@@ -69,86 +67,67 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}))
 	defer feishuAPI.Close()
 
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
 	var sweCompleted atomic.Bool
 	var chiefGotReviewerReply atomic.Bool
+	var chiefName, revName, sweName string // set before any message is delivered
 
-	// Scripted LLM routing by Bot persona in SystemPrompt
+	// Each employee is routed by its role in the system prompt and reacts to the
+	// latest inbox entry; tool results end the run.
 	prov := scriptedBotProvider{fn: func(req llm.StreamRequest) llm.StreamResult {
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == session.RoleUser {
-				for _, b := range req.Messages[i].Blocks {
-					if b.Type == "text" {
-						lastUser += b.Text
-					} else if b.Type == "tool_result" {
-						lastUser += b.Content
-					}
-				}
-				break
-			}
+		inbox := m4LatestInbox(req)
+		send := func(to, text string) llm.ToolCall {
+			args, _ := json.Marshal(map[string]string{"to": to, "text": text})
+			return llm.ToolCall{ID: "c_send_" + to + fmt.Sprint(len(text)), Name: agent.ToolSend, Arguments: args}
+		}
+		sleep := llm.StreamResult{Text: "(done)"}
+		if inbox == "" {
+			return sleep
 		}
 
 		switch {
-		case strings.Contains(req.SystemPrompt, "- 角色标识：pr_review"):
-			return llm.StreamResult{
-				Text:       "P0 结论：auth.go 第 42 行缺少互斥锁保护。",
-				StopReason: "end_turn",
+		case strings.Contains(req.SystemPrompt, "岗位：pr_review"):
+			if strings.Contains(inbox, "核查 auth.go") {
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{send(chiefName, "P0 结论：auth.go 第 42 行缺少互斥锁保护。")}}
 			}
+			return sleep
 
-		case strings.Contains(req.SystemPrompt, "- 角色标识：swe"):
-			if strings.Contains(lastUser, "handed back control") {
+		case strings.Contains(req.SystemPrompt, "岗位：swe"):
+			if strings.Contains(inbox, "审批结果") && strings.Contains(inbox, "交还控制权") {
 				sweCompleted.Store(true)
-				return llm.StreamResult{
-					Text:       "感谢完成 SSO 登录！已完成修复并验证通过。",
-					StopReason: "end_turn",
-				}
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{send(chiefName, "感谢完成 SSO 登录！已修复 auth.go 并验证通过。")}}
 			}
-			// SWE Bot hits SSO login gate and requests human desktop takeover!
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{{
+			if strings.Contains(inbox, "互斥锁") {
+				// SWE hits an SSO login wall and asks the user to take over the desktop.
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{{
 					ID:        "c_take_1",
 					Name:      "request_takeover",
 					Arguments: json.RawMessage(`{"reason":"需要登录内部制品库 SSO","url":"https://sso.example.com/login"}`),
-				}},
-				StopReason: "tool_use",
+				}}}
 			}
+			return sleep
 
 		default: // Chief Assistant
-			if strings.Contains(lastUser, "P0 结论：auth.go") {
+			switch {
+			case strings.Contains(inbox, "已修复 auth.go"):
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{send("user", "auth.go 并发问题已修复并验证通过。")}}
+			case strings.Contains(inbox, "P0 结论：auth.go"):
 				chiefGotReviewerReply.Store(true)
-				// Now handoff the fix to SWE Bot!
-				return llm.StreamResult{
-					ToolCalls: []llm.ToolCall{{
-						ID:        "c_handoff_1",
-						Name:      "handoff",
-						Arguments: json.RawMessage(`{"bot":"SWE 工程师","task":"根据评审结论修复 auth.go 第 42 行互斥锁"}`),
-					}},
-					StopReason: "tool_use",
-				}
+				// Delegate the fix to the SWE colleague by messaging it.
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{send(sweName, "根据评审结论修复 auth.go 第 42 行互斥锁")}}
+			case strings.Contains(inbox, "auth.go 的并发问题"):
+				// Acknowledge the user and consult the PR reviewer.
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{
+					send("user", "收到，先请代码评审员核查。"),
+					send(revName, "请快速核查 auth.go 并发安全性"),
+				}}
 			}
-			// First step: consult PR Reviewer via `send_message`!
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{{
-					ID:        "c_ask_rev",
-					Name:      "send_message",
-					Arguments: json.RawMessage(`{"bot":"代码评审员","message":"请快速核查 auth.go 并发安全性"}`),
-				}},
-				StopReason: "tool_use",
-			}
+			return sleep
 		}
 	}}
 
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	runnerMock := &zeroSecretRunnerMock{}
-	engine := office.MustNewEngine(st, runnerMock, prov, loop.Config{})
-	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
+	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("m4-test-vault-key"))
 	cp.FeishuHTTPClient = feishuAPI.Client()
 	cp.HubDir = resolveTestHubDir(t)
@@ -183,7 +162,20 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}
 
 	// 2. Seed Chief, PR Reviewer, and SWE Engineer
-	rpcCall("bot.list", map[string]any{"auto_bootstrap": true})
+	rawList := rpcCall("bot.list", map[string]any{"auto_bootstrap": true})
+	var listOut struct {
+		Bots []bot.Bot `json:"bots"`
+	}
+	_ = json.Unmarshal(rawList, &listOut)
+	var chiefBot bot.Bot
+	for _, b := range listOut.Bots {
+		if b.IsPrimary {
+			chiefBot = b
+		}
+	}
+	if chiefBot.BotID == "" {
+		t.Fatalf("expected an auto-bootstrapped chief, got %s", rawList)
+	}
 	rawRev := rpcCall("bot.create", map[string]any{"template_id": "pr-reviewer"})
 	var revBot bot.Bot
 	_ = json.Unmarshal(rawRev, &revBot)
@@ -191,6 +183,7 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	rawSWE := rpcCall("bot.create", map[string]any{"template_id": "swe-engineer"})
 	var sweBot bot.Bot
 	_ = json.Unmarshal(rawSWE, &sweBot)
+	chiefName, revName, sweName = chiefBot.Name, revBot.Name, sweBot.Name
 
 	// 3. Configure Feishu & bind user via one-time bind code webhook
 	sec := "feishu_secret_xyz"
@@ -232,37 +225,54 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	}
 
 	postFeishuEvent("ev_bind_1", "绑定 "+bindOut.Code)
-	// Send real task FROM Feishu DM -> routes to Chief Assistant -> `send_message` to PR Reviewer -> `handoff` to SWE Bot -> suspends on `request_takeover`!
+	// Real task FROM Feishu DM -> Chief inbox -> `send` to PR Reviewer -> reviewer `send`s back
+	// -> Chief `send`s the fix to SWE -> SWE asks for a desktop takeover (pending takeover action).
 	postFeishuEvent("ev_task_1", "请检查并修复 auth.go 的并发问题")
 	// Duplicate retry with same `event_id` MUST be ignored!
 	postFeishuEvent("ev_task_1", "请检查并修复 auth.go 的并发问题")
 
-	// 4. Wait until SWE Bot suspends on `request_takeover` in Global Pending Inbox (and Feishu card is pushed!)
+	// 4. Wait until SWE's `request_takeover` is a pending takeover action (and a Feishu card is pushed!)
 	var takeoverGate PendingInboxItem
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitFor(t, "SWE takeover action", func() bool {
 		rawInbox := rpcCall("pending.list", map[string]any{})
 		var wrap struct {
 			Items []PendingInboxItem `json:"items"`
 		}
 		_ = json.Unmarshal(rawInbox, &wrap)
-		if len(wrap.Items) == 1 && wrap.Items[0].GateKind == "takeover" {
+		if len(wrap.Items) == 1 && wrap.Items[0].GateKind == agent.ActionTakeover {
 			takeoverGate = wrap.Items[0]
-			if feishuCardPushed.Load() >= 1 {
-				break
-			}
+			return feishuCardPushed.Load() >= 1
 		}
-		time.Sleep(30 * time.Millisecond)
-	}
+		return false
+	})
+	waitSessionIdle(t, cp, sweBot.SessionID)
 
 	if !chiefGotReviewerReply.Load() {
-		t.Fatalf("expected Chief Bot to receive synchronous reply from PR Reviewer via send_message")
+		t.Fatalf("expected Chief Bot to receive the PR Reviewer's reply in its inbox")
 	}
-	if takeoverGate.GateID == "" || takeoverGate.BotID != sweBot.BotID {
-		t.Fatalf("expected SWE Bot takeover gate after Chief handoff, got %+v", takeoverGate)
+	if takeoverGate.GateID == "" || takeoverGate.BotID != sweBot.BotID || takeoverGate.ToolName != "request_takeover" {
+		t.Fatalf("expected SWE Bot takeover action after Chief delegation, got %+v", takeoverGate)
+	}
+	if sess, _ := cp.Agent.Store().GetSession(context.Background(), sweBot.SessionID); sess.Status != agent.SessionWaiting {
+		t.Fatalf("expected SWE session waiting on the takeover, got %q", sess.Status)
 	}
 	if feishuCardPushed.Load() < 1 {
 		t.Fatalf("expected interactive card to be pushed to Feishu")
+	}
+
+	// The duplicate Feishu event reached the chief once; colleague messages carry the sender bot.
+	ctx := context.Background()
+	if in := m4Inbound(t, cp, chiefBot.SessionID, agent.SenderUser); len(in) != 1 || !strings.Contains(in[0], "auth.go 的并发问题") {
+		t.Fatalf("expected exactly one user message on the chief (dedup by event_id), got %q", in)
+	}
+	if in := m4Inbound(t, cp, revBot.SessionID, "bot:"+chiefBot.BotID); len(in) != 1 || !strings.Contains(in[0], "核查 auth.go") {
+		t.Fatalf("expected reviewer inbox message from bot:%s, got %q", chiefBot.BotID, in)
+	}
+	if in := m4Inbound(t, cp, sweBot.SessionID, "bot:"+chiefBot.BotID); len(in) != 1 || !strings.Contains(in[0], "互斥锁") {
+		t.Fatalf("expected SWE inbox message from bot:%s, got %q", chiefBot.BotID, in)
+	}
+	if got := sentToUser(t, cp, chiefBot.SessionID); len(got) != 1 {
+		t.Fatalf("expected the chief to acknowledge the user once so far, got %q", got)
 	}
 
 	// 5. Acquire Desktop Takeover -> verify `browser_*` is blocked while user controls screen -> Release Takeover -> verify auto-resume & Feishu card sync!
@@ -275,10 +285,9 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		t.Fatalf("expected SWE Bot desktop to be marked taken over")
 	}
 	_, _, _, _, prepErr := cp.PrepareBotCloudTool(
-		context.Background(),
+		ctx,
 		tenant.Principal{OrgID: "acme", UserID: "m4-user"},
 		sweBot.SessionID,
-		"",
 		"",
 		office.BotRuntimeProfile{BotID: sweBot.BotID, Name: sweBot.Name},
 		office.ToolBrowserClick,
@@ -293,24 +302,25 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 		"conn_id": "desk_win_1",
 	})
 	if !strings.Contains(string(rawRel), `"resumed_gate":true`) {
-		t.Fatalf("expected takeover.release to auto-resume suspended takeover gate, got %s", string(rawRel))
+		t.Fatalf("expected takeover.release to resolve the pending takeover action, got %s", string(rawRel))
 	}
 
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if sweCompleted.Load() {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	// SWE gets the handback as an action result, reports to the chief, the chief tells the user.
+	waitFor(t, "SWE to resume after desktop handback", sweCompleted.Load)
+	waitFor(t, "chief to report completion", func() bool { return len(sentToUser(t, cp, chiefBot.SessionID)) == 2 })
+	waitSessionIdle(t, cp, sweBot.SessionID)
+	waitSessionIdle(t, cp, chiefBot.SessionID)
+	if got := sentToUser(t, cp, chiefBot.SessionID); !strings.Contains(got[1], "已修复") {
+		t.Fatalf("expected chief to report the fix to the user, got %q", got)
 	}
-	if !sweCompleted.Load() {
-		t.Fatalf("expected SWE Bot to resume and finish turn after desktop handback")
+	if acts, _ := cp.Agent.Store().PendingActions(ctx, sweBot.SessionID); len(acts) != 0 {
+		t.Fatalf("expected no pending actions after handback, got %+v", acts)
 	}
-	if feishuCardPatched.Load() == nil {
-		t.Fatalf("expected Feishu card to be patched/synced when resolved on Desktop")
+	if patched, _ := feishuCardPatched.Load().(string); !strings.Contains(patched, "桌面端") {
+		t.Fatalf("expected Feishu card to be patched as resolved on Desktop, got %q", patched)
 	}
 
-	// 6. Verify late duplicate Feishu button callback on already-resolved gate is a safe no-op!
+	// 6. Verify late duplicate Feishu button callback on already-resolved action is a safe no-op!
 	dupCardBody, _ := json.Marshal(map[string]any{
 		"action": map[string]any{
 			"value": map[string]any{
@@ -328,7 +338,46 @@ func TestM4_CrossBotDelegation_FeishuDualSync_AndDesktopTakeoverResume(t *testin
 	_ = json.NewDecoder(dupResp.Body).Decode(&dupOut)
 	_ = dupResp.Body.Close()
 	toastBytes, _ := json.Marshal(dupOut)
-	if !strings.Contains(string(toastBytes), "已") {
+	if !strings.Contains(string(toastBytes), "已在桌面端或其他入口处理完毕") {
 		t.Fatalf("expected idempotent already-resolved toast on duplicate Feishu callback, got %s", string(toastBytes))
 	}
+	if sweCalls := m4Inbound(t, cp, sweBot.SessionID, "bot:"+chiefBot.BotID); len(sweCalls) != 1 {
+		t.Fatalf("duplicate callback must not re-deliver work, got %q", sweCalls)
+	}
+}
+
+// m4LatestInbox is the text of the newest inbox entry of a model call, or ""
+// when the call follows a tool result.
+func m4LatestInbox(req llm.StreamRequest) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		m := req.Messages[i]
+		if m.Role != llm.RoleUser {
+			continue
+		}
+		var b strings.Builder
+		for _, blk := range m.Blocks {
+			if blk.Type != "text" {
+				return ""
+			}
+			b.WriteString(blk.Text)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// m4Inbound lists the texts a session received from peer.
+func m4Inbound(t *testing.T, cp *ControlPlane, sessionID, peer string) []string {
+	t.Helper()
+	msgs, err := cp.Agent.Store().ListMessages(context.Background(), sessionID, peer, "", 0, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range msgs {
+		if m.Direction == "in" {
+			out = append(out, m.Text)
+		}
+	}
+	return out
 }

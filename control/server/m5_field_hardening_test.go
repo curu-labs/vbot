@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,25 +12,43 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/protocol"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
-type streamAwareProvider struct {
-	fn func(ctx context.Context, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error)
+// m5Inbox returns the newest user-role entry of a model call and whether it is
+// a tool result.
+func m5Inbox(req llm.StreamRequest) (string, bool) {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		m := req.Messages[i]
+		if m.Role != llm.RoleUser {
+			continue
+		}
+		var b strings.Builder
+		toolResult := false
+		for _, blk := range m.Blocks {
+			if blk.Type == "tool_result" {
+				toolResult = true
+			}
+			b.WriteString(blk.Text)
+			b.WriteString(blk.Content)
+		}
+		return b.String(), toolResult
+	}
+	return "", false
 }
 
-func (p streamAwareProvider) StreamTurn(ctx context.Context, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
-	return p.fn(ctx, req, cb)
+func m5Send(to, text string) llm.ToolCall {
+	args, _ := json.Marshal(map[string]string{"to": to, "text": text})
+	return llm.ToolCall{ID: fmt.Sprintf("c_send_%s_%d", to, len(text)), Name: agent.ToolSend, Arguments: args}
 }
 
-func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepCut(t *testing.T) {
+func TestM5_ColleagueDeliverables_UsageAccounting_BotSpec_AndActionExpiry(t *testing.T) {
 	// Mock GitHub API for `repo_list` & `pr_list`
 	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -44,7 +61,7 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 			})
 		case strings.HasPrefix(r.URL.Path, "/repos/acme/vbot/pulls"):
 			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"number": 18, "title": "feat: zero-slot delegation", "state": "open", "html_url": "https://github.example/acme/vbot/pull/18", "user": map[string]any{"login": "octocat"}},
+				{"number": 18, "title": "feat: colleague messaging", "state": "open", "html_url": "https://github.example/acme/vbot/pull/18", "user": map[string]any{"login": "octocat"}},
 			})
 		default:
 			http.NotFound(w, r)
@@ -52,106 +69,49 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 	}))
 	defer ghAPI.Close()
 
-	st, err := sessionsqlite.Open(":memory:", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	var slowStreamStarted = make(chan struct{}, 1)
-	var gotUrgentPrompt atomic.Bool
 	var chiefFinished atomic.Bool
+	var chiefName, revName string // set before any message is delivered
+	usage := llm.Usage{InputTokens: 100, OutputTokens: 40}
 
-	prov := streamAwareProvider{fn: func(ctx context.Context, req llm.StreamRequest, cb llm.StreamCallbacks) (llm.StreamResult, error) {
-		lastUser := ""
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == session.RoleUser {
-				for _, b := range req.Messages[i].Blocks {
-					lastUser += b.Text + b.Content
-				}
-				break
-			}
-		}
-
-		if strings.Contains(req.SystemPrompt, "- 角色标识：pr_review") {
-			if strings.Contains(lastUser, "acme/vbot") && strings.Contains(lastUser, "#18") {
-				return llm.StreamResult{
-					Text:       "已查明 acme/vbot 当前有待审 PR #18（feat: zero-slot delegation）。",
-					StopReason: "end_turn",
-					Usage:      llm.Usage{InputTokens: 120, OutputTokens: 60},
-				}, nil
-			}
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{
+	prov := scriptedBotProvider{fn: func(req llm.StreamRequest) llm.StreamResult {
+		inbox, isToolResult := m5Inbox(req)
+		sleep := llm.StreamResult{Text: "(done)", Usage: usage}
+		if strings.Contains(req.SystemPrompt, "岗位：pr_review") {
+			switch {
+			case isToolResult && strings.Contains(inbox, "feat: colleague messaging"):
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{m5Send(chiefName, "已查明 acme/vbot 当前有待审 PR #18（feat: colleague messaging）。")}, Usage: usage}
+			case !isToolResult && strings.Contains(inbox, "开放 PR"):
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{
 					{ID: "c_rl", Name: "repo_list", Arguments: json.RawMessage(`{}`)},
 					{ID: "c_pl", Name: "pr_list", Arguments: json.RawMessage(`{"repo":"acme/vbot"}`)},
-				},
-				StopReason: "tool_use",
-				Usage:      llm.Usage{InputTokens: 100, OutputTokens: 40},
-			}, nil
+				}, Usage: usage}
+			}
+			return sleep
 		}
 
-		// Urgent `now` interjection test path
-		if strings.Contains(lastUser, "紧急插话：立刻改看 B 方案") {
-			gotUrgentPrompt.Store(true)
-			return llm.StreamResult{
-				Text:       "收到紧急插话，已立即切到 B 方案。",
-				StopReason: "end_turn",
-				Usage:      llm.Usage{InputTokens: 80, OutputTokens: 30},
-			}, nil
-		}
-		if strings.Contains(lastUser, "请长篇输出 A 方案") {
-			if cb.OnTextDelta != nil {
-				cb.OnTextDelta("A 方案第一段半截内容...")
-			}
-			select {
-			case slowStreamStarted <- struct{}{}:
-			default:
-			}
-			<-ctx.Done()
-			return llm.StreamResult{}, ctx.Err()
-		}
-
-		// Chief Assistant: zero-slot `send_message` -> `deliver_file` -> complete
-		if strings.Contains(lastUser, "已登记交付物") {
+		// Chief Assistant: `send` to the reviewer -> reply arrives in its inbox -> `deliver_file` -> report.
+		switch {
+		case isToolResult && strings.Contains(inbox, "已登记交付物"):
 			chiefFinished.Store(true)
-			return llm.StreamResult{
-				Text:       "已汇总 PR #18 结论并沉淀交付报告。",
-				StopReason: "end_turn",
-				Usage:      llm.Usage{InputTokens: 150, OutputTokens: 50},
-			}, nil
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{m5Send("user", "已汇总 PR #18 结论并沉淀交付报告。")}, Usage: usage}
+		case !isToolResult && strings.Contains(inbox, "PR #18"):
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{{
+				ID:        "c_deliv",
+				Name:      "deliver_file",
+				Arguments: json.RawMessage(`{"path":"reports/pr-18-audit.md","note":"PR #18 审查汇总报告"}`),
+			}}, Usage: usage}
+		case !isToolResult && strings.Contains(inbox, "交付物报告"):
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{
+				m5Send("user", "收到，我先请代码评审员查一下。"),
+				m5Send(revName, "请列出已授权仓库和开放 PR"),
+			}, Usage: usage}
 		}
-		if strings.Contains(lastUser, "PR #18") {
-			return llm.StreamResult{
-				ToolCalls: []llm.ToolCall{{
-					ID:        "c_deliv",
-					Name:      "deliver_file",
-					Arguments: json.RawMessage(`{"path":"reports/pr-18-audit.md","note":"PR #18 审查汇总报告"}`),
-				}},
-				StopReason: "tool_use",
-				Usage:      llm.Usage{InputTokens: 140, OutputTokens: 40},
-			}, nil
-		}
-		return llm.StreamResult{
-			ToolCalls: []llm.ToolCall{{
-				ID:        "c_ask_rev",
-				Name:      "send_message",
-				Arguments: json.RawMessage(`{"bot":"代码评审员","message":"请列出已授权仓库和开放 PR"}`),
-			}},
-			StopReason: "tool_use",
-			Usage:      llm.Usage{InputTokens: 110, OutputTokens: 35},
-		}, nil
+		return sleep
 	}}
 
-	// Strictly enforce MaxConcurrentTurnsPerUser = 1 to prove `send_message` holds ZERO turn slots while parked!
-	strictLimiter := tenant.NewLimiter(tenant.QuotaConfig{
-		MaxConcurrentTurnsPerUser: 1,
-		MaxTokensPerMinutePerUser: 500_000,
-	})
 	authn := tenant.NewAuthenticator("")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	engine := office.MustNewEngine(st, &zeroSecretRunnerMock{}, prov, loop.Config{Limiter: strictLimiter})
-	cp := NewAuthenticatedControlPlane(st, hub, engine, authn)
+	cp := newTestCP(t, prov, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("m5-test-vault-key"))
 	cp.AllowPrivateEndpoints = true
 	cp.HubDir = resolveTestHubDir(t)
@@ -190,7 +150,12 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 		Bots []bot.Bot `json:"bots"`
 	}
 	_ = json.Unmarshal(rawBots, &listWrap)
-	chief := listWrap.Bots[0]
+	var chief bot.Bot
+	for _, b := range listWrap.Bots {
+		if b.IsPrimary {
+			chief = b
+		}
+	}
 
 	rawRev := mustRPC("bot.create", map[string]any{"template_id": "pr-reviewer"})
 	var revBot bot.Bot
@@ -213,88 +178,33 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 		"enabled":       true,
 	})
 
-	// 2. Submit turn to Chief with `MaxConcurrentTurnsPerUser = 1` -> parks on `send_message` -> Reviewer runs `repo_list` + `pr_list` -> wakes Chief -> Chief calls `deliver_file`!
+	chiefName, revName = chief.Name, revBot.Name
+
+	// 2. Chief `send`s to the PR Reviewer -> Reviewer runs `repo_list` + `pr_list` and `send`s back
+	// -> the reply lands in the Chief's inbox -> Chief calls `deliver_file` and reports.
 	mustRPC("turn.submit", map[string]any{
 		"session_id": chief.SessionID,
 		"prompt":     "请找代码评审员查一下仓库和开放 PR，并生成交付物报告",
 	})
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && !chiefFinished.Load() {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !chiefFinished.Load() {
-		t.Fatalf("expected Chief Bot to finish after zero-slot send_message delegation + deliver_file")
-	}
+	waitFor(t, "chief to finish after colleague reply + deliver_file", chiefFinished.Load)
+	waitFor(t, "chief final report", func() bool { return len(sentToUser(t, cp, chief.SessionID)) == 2 })
+	waitSessionIdle(t, cp, chief.SessionID)
+	waitSessionIdle(t, cp, revBot.SessionID)
 
-	// 3. Verify Deliverable (`G1`) & Per-Bot Token Accounting + Budget Breaker (`G3`)
+	// 3. Verify Deliverable (`G1`) & Per-Bot Token Accounting (`G3`)
 	rawDeliv := mustRPC("bot.deliverables.list", map[string]any{"bot_id": chief.BotID})
 	if !strings.Contains(string(rawDeliv), "/workspace/reports/pr-18-audit.md") {
 		t.Fatalf("expected normalized deliverable path in bot.deliverables.list, got %s", string(rawDeliv))
 	}
 
 	rawUsage := mustRPC("bot.usage.get", map[string]any{"bot_id": chief.BotID})
-	var usage bot.BotUsageSummary
-	_ = json.Unmarshal(rawUsage, &usage)
-	if usage.TodayTotalTokens <= 0 || usage.TodayTurns < 1 {
-		t.Fatalf("expected positive token accounting on Chief Bot, got %+v", usage)
+	var usageOut bot.BotUsageSummary
+	_ = json.Unmarshal(rawUsage, &usageOut)
+	if usageOut.TodayTotalTokens <= 0 || usageOut.TodayTurns < 1 {
+		t.Fatalf("expected positive token accounting on Chief Bot, got %+v", usageOut)
 	}
 
-	// Trip daily budget breaker (`limit = 10` < `TodayTotalTokens`)
-	mustRPC("bot.usage.set_limit", map[string]any{
-		"bot_id":            chief.BotID,
-		"daily_token_limit": 10,
-	})
-	mustRPC("turn.submit", map[string]any{
-		"session_id": chief.SessionID,
-		"prompt":     "测试超预算熔断",
-	})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		m, _ := st.GetSession(context.Background(), chief.SessionID)
-		if m.TurnStatus == session.TurnFailed {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	mAfterBudget, _ := st.GetSession(context.Background(), chief.SessionID)
-	if mAfterBudget.TurnStatus != session.TurnFailed {
-		t.Fatalf("expected turn to trip daily token budget circuit breaker, got status=%s", mAfterBudget.TurnStatus)
-	}
-	// Reset budget to unlimited (`0`)
-	mustRPC("bot.usage.set_limit", map[string]any{"bot_id": chief.BotID, "daily_token_limit": 0})
-
-	// 4. Verify `now` priority urgent interjection (`step_cut` preserving partial text + immediate switch, `G6`)
-	mustRPC("turn.submit", map[string]any{
-		"session_id": chief.SessionID,
-		"prompt":     "请长篇输出 A 方案",
-	})
-	<-slowStreamStarted
-	mustRPC("turn.submit", map[string]any{
-		"session_id": chief.SessionID,
-		"prompt":     "紧急插话：立刻改看 B 方案",
-		"priority":   "now",
-	})
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && !gotUrgentPrompt.Load() {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !gotUrgentPrompt.Load() {
-		t.Fatalf("expected `now` urgent steering to cut active stream (`step_cut`) and run B plan immediately")
-	}
-	chain, _ := st.ProjectActiveChain(context.Background(), chief.SessionID)
-	foundPartial := false
-	for _, e := range chain {
-		for _, b := range e.Blocks {
-			if strings.Contains(b.Text, "A 方案第一段半截内容") {
-				foundPartial = true
-			}
-		}
-	}
-	if !foundPartial {
-		t.Fatalf("expected `step_cut` to preserve partial streamed output in session transcript")
-	}
-
-	// 5. Verify `vcoderbot.grok/1` `BotSpec` Export & Import (`G4`) + Progressive Routine `run_now` (`G2`)
+	// 4. Verify `vcoderbot.grok/1` `BotSpec` Export & Import (`G4`) + imported routines start disabled (`G2`)
 	mustRPC("bot.schedules.save", map[string]any{
 		"bot_id":    revBot.BotID,
 		"name":      "每日早间 PR 巡检",
@@ -323,21 +233,89 @@ func TestM5_ZeroSlotDelegation_Deliverables_BudgetBreaker_BotSpec_AndUrgentStepC
 		t.Fatalf("expected imported routine to start disabled until Dry Run, got %+v", schedWrap.Schedules)
 	}
 
-	// 6. Verify 24h stale checkpoint expiry (`G7`)
-	staleSess, _ := st.CreateSession(context.Background(), session.SessionMeta{OrgID: "acme", UserID: "m5-user"})
-	_, _ = st.TryStartTurn(context.Background(), staleSess.SessionID, "turn_stale_1")
-	_ = st.SaveCheckpoint(context.Background(), session.TurnCheckpoint{
-		GateID:      "appr_stale_25h",
-		GateKind:    "approval",
-		SessionID:   staleSess.SessionID,
-		OrgID:       "acme",
-		UserID:      "m5-user",
-		TurnID:      "turn_stale_1",
-		CreatedAtMs: time.Now().Add(-25 * time.Hour).UnixMilli(),
+	// 5. Unanswered pending actions expire on the scheduler tick and the employee is told (`G7`).
+	ctx := context.Background()
+	stale, err := cp.Agent.Store().CreateAction(ctx, agent.Action{
+		SessionID: revBot.SessionID,
+		Kind:      agent.ActionApproval,
+		ToolName:  "pr_comment",
+		Arguments: json.RawMessage(`{"repo":"acme/vbot","pr_number":18,"body":"LGTM"}`),
+		Reason:    "comment on PR",
 	})
-	cp.TickScheduler(context.Background(), time.Now())
-	staleAfter, _ := st.GetSession(context.Background(), staleSess.SessionID)
-	if staleAfter.TurnStatus != session.TurnFailed {
-		t.Fatalf("expected 25h-old checkpoint to be reaped by TickScheduler, got status=%s", staleAfter.TurnStatus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.TickScheduler(ctx, time.Now().Add(8*24*time.Hour))
+	if acts, _ := cp.Agent.Store().PendingActions(ctx, revBot.SessionID); len(acts) != 0 {
+		t.Fatalf("expected stale action to be expired by TickScheduler, got %+v", acts)
+	}
+	if a, _ := cp.Agent.Store().GetAction(ctx, stale.ActionID); a.Status == "pending" {
+		t.Fatalf("expected stale action to leave pending, got %+v", a)
+	}
+	waitSessionIdle(t, cp, revBot.SessionID)
+	if _, rerr := rpcCall("approval.respond", map[string]any{"approval_id": stale.ActionID, "decision": "allow_once"}); rerr == nil {
+		t.Fatalf("expected approving an expired action to fail")
+	}
+}
+
+// The per-bot daily token budget (`G3`) stops the employee before its next model call.
+func TestM5_DailyBudgetBreakerStopsEmployee(t *testing.T) {
+	var calls atomic.Int32
+	prov := scriptedBotProvider{fn: func(req llm.StreamRequest) llm.StreamResult {
+		calls.Add(1)
+		if inbox, isToolResult := m5Inbox(req); !isToolResult && strings.Contains(inbox, "用户发来消息") {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{m5Send("user", "好的。")}, Usage: llm.Usage{InputTokens: 300, OutputTokens: 100}}
+		}
+		return llm.StreamResult{Text: "(done)"}
+	}}
+	authn := tenant.NewAuthenticator("")
+	cp := newTestCP(t, prov, runner.NewClusterHub("", runner.HubOptions{Authenticator: authn}), nil, authn)
+	cp.HubDir = resolveTestHubDir(t)
+	h := cp.Handler()
+	mustRPC := func(method string, params any) json.RawMessage {
+		t.Helper()
+		f := callRPC(t, h, "acme:m5-budget", method, params)
+		if f.Error != nil {
+			t.Fatalf("rpc %s failed: [%d] %s", method, f.Error.Code, f.Error.Message)
+		}
+		return f.Result
+	}
+
+	var created bot.Bot
+	_ = json.Unmarshal(mustRPC("bot.create", map[string]any{"template_id": "pr-reviewer"}), &created)
+	mustRPC("turn.submit", map[string]any{"session_id": created.SessionID, "prompt": "第一件事"})
+	waitFor(t, "first reply", func() bool { return len(sentToUser(t, cp, created.SessionID)) == 1 })
+	waitSessionIdle(t, cp, created.SessionID)
+
+	// Trip the breaker (`limit = 10` < today's tokens).
+	mustRPC("bot.usage.set_limit", map[string]any{"bot_id": created.BotID, "daily_token_limit": 10})
+	before := calls.Load()
+	ctx := context.Background()
+	seq, _ := cp.Agent.Store().LatestEventSeq(ctx, created.SessionID)
+	mustRPC("turn.submit", map[string]any{"session_id": created.SessionID, "prompt": "测试超预算熔断"})
+	waitFor(t, "budget breaker turn_failed", func() bool {
+		evs, _ := cp.Agent.Store().ListEventsSince(ctx, created.SessionID, seq)
+		for _, e := range evs {
+			if e.Kind == "turn_failed" && strings.Contains(string(e.Payload), "预算") {
+				return true
+			}
+		}
+		return false
+	})
+	if calls.Load() != before {
+		t.Fatalf("expected no model call over budget")
+	}
+	// The refused run must not spin: the loop settles.
+	waitFor(t, "loop to stop after the breaker", func() bool { return !cp.Agent.Running(created.SessionID) })
+	time.Sleep(50 * time.Millisecond)
+	evs, _ := cp.Agent.Store().ListEventsSince(ctx, created.SessionID, seq)
+	failed := 0
+	for _, e := range evs {
+		if e.Kind == "turn_failed" {
+			failed++
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("expected exactly one turn_failed for the over-budget message, got %d", failed)
 	}
 }

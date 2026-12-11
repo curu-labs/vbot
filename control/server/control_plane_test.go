@@ -1,8 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,72 +13,62 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
-	"github.com/curu-labs/vbot-controld/control/office"
+	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/sso"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	sandboxprovider "github.com/curu-labs/vbot-controld/sandbox-provider"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
+	"github.com/curu-labs/vbot-controld/sandbox-provider"
 	"github.com/curu-labs/vbot-controld/sandbox-provider/local"
 )
 
-type noopProvider struct{}
-
-func (noopProvider) StreamTurn(_ context.Context, _ llm.StreamRequest, _ llm.StreamCallbacks) (llm.StreamResult, error) {
-	return llm.StreamResult{Text: "ok"}, nil
+// cpTestSharedDB opens a file-backed SQLite database shared by several pods.
+func cpTestSharedDB(t *testing.T, name string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
-func callRPC(t *testing.T, h http.Handler, token, method string, params any) protocol.RawFrame {
+// cpTestPodCP builds one pod's control plane on the shared database.
+func cpTestPodCP(t *testing.T, db *sql.DB, hub *runner.Hub, authn *tenant.Authenticator) *ControlPlane {
 	t.Helper()
-	rawParams, _ := json.Marshal(params)
-	body, _ := json.Marshal(protocol.RawFrame{
-		JSONRPC: "2.0",
-		ID:      json.RawMessage(`"req_1"`),
-		Method:  method,
-		Params:  rawParams,
+	st, err := agent.NewStore(db, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewAuthenticatedControlPlane(agent.New(st, nil, hub, agent.Config{}), hub, noopProvider{}, authn)
+}
+
+func cpTestSandboxes(t *testing.T, authn *tenant.Authenticator, hub *runner.Hub) *sandboxprovider.Manager {
+	return sandboxprovider.NewManager(local.NewDriver("", t.TempDir()), authn, hub, sandboxprovider.ManagerConfig{
+		ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
+		MaxSandboxesPerUser: 2,
+		IdleTTL:             15 * time.Minute,
+		WaitForRunnerOnline: false,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/rpc", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("unexpected status %d: %s", rec.Code, rec.Body.String())
-	}
-	var out protocol.RawFrame
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatalf("decode rpc frame: %v", err)
-	}
-	return out
 }
 
 func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
-	store, err := session.NewMemoryStore(), error(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	authn := tenant.NewAuthenticator("test-web-bot-secret")
 	exp := time.Now().Add(time.Hour).Unix()
-	aliceTok, err := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
+	alice := tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp}
+	bob := tenant.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp}
+	aliceTok, err := authn.SignToken(alice)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobTok, err := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_bob", ExpUnix: exp})
+	bobTok, err := authn.SignToken(bob)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 
 	webDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<!doctype html><title>VCoder Web Bot</title>"), 0o644); err != nil {
@@ -87,144 +77,119 @@ func TestControlPlaneWebBotEndpointsAndTenantIsolation(t *testing.T) {
 	cp.WebDistDir = webDir
 	handler := cp.Handler()
 
-	// 1. Verify CORS preflight on /rpc and SPA fallback on /
-	optReq := httptest.NewRequest(http.MethodOptions, "/rpc", nil)
+	// 1. CORS preflight on /rpc and SPA fallback on /.
 	optRec := httptest.NewRecorder()
-	handler.ServeHTTP(optRec, optReq)
+	handler.ServeHTTP(optRec, httptest.NewRequest(http.MethodOptions, "/rpc", nil))
 	if optRec.Code != http.StatusNoContent || optRec.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("expected CORS 204 preflight, got %d", optRec.Code)
 	}
-
-	spaReq := httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil)
 	spaRec := httptest.NewRecorder()
-	handler.ServeHTTP(spaRec, spaReq)
+	handler.ServeHTTP(spaRec, httptest.NewRequest(http.MethodGet, "/sessions/sess_123", nil))
 	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "VCoder Web Bot") {
 		t.Fatalf("expected SPA index.html fallback, got %d: %s", spaRec.Code, spaRec.Body.String())
 	}
 
-	// 2. Alice creates a session, appends user + assistant messages, updates mode & model
-	createResp := callRPC(t, handler, aliceTok, "session.create", map[string]any{
-		"runner_id":       "runner-desktop-alice",
-		"model":           "claude-sonnet-5.5",
-		"permission_mode": "default",
-	})
-	if createResp.Error != nil {
-		t.Fatalf("session.create failed: %+v", createResp.Error)
-	}
-	var created protocol.SessionCreateResult
-	_ = json.Unmarshal(createResp.Result, &created)
-
-	_, err = store.AppendEntry(context.Background(), session.Entry{
-		SessionID: created.SessionID,
-		Role:      session.RoleUser,
-		Blocks:    []session.ContentBlock{{Type: "text", Text: "重构 Web Bot 网关与多租户连接池"}},
-	})
+	// 2. Alice's and Bob's resident sessions, with a seeded chat exchange for Alice.
+	ctx := context.Background()
+	st := cp.Agent.Store()
+	aliceSess, err := st.CreateSession(ctx, agent.Session{OrgID: alice.OrgID, UserID: alice.UserID, RunnerID: "runner-desktop-alice", Model: "claude-sonnet-5.5"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = store.SetTodos(context.Background(), created.SessionID, []session.TodoItem{
-		{Content: "对齐 RPC 协议", Status: "completed"},
-	})
-
-	// Bob creates his own session
-	bobCreate := callRPC(t, handler, bobTok, "session.create", map[string]any{
-		"runner_id": "runner-vm-shared",
-		"model":     "claude-sonnet-5.5",
-	})
-	if bobCreate.Error != nil {
-		t.Fatalf("bob session.create failed: %+v", bobCreate.Error)
+	for _, m := range []agent.ChatMessage{
+		{SessionID: aliceSess.SessionID, Direction: "in", Peer: agent.SenderUser, Text: "重构 Web Bot 网关与多租户连接池"},
+		{SessionID: aliceSess.SessionID, Direction: "out", Peer: agent.SenderUser, Text: "收到，先对齐 RPC 协议"},
+	} {
+		if _, err := st.AppendMessage(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bobSess, err := st.CreateSession(ctx, agent.Session{OrgID: bob.OrgID, UserID: bob.UserID, RunnerID: "runner-vm-shared"})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// 3. Alice's `session.list` only sees Alice's session with extracted title
+	// 3. session.list only returns the caller's own sessions.
+	var listed struct {
+		Sessions []sessionView `json:"sessions"`
+	}
 	listResp := callRPC(t, handler, aliceTok, "session.list", map[string]any{"limit": 20})
 	if listResp.Error != nil {
 		t.Fatalf("session.list failed: %+v", listResp.Error)
 	}
-	var listed struct {
-		Sessions []session.SessionSummary `json:"sessions"`
-	}
 	_ = json.Unmarshal(listResp.Result, &listed)
-	if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != created.SessionID {
+	if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != aliceSess.SessionID {
 		t.Fatalf("expected exactly Alice's session, got %+v", listed.Sessions)
 	}
-	if listed.Sessions[0].Title != "重构 Web Bot 网关与多租户连接池" {
-		t.Fatalf("unexpected extracted title: %q", listed.Sessions[0].Title)
+	bobList := callRPC(t, handler, bobTok, "session.list", map[string]any{})
+	_ = json.Unmarshal(bobList.Result, &listed)
+	if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != bobSess.SessionID {
+		t.Fatalf("expected exactly Bob's session, got %+v", listed.Sessions)
 	}
 
-	// 4. Bob cannot read or mutate Alice's session (`CodeForbidden`)
-	forbidHist := callRPC(t, handler, bobTok, "session.history", map[string]any{"session_id": created.SessionID})
-	if forbidHist.Error == nil || forbidHist.Error.Code != CodeForbidden {
-		t.Fatalf("expected CodeForbidden when Bob reads Alice's history, got %+v", forbidHist.Error)
+	// 4. Bob cannot read or mutate Alice's session.
+	for _, method := range []string{"session.history", "session.get", "session.delete"} {
+		resp := callRPC(t, handler, bobTok, method, map[string]any{"session_id": aliceSess.SessionID})
+		if resp.Error == nil || resp.Error.Code != CodeForbidden {
+			t.Fatalf("expected CodeForbidden when Bob calls %s on Alice's session, got %+v", method, resp.Error)
+		}
+	}
+	bobModel := callRPC(t, handler, bobTok, "session.set_model", map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
+	if bobModel.Error == nil || bobModel.Error.Code != CodeForbidden {
+		t.Fatalf("expected CodeForbidden on Bob's session.set_model, got %+v", bobModel.Error)
 	}
 
-	// 5. Alice reads `session.history`, updates `session.set_mode` + `session.set_model`, and deletes
-	histResp := callRPC(t, handler, aliceTok, "session.history", map[string]any{"session_id": created.SessionID})
+	// 5. Alice reads history, switches model, and deletes.
+	histResp := callRPC(t, handler, aliceTok, "session.history", map[string]any{"session_id": aliceSess.SessionID})
 	if histResp.Error != nil {
 		t.Fatalf("session.history failed: %+v", histResp.Error)
 	}
-	var histPayload struct {
-		Session session.SessionMeta `json:"session"`
-		Entries []session.Entry     `json:"entries"`
-		Todos   []session.TodoItem  `json:"todos"`
+	var hist struct {
+		Session sessionView     `json:"session"`
+		Entries []chatEntryView `json:"entries"`
 	}
-	_ = json.Unmarshal(histResp.Result, &histPayload)
-	if len(histPayload.Entries) != 1 || len(histPayload.Todos) != 1 {
-		t.Fatalf("unexpected history payload: %+v", histPayload)
-	}
-
-	modeResp := callRPC(t, handler, aliceTok, "session.set_mode", map[string]any{
-		"session_id":      created.SessionID,
-		"permission_mode": "plan",
-	})
-	if modeResp.Error != nil {
-		t.Fatalf("session.set_mode failed: %+v", modeResp.Error)
+	_ = json.Unmarshal(histResp.Result, &hist)
+	if hist.Session.SessionID != aliceSess.SessionID || len(hist.Entries) != 2 ||
+		hist.Entries[0].Role != "user" || hist.Entries[1].Role != "assistant" ||
+		hist.Entries[0].Blocks[0]["text"] != "重构 Web Bot 网关与多租户连接池" {
+		t.Fatalf("unexpected history payload: %+v", hist)
 	}
 
-	modelResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{
-		"session_id": created.SessionID,
-		"model":      "claude-opus-5.5",
-	})
+	modelResp := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": aliceSess.SessionID, "model": "claude-opus-5.5"})
 	if modelResp.Error != nil {
 		t.Fatalf("session.set_model failed: %+v", modelResp.Error)
 	}
+	badModel := callRPC(t, handler, aliceTok, "session.set_model", map[string]any{"session_id": aliceSess.SessionID, "model": "not-a-platform-model"})
+	if badModel.Error == nil {
+		t.Fatalf("expected unknown platform model to be rejected")
+	}
+	var got sessionView
+	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.get", map[string]any{"session_id": aliceSess.SessionID}).Result, &got)
+	if got.Model != "claude-opus-5.5" {
+		t.Fatalf("expected model switched to claude-opus-5.5, got %q", got.Model)
+	}
 
-	delResp := callRPC(t, handler, aliceTok, "session.delete", map[string]any{"session_id": created.SessionID})
+	delResp := callRPC(t, handler, aliceTok, "session.delete", map[string]any{"session_id": aliceSess.SessionID})
 	if delResp.Error != nil {
 		t.Fatalf("session.delete failed: %+v", delResp.Error)
 	}
-	afterDel := callRPC(t, handler, aliceTok, "session.list", map[string]any{})
-	_ = json.Unmarshal(afterDel.Result, &listed)
+	_ = json.Unmarshal(callRPC(t, handler, aliceTok, "session.list", map[string]any{}).Result, &listed)
 	if len(listed.Sessions) != 0 {
 		t.Fatalf("expected 0 sessions after delete, got %+v", listed.Sessions)
 	}
 }
 
 func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
-	store, err := session.NewMemoryStore(), error(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	authn := tenant.NewAuthenticator("enterprise-sso-jwt-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.DevSSO = true
-
-	localDrv := local.NewDriver("", t.TempDir())
-	cp.Sandboxes = sandboxprovider.NewManager(localDrv, authn, hub, sandboxprovider.ManagerConfig{
-		ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
-		MaxSandboxesPerUser: 2,
-		IdleTTL:             15 * time.Minute,
-		WaitForRunnerOnline: false,
-	})
+	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 	h := cp.Handler()
 
-	// 1. Check `/auth/config` reports SSO & sandbox pool availability
-	cfgReq := httptest.NewRequest(http.MethodGet, "/auth/config", nil)
+	// 1. `/auth/config` reports SSO & sandbox pool availability.
 	cfgRec := httptest.NewRecorder()
-	h.ServeHTTP(cfgRec, cfgReq)
+	h.ServeHTTP(cfgRec, httptest.NewRequest(http.MethodGet, "/auth/config", nil))
 	if cfgRec.Code != http.StatusOK {
 		t.Fatalf("unexpected /auth/config status: %d", cfgRec.Code)
 	}
@@ -234,10 +199,9 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 		t.Fatalf("unexpected auth config: %+v", authCfg)
 	}
 
-	// 2. Trigger `/auth/login` redirect and extract issued fragment JWT
-	loginReq := httptest.NewRequest(http.MethodGet, "/auth/login?origin=https://bot.example.com&org=org_acme&user=chen.li@example.com", nil)
+	// 2. `/auth/login` redirects with a fragment JWT.
 	loginRec := httptest.NewRecorder()
-	h.ServeHTTP(loginRec, loginReq)
+	h.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login?origin=https://bot.example.com&org=org_acme&user=chen.li@example.com", nil))
 	if loginRec.Code != http.StatusFound {
 		t.Fatalf("expected 302 Found on /auth/login, got %d", loginRec.Code)
 	}
@@ -252,7 +216,7 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 		t.Fatalf("missing vcoder_jwt in redirect fragment %q", loc)
 	}
 
-	// 3. Verify `auth.whoami` with issued SSO JWT
+	// 3. `auth.whoami` with the issued SSO JWT.
 	whoResp := callRPC(t, h, ssoJWT, "auth.whoami", map[string]any{})
 	if whoResp.Error != nil {
 		t.Fatalf("auth.whoami failed: %+v", whoResp.Error)
@@ -263,34 +227,28 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
-	// 4. Auto-provision a Cloud Sandbox VM via `session.create(runner_id="auto:vm")`
-	sessResp := callRPC(t, h, ssoJWT, "session.create", map[string]any{
-		"runner_id": "auto:vm",
-		"model":     "claude-sonnet-5.5",
-	})
-	if sessResp.Error != nil {
-		t.Fatalf("session.create(auto:vm) failed: %+v", sessResp.Error)
+	// 4. Hiring an employee on `auto:vm` provisions the user's Cloud Machine.
+	botResp := callRPC(t, h, ssoJWT, "bot.create", map[string]any{"name": "研发助理", "runner_id": "auto:vm", "model": "claude-sonnet-5.5"})
+	if botResp.Error != nil {
+		t.Fatalf("bot.create(auto:vm) failed: %+v", botResp.Error)
 	}
-	var sessCreated protocol.SessionCreateResult
-	_ = json.Unmarshal(sessResp.Result, &sessCreated)
+	var created bot.Bot
+	_ = json.Unmarshal(botResp.Result, &created)
 
-	metaResp := callRPC(t, h, ssoJWT, "session.get", map[string]any{"session_id": sessCreated.SessionID})
-	var sessMeta session.SessionMeta
-	_ = json.Unmarshal(metaResp.Result, &sessMeta)
-	if !strings.HasPrefix(sessMeta.RunnerID, "vm-") {
-		t.Fatalf("expected auto:vm session to bind vm-* sandbox, got %q", sessMeta.RunnerID)
+	var sessMeta sessionView
+	_ = json.Unmarshal(callRPC(t, h, ssoJWT, "session.get", map[string]any{"session_id": created.SessionID}).Result, &sessMeta)
+	if !strings.HasPrefix(sessMeta.RunnerID, "vm-") || sessMeta.BotID != created.BotID {
+		t.Fatalf("expected auto:vm employee session to bind vm-* sandbox, got %+v", sessMeta)
 	}
 
-	// 5. Verify `sandbox.list` & `sandbox.release`
-	sbListResp := callRPC(t, h, ssoJWT, "sandbox.list", map[string]any{})
+	// 5. `sandbox.list` & `sandbox.release`.
 	var sbListed struct {
 		Sandboxes []sandboxprovider.SandboxInstance `json:"sandboxes"`
 	}
-	_ = json.Unmarshal(sbListResp.Result, &sbListed)
+	_ = json.Unmarshal(callRPC(t, h, ssoJWT, "sandbox.list", map[string]any{}).Result, &sbListed)
 	if len(sbListed.Sandboxes) != 1 || sbListed.Sandboxes[0].SandboxID != sessMeta.RunnerID {
 		t.Fatalf("unexpected sandbox.list: %+v", sbListed.Sandboxes)
 	}
-
 	relResp := callRPC(t, h, ssoJWT, "sandbox.release", map[string]any{"sandbox_id": sessMeta.RunnerID})
 	if relResp.Error != nil {
 		t.Fatalf("sandbox.release failed: %+v", relResp.Error)
@@ -298,39 +256,17 @@ func TestControlPlaneSSOLoginAndDynamicSandboxVMProvisioning(t *testing.T) {
 }
 
 func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testing.T) {
-	store, err := session.NewMemoryStore(), error(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	authn := tenant.NewAuthenticator("hardened-control-plane-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
 	bobTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
-	deviceTok, _ := authn.SignToken(tenant.Principal{
-		OrgID:    "org_acme",
-		UserID:   "alice",
-		RunnerID: "runner-device-01",
-		ExpUnix:  exp,
-	})
+	deviceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "alice", RunnerID: "runner-device-01", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, noopProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.DevSSO = true
 	cp.AllowedOrigins = []string{"https://bot.example.com"}
-	cp.Sandboxes = sandboxprovider.NewManager(
-		local.NewDriver("", t.TempDir()),
-		authn,
-		hub,
-		sandboxprovider.ManagerConfig{
-			ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
-			MaxSandboxesPerUser: 2,
-			IdleTTL:             15 * time.Minute,
-			WaitForRunnerOnline: false,
-		},
-	)
+	cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 	h := cp.Handler()
 
 	// 1. Runner device JWTs MUST be rejected on client `/rpc` and `/ws/client`.
@@ -346,83 +282,58 @@ func TestControlPlaneDeviceTokenRejectionOriginAllowlistAndVMOwnership(t *testin
 		t.Fatalf("expected 401 on /ws/client with runner device token, got %d", wsRec.Code)
 	}
 
-	// 2. `/auth/login` enforces `AllowedOrigins` (blocks foreign open redirects, permits allowlisted & loopback).
-	badLogin := httptest.NewRequest(http.MethodGet, "/auth/login?origin=https://evil.attacker.example", nil)
+	// 2. `/auth/login` enforces `AllowedOrigins`.
 	badLoginRec := httptest.NewRecorder()
-	h.ServeHTTP(badLoginRec, badLogin)
+	h.ServeHTTP(badLoginRec, httptest.NewRequest(http.MethodGet, "/auth/login?origin=https://evil.attacker.example", nil))
 	if badLoginRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request for untrusted return origin, got %d", badLoginRec.Code)
 	}
-	goodLogin := httptest.NewRequest(http.MethodGet, "/auth/login?origin=http://127.0.0.1:19527", nil)
 	goodLoginRec := httptest.NewRecorder()
-	h.ServeHTTP(goodLoginRec, goodLogin)
+	h.ServeHTTP(goodLoginRec, httptest.NewRequest(http.MethodGet, "/auth/login?origin=http://127.0.0.1:19527", nil))
 	if goodLoginRec.Code != http.StatusFound {
 		t.Fatalf("expected 302 Found for loopback desktop origin, got %d", goodLoginRec.Code)
 	}
 
-	// 3. Alice provisions a Cloud Sandbox VM; Bob in the same org CANNOT bind a session or read files on Alice's VM!
-	aliceSess := callRPC(t, h, aliceTok, "session.create", map[string]any{"runner_id": "auto:vm"})
-	if aliceSess.Error != nil {
-		t.Fatalf("alice auto:vm failed: %+v", aliceSess.Error)
+	// 3. Alice's employee gets her Cloud Machine; Bob in the same org cannot bind an employee to it or read its files.
+	aliceBot := callRPC(t, h, aliceTok, "bot.create", map[string]any{"name": "Alice 助理", "runner_id": "auto:vm"})
+	if aliceBot.Error != nil {
+		t.Fatalf("alice bot.create(auto:vm) failed: %+v", aliceBot.Error)
 	}
-	var created protocol.SessionCreateResult
-	_ = json.Unmarshal(aliceSess.Result, &created)
-	metaResp := callRPC(t, h, aliceTok, "session.get", map[string]any{"session_id": created.SessionID})
-	var aliceMeta session.SessionMeta
-	_ = json.Unmarshal(metaResp.Result, &aliceMeta)
+	var created bot.Bot
+	_ = json.Unmarshal(aliceBot.Result, &created)
+	if !strings.HasPrefix(created.RunnerID, "vm-") {
+		t.Fatalf("expected Alice's employee on a vm-* machine, got %q", created.RunnerID)
+	}
 
-	bobSteal := callRPC(t, h, bobTok, "session.create", map[string]any{"runner_id": aliceMeta.RunnerID})
+	bobSteal := callRPC(t, h, bobTok, "bot.create", map[string]any{"name": "Bob 助理", "runner_id": created.RunnerID})
 	if bobSteal.Error == nil || bobSteal.Error.Code != CodeForbidden {
-		t.Fatalf("expected CodeForbidden when Bob binds Alice's Cloud VM %q, got %+v", aliceMeta.RunnerID, bobSteal.Error)
+		t.Fatalf("expected CodeForbidden when Bob binds Alice's Cloud VM %q, got %+v", created.RunnerID, bobSteal.Error)
 	}
-	bobFiles := callRPC(t, h, bobTok, "workspace.files", map[string]any{"runner_id": aliceMeta.RunnerID})
+	bobFiles := callRPC(t, h, bobTok, "workspace.files", map[string]any{"runner_id": created.RunnerID})
 	if bobFiles.Error == nil || bobFiles.Error.Code != CodeForbidden {
 		t.Fatalf("expected CodeForbidden when Bob inspects Alice's Cloud VM files, got %+v", bobFiles.Error)
 	}
 }
 
 func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "cluster_pods.db")
-	sharedStore, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sharedStore.Close()
+	db := cpTestSharedDB(t, "cluster_pods.db")
 
 	authn := tenant.NewAuthenticator("multi-pod-sandbox-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "alice", ExpUnix: exp})
 	bobTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "bob", ExpUnix: exp})
 
-	// Shared cluster RunnerDirectory (simulating Redis across Pod A and Pod B)
-	sharedDir := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	_ = sharedDir
-
 	buildPodHandler := func(podID string) http.Handler {
-		hub := runner.NewClusterHub("", runner.HubOptions{
-			PodID:         podID,
-			Authenticator: authn,
-		})
-		eng := office.MustNewEngine(sharedStore, hub, noopProvider{}, loop.Config{})
-		cp := NewAuthenticatedControlPlane(sharedStore, hub, eng, authn)
-		cp.Sandboxes = sandboxprovider.NewManager(
-			local.NewDriver("", t.TempDir()),
-			authn,
-			hub,
-			sandboxprovider.ManagerConfig{
-				ControlPlaneWSURL:   "ws://127.0.0.1:8787/ws/runner",
-				MaxSandboxesPerUser: 2,
-				IdleTTL:             15 * time.Minute,
-				WaitForRunnerOnline: false,
-			},
-		)
+		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
+		cp := cpTestPodCP(t, db, hub, authn)
+		cp.Sandboxes = cpTestSandboxes(t, authn, hub)
 		return cp.Handler()
 	}
 
 	podA := buildPodHandler("pod_a")
-	podB := buildPodHandler("pod_b") // Pod B has a completely empty in-memory `m.sandboxes` map!
+	podB := buildPodHandler("pod_b") // Pod B has an empty in-memory sandbox map.
 
-	// 1. Alice provisions a Cloud Sandbox VM on Pod A
+	// 1. Alice provisions a Cloud Sandbox VM on Pod A.
 	provResp := callRPC(t, podA, aliceTok, "sandbox.provision", map[string]any{})
 	if provResp.Error != nil {
 		t.Fatalf("podA sandbox.provision failed: %+v", provResp.Error)
@@ -430,22 +341,21 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 	var inst sandboxprovider.SandboxInstance
 	_ = json.Unmarshal(provResp.Result, &inst)
 
-	// 2. Alice accesses her VM on Pod B (`session.create` + `sandbox.list`) -> MUST SUCCEED via shared SQL!
-	podBSess := callRPC(t, podB, aliceTok, "session.create", map[string]any{"runner_id": inst.SandboxID})
-	if podBSess.Error != nil {
-		t.Fatalf("expected Alice allowed to bind her Cloud VM %s on peer Pod B, got %+v", inst.SandboxID, podBSess.Error)
+	// 2. Alice uses her VM on Pod B (bind an employee + `sandbox.list`) via shared SQL.
+	podBBot := callRPC(t, podB, aliceTok, "bot.create", map[string]any{"name": "Pod B 助理", "runner_id": inst.SandboxID})
+	if podBBot.Error != nil {
+		t.Fatalf("expected Alice allowed to bind her Cloud VM %s on peer Pod B, got %+v", inst.SandboxID, podBBot.Error)
 	}
-	podBList := callRPC(t, podB, aliceTok, "sandbox.list", map[string]any{})
 	var listed struct {
 		Sandboxes []sandboxprovider.SandboxInstance `json:"sandboxes"`
 	}
-	_ = json.Unmarshal(podBList.Result, &listed)
+	_ = json.Unmarshal(callRPC(t, podB, aliceTok, "sandbox.list", map[string]any{}).Result, &listed)
 	if len(listed.Sandboxes) != 1 || listed.Sandboxes[0].SandboxID != inst.SandboxID {
 		t.Fatalf("expected Pod B sandbox.list to return Alice's VM, got %+v", listed.Sandboxes)
 	}
 
-	// 3. Bob on Pod B is STILL forbidden from binding or releasing Alice's VM!
-	bobPodB := callRPC(t, podB, bobTok, "session.create", map[string]any{"runner_id": inst.SandboxID})
+	// 3. Bob on Pod B is still forbidden from binding or releasing Alice's VM.
+	bobPodB := callRPC(t, podB, bobTok, "bot.create", map[string]any{"name": "Bob 助理", "runner_id": inst.SandboxID})
 	if bobPodB.Error == nil || bobPodB.Error.Code != CodeForbidden {
 		t.Fatalf("expected Bob forbidden on Pod B, got %+v", bobPodB.Error)
 	}
@@ -454,7 +364,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 		t.Fatalf("expected Bob release forbidden on Pod B, got %+v", bobRelPodB.Error)
 	}
 
-	// 4. Simulate full Pod restart (`podC` with fresh Manager & Hub) -> Alice can still release her VM!
+	// 4. A restarted pod (fresh Manager & Hub) still lets Alice release her VM.
 	podC := buildPodHandler("pod_c_restarted")
 	relPodC := callRPC(t, podC, aliceTok, "sandbox.release", map[string]any{"sandbox_id": inst.SandboxID})
 	if relPodC.Error != nil {
@@ -463,12 +373,7 @@ func TestCrossPodAndRestartSandboxOwnershipAuthorization(t *testing.T) {
 }
 
 func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "oidc_cluster.db")
-	sharedStore, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sharedStore.Close()
+	db := cpTestSharedDB(t, "oidc_cluster.db")
 
 	const (
 		issuer       = "https://oidc.corp.internal"
@@ -517,8 +422,7 @@ func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 	authn := tenant.NewAuthenticator("cluster-shared-jwt-secret")
 	buildPod := func(podID, configuredRedirectURL string) http.Handler {
 		hub := runner.NewClusterHub("", runner.HubOptions{PodID: podID, Authenticator: authn})
-		eng := office.MustNewEngine(sharedStore, hub, noopProvider{}, loop.Config{})
-		cp := NewAuthenticatedControlPlane(sharedStore, hub, eng, authn)
+		cp := cpTestPodCP(t, db, hub, authn)
 		cp.OIDC = sso.NewOIDCProvider(sso.OIDCConfig{
 			ProviderName: "BotLite Internal OIDC",
 			IssuerURL:    issuer,
@@ -585,10 +489,4 @@ func TestCrossPodOIDCAndLegacyBotLiteCallbackCompatibility(t *testing.T) {
 	if got := autoLoc.Query().Get("redirect_uri"); got != "https://vbot.corp.internal/auth/callback" {
 		t.Fatalf("expected auto-derived redirect_uri https://vbot.corp.internal/auth/callback, got %q", got)
 	}
-}
-
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
 }

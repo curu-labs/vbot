@@ -4,19 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 // resolveTestHubDir returns the external sibling `vbot-hub` directory when present (local workspace & CI),
@@ -82,20 +79,12 @@ func resolveTestHubDir(t *testing.T) string {
 }
 
 func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "no_hub.sqlite")
-	store, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	authn := tenant.NewAuthenticator("no-hub-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, &scriptedProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("no-hub-vault-key"))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -150,13 +139,6 @@ func TestHubSync_UnconfiguredEmptyStartupAndBootstrapFallback(t *testing.T) {
 }
 
 func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "hot_hub.sqlite")
-	store, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	tmpHub := filepath.Join(t.TempDir(), "vbot-hub")
 	for _, sub := range []string{"bots", "skills", "mcp"} {
 		if err := os.MkdirAll(filepath.Join(tmpHub, sub), 0o755); err != nil {
@@ -214,8 +196,7 @@ func TestHubSync_LiveHotReloadAndAdminOverrideProtection(t *testing.T) {
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, &scriptedProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.AllowPrivateEndpoints = true
 	cp.SetVault(ecosystem.NewVault("hot-hub-vault-key"))
 	cp.HubDir = tmpHub

@@ -3,36 +3,25 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "admin_panel.sqlite")
-	store, err := sessionsqlite.Open(dbPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	authn := tenant.NewAuthenticator("admin-panel-secret")
 	exp := time.Now().Add(time.Hour).Unix()
 	adminTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "admin_root", ExpUnix: exp})
 	aliceTok, _ := authn.SignToken(tenant.Principal{OrgID: "org_acme", UserID: "user_alice", ExpUnix: exp})
 
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	eng := office.MustNewEngine(store, hub, &scriptedProvider{}, loop.Config{})
-	cp := NewAuthenticatedControlPlane(store, hub, eng, authn)
+	cp := newTestCP(t, noopProvider{}, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("admin-panel-vault-key"))
 	cp.HubDir = resolveTestHubDir(t)
 	if _, err := cp.SyncHub(context.Background(), true); err != nil {
@@ -66,6 +55,18 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 		t.Fatalf("expected deleting non-disabled user to be rejected")
 	}
 
+	// Alice and the admin each have an employee session.
+	ctx := context.Background()
+	st := cp.Agent.Store()
+	aliceSess, err := st.CreateSession(ctx, agent.Session{OrgID: "org_acme", UserID: "user_alice", BotID: "bot_alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSess, err := st.CreateSession(ctx, agent.Session{OrgID: "org_acme", UserID: "admin_root", BotID: "bot_admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// Disable Alice, then permanently delete Alice -> all Alice's Bots and sessions are cleaned up.
 	disResp := callRPC(t, handler, adminTok, "admin.users.update", map[string]any{
 		"org_id":   "org_acme",
@@ -81,6 +82,15 @@ func TestAdminPanel_UserLifecycle_Apps_Bots_AndSkills(t *testing.T) {
 	})
 	if delResp.Error != nil {
 		t.Fatalf("delete disabled user failed: %+v", delResp.Error)
+	}
+	if left, err := st.ListSessions(ctx, "org_acme", "user_alice", 500); err != nil || len(left) != 0 {
+		t.Fatalf("expected all of user_alice's sessions deleted, got %+v err=%v", left, err)
+	}
+	if _, err := st.GetSession(ctx, aliceSess.SessionID); err == nil {
+		t.Fatalf("expected alice session %s to be gone", aliceSess.SessionID)
+	}
+	if _, err := st.GetSession(ctx, adminSess.SessionID); err != nil {
+		t.Fatalf("admin session must survive deleting another user: %v", err)
 	}
 	ovResp := callRPC(t, handler, adminTok, "admin.overview", map[string]any{})
 	if ovResp.Error != nil {

@@ -5,22 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/curu-labs/vbot-controld/control/office"
-	sessionsqlite "github.com/curu-labs/vbot-controld/control/storage/sqlite"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/llm"
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vbot-controld/control/bot"
 	"github.com/curu-labs/vbot-controld/control/ecosystem"
 	"github.com/curu-labs/vbot-controld/control/vcodercloud"
+	"github.com/curu-labs/vbot-controld/internal/agent"
+	"github.com/curu-labs/vbot-controld/internal/llm"
+	"github.com/curu-labs/vbot-controld/internal/runner"
+	"github.com/curu-labs/vbot-controld/internal/tenant"
 )
 
 type memVCoderTripper struct {
@@ -45,18 +43,11 @@ func (m *noopOfficeLLM) StreamTurn(_ context.Context, _ llm.StreamRequest, _ llm
 	}, nil
 }
 
-func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t *testing.T) {
-	st, err := sessionsqlite.Open(filepath.Join(t.TempDir(), "vbot_office.sqlite"), nil)
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	defer st.Close()
-
+func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_BackgroundTaskToInbox(t *testing.T) {
 	authn := tenant.NewAuthenticator("vbot-secret")
 	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
 	mockModel := &noopOfficeLLM{}
-	eng := office.MustNewEngine(st, hub, mockModel, loop.Config{})
-	cp := NewAuthenticatedControlPlane(st, hub, eng, authn)
+	cp := newTestCP(t, mockModel, hub, nil, authn)
 	cp.SetVault(ecosystem.NewVault("vault-master-32-byte-seed"))
 	cp.TrustedCoderURL = "http://coder.coder.svc.cluster.local"
 	cp.VCoderCloudURL = "http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788"
@@ -180,7 +171,8 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t 
 		t.Fatalf("expected dev-main workspace, got %s", string(wsJSON))
 	}
 
-	// 3. Dispatch coding task via `vcoder_task_dispatch` tool & register `wait_for(event="vcoder_task")`
+	// 3. Dispatch a coding task via the `vcoder_task_dispatch` tool: it is tracked as a
+	// background task of kind "vcoder" (R2) instead of blocking the loop.
 	dispArgs, _ := json.Marshal(map[string]any{
 		"workspace_name": "dev-main",
 		"repo_path":      "workspace/order-svc",
@@ -188,24 +180,77 @@ func TestVCoderCloudBridge_CoderVaultAuth_TaskDispatch_AndZeroGoroutineWakeup(t 
 		"prompt":         "Diagnose and fix intermittent 502 timeout in order handler",
 	})
 	prof := office.BotRuntimeProfile{BotID: chief.BotID, Name: chief.Name, Role: chief.Role}
-	handled, out, isErr, _, _, err := cp.executeVCoderCloudTool(ctx, alice, chief.SessionID, prof, office.ToolVCoderTaskDispatch, dispArgs)
+	handled, out, isErr, _, err := cp.executeVCoderCloudTool(ctx, alice, chief.SessionID, prof, office.ToolVCoderTaskDispatch, dispArgs)
 	if !handled || isErr || err != nil || !strings.Contains(out, "vct_order_99") {
 		t.Fatalf("executeVCoderCloudTool failed: handled=%v isErr=%v err=%v out=%s", handled, isErr, err, out)
 	}
 
-	if _, err := cp.RegisterWakeup(ctx, chief.SessionID, "vcoder_task", "vct_order_99", 60, "汇报 PR #42 给用户", "修 502 Bug"); err != nil {
-		t.Fatalf("RegisterWakeup vcoder_task: %v", err)
+	st := cp.Agent.Store()
+	vcoderTask := func() agent.Task {
+		t.Helper()
+		tasks, err := st.ListTasks(ctx, chief.SessionID, 20)
+		if err != nil {
+			t.Fatalf("ListTasks: %v", err)
+		}
+		var found []agent.Task
+		for _, tk := range tasks {
+			if tk.Kind == taskKindVCoder {
+				found = append(found, tk)
+			}
+		}
+		if len(found) != 1 || found[0].RemoteID != "vct_order_99" {
+			t.Fatalf("expected exactly one vcoder background task for vct_order_99, got %+v", tasks)
+		}
+		return found[0]
+	}
+	if tk := vcoderTask(); tk.Status != "running" {
+		t.Fatalf("expected dispatched vcoder task to be running, got %+v", tk)
 	}
 
-	// Task still running -> scheduler tick must NOT wake Chief Bot early
+	// Task still running -> a tick polls it but delivers nothing and does not wake the employee.
 	if fired := cp.TickScheduler(ctx, time.Now()); fired != 0 {
-		t.Fatalf("expected 0 wakeups fired while vcoder task still running, got %d", fired)
+		t.Fatalf("expected no routines fired, got %d", fired)
+	}
+	if tk := vcoderTask(); tk.Status != "running" {
+		t.Fatalf("expected vcoder task still running after tick, got %+v", tk)
+	}
+	if pending, _ := st.PendingInbox(ctx, chief.SessionID); len(pending) != 0 {
+		t.Fatalf("expected empty inbox while vcoder task runs, got %+v", pending)
+	}
+	if n := mockModel.calls.Load(); n != 0 {
+		t.Fatalf("expected the employee to stay asleep while the task runs, model called %d times", n)
 	}
 
-	// Task finishes in vcoder-cloud -> next scheduler tick wakes Chief Bot automatically!
+	// Task finishes in vcoder-cloud -> next tick finishes the background task and
+	// delivers a task_done inbox item that wakes the employee.
 	taskDone.Store(true)
-	if fired := cp.TickScheduler(ctx, time.Now()); fired != 1 {
-		t.Fatalf("expected 1 wakeup fired upon vcoder_task completion, got %d", fired)
+	cp.Agent.Tick(ctx, time.Now())
+	tk := vcoderTask()
+	if tk.Status != "done" || !strings.Contains(tk.Result, "https://github.com/curu-labs/order-svc/pull/42") {
+		t.Fatalf("expected vcoder task done with PR link, got %+v", tk)
+	}
+	waitFor(t, "employee woken by task_done", func() bool { return mockModel.calls.Load() > 0 })
+	waitSessionIdle(t, cp, chief.SessionID)
+	events, err := st.ListEventsSince(ctx, chief.SessionID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawFinished := false
+	for _, ev := range events {
+		if ev.Kind == "task_finished" {
+			sawFinished = true
+		}
+	}
+	if !sawFinished {
+		t.Fatalf("expected a task_finished event, got %+v", events)
+	}
+
+	// A later tick must not report the same task again.
+	calls := mockModel.calls.Load()
+	cp.Agent.Tick(ctx, time.Now())
+	waitSessionIdle(t, cp, chief.SessionID)
+	if n := mockModel.calls.Load(); n != calls {
+		t.Fatalf("expected no duplicate task_done wakeup, model calls %d -> %d", calls, n)
 	}
 
 	// 4. Verify cross-tenant schedule overwrite IDOR protection (`P0` security regression guard)
