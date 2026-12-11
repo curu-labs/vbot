@@ -1174,6 +1174,15 @@ func (cp *ControlPlane) dispatchClientMethod(ctx context.Context, caller tenant.
 				return nil, mapDomainError(err)
 			}
 		}
+		var alwaysAllow struct {
+			AlwaysAllowTool bool `json:"always_allow_tool"`
+		}
+		_ = json.Unmarshal(params, &alwaysAllow)
+		if alwaysAllow.AlwaysAllowTool && p.Decision != protocol.ApprovalDeny {
+			if err := cp.persistMcpToolAllow(ctx, caller, p.ApprovalID); err != nil {
+				return nil, mapDomainError(err)
+			}
+		}
 		if err := cp.Engine.RespondApproval(ctx, p); err != nil {
 			return nil, mapDomainError(err)
 		}

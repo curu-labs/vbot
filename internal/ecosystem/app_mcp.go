@@ -147,6 +147,7 @@ type ResolvedMcpRoute struct {
 	ServerSlug   string
 	ServerName   string
 	RemoteTool   string
+	Description  string // the remote tool's own description, shown on the approval card
 	Write        bool
 	Mode         string // allow | ask
 }
@@ -930,6 +931,7 @@ func (s *AppStore) ResolveBotMcpTools(ctx context.Context, caller tenant.Princip
 				ServerSlug:   conn.Slug,
 				ServerName:   conn.Name,
 				RemoteTool:   t.Name,
+				Description:  t.Description,
 				Write:        !t.ReadOnlyHint,
 				Mode:         mode,
 			}
