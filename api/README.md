@@ -316,7 +316,7 @@ export interface DeviceView {
 
 | `kind` | 持久化 | 主视图消费方 | `payload` 契约 |
 | :--- | :---: | :--- | :--- |
-| `message_delta` | 瞬态（仅总线） | 主聊天框（流式气泡） | `{ message_id: string, delta: string }` —— 模型正在调用 `send(to="user")` 时流式解析出的正文增量；同一 `message_id` 的增量按到达顺序拼接为草稿。若该轮结束（`turn_completed` / `turn_failed` / `turn_cancelled`）仍未收到同 id 的 `message`（如发送失败），客户端丢弃该草稿 |
+| `message_delta` | 瞬态（仅总线） | 主聊天框（流式气泡） | `{ message_id: string, delta: string }` —— 模型正在调用 `send(recipient="user")` 时流式解析出的正文增量；同一 `message_id` 的增量按到达顺序拼接为草稿。若该轮结束（`turn_completed` / `turn_failed` / `turn_cancelled`）仍未收到同 id 的 `message`（如发送失败），客户端丢弃该草稿 |
 | `message` | 持久 | 主聊天框（收口/新增气泡） | `{ id: string, inbox_id?: string, direction: "in" \| "out", peer: string, peer_name?: string, text: string, attachments?: AttachmentView[], created_at_ms: number }` —— `direction="out"` 且 `peer="user"` 时，`id` 与前置 `message_delta.message_id` 相同，客户端据此将流式草稿收口为正式气泡 |
 | `activity` | 瞬态（仅总线） | 底部一行状态条 | `{ turn_id: string, step?: string, phase: "working" \| "waiting_approval" \| "waiting_question" \| "waiting_takeover" \| "idle" }` |
 | `turn_started` | 持久 | 会话运行态 | `{ turn_id: string }` |

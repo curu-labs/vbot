@@ -168,7 +168,7 @@ func lastUserText(req llm.StreamRequest) string {
 
 func TestSendRepliesAndSleeps(t *testing.T) {
 	h := newHarness(t, Config{},
-		toolStep(call(ToolSend, `{"to":"user","text":"收到，马上处理"}`)),
+		toolStep(call(ToolSend, `{"recipient":"user","text":"收到，马上处理"}`)),
 		textStep("done thinking"),
 	)
 	h.say("帮我看下日程")
@@ -203,7 +203,7 @@ func TestNudgesWhenHumanUnanswered(t *testing.T) {
 		textStep("I'll just think"),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			nudge = lastUserText(req)
-			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"to":"user","text":"好的"}`)}}, nil
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"recipient":"user","text":"好的"}`)}}, nil
 		},
 		textStep("ok"),
 	)
@@ -368,7 +368,7 @@ func TestRemindMeDeliversLater(t *testing.T) {
 
 func TestSendToColleagueAndHopLimit(t *testing.T) {
 	h := newHarness(t, Config{MaxBotHops: 2},
-		toolStep(call(ToolSend, `{"to":"小研","text":"帮我查下竞品"}`)),
+		toolStep(call(ToolSend, `{"recipient":"小研","text":"帮我查下竞品"}`)),
 		textStep("wait"),
 	)
 	ctx := context.Background()

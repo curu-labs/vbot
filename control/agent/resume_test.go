@@ -68,7 +68,7 @@ func TestFailedRunResumesFromStream(t *testing.T) {
 		failStep("model down"),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			seen = lastUserText(req)
-			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"to":"user","text":"查好了"}`)}}, nil
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"recipient":"user","text":"查好了"}`)}}, nil
 		},
 	)
 	h.say("帮我查一下库存")
@@ -111,7 +111,7 @@ func TestUncommittedClaimIsDeliveredAgain(t *testing.T) {
 	h := newHarness(t, Config{},
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			seen = lastUserText(req)
-			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"to":"user","text":"收到"}`)}}, nil
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"recipient":"user","text":"收到"}`)}}, nil
 		},
 	)
 	ctx := context.Background()
@@ -154,7 +154,7 @@ func TestCommittedInputResumesAfterCrash(t *testing.T) {
 		textStep("先想一想"),
 		func(req llm.StreamRequest) (llm.StreamResult, error) {
 			nudged = lastUserText(req)
-			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"to":"user","text":"在处理了"}`)}}, nil
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{call(ToolSend, `{"recipient":"user","text":"在处理了"}`)}}, nil
 		},
 	)
 	ctx := context.Background()

@@ -62,19 +62,23 @@ func TestSendStreamerFollowsRecipient(t *testing.T) {
 		return b.String()
 	}
 
-	s, out := feed(ToolSend, `{"to":"us`, `er","te`, `xt":"你`, `好`, `！"}`)
+	s, out := feed(ToolSend, `{"recipient":"us`, `er","te`, `xt":"你`, `好`, `！"}`)
 	if len(out) < 2 || joined(out) != "你好！" || s.messageID(3) != out[0].id || s.messageID(9) != "" {
 		t.Fatalf("to user: %+v", out)
 	}
 	// Text before the recipient waits for it, then flushes.
-	_, out = feed(ToolSend, `{"text":"先`, `说","to":"user"}`)
+	_, out = feed(ToolSend, `{"text":"先`, `说","recipient":"user"}`)
 	if len(out) != 1 || out[0].delta != "先说" {
 		t.Fatalf("text first: %+v", out)
 	}
 	// A message to a colleague is not shown as the user's draft.
-	s, out = feed(ToolSend, `{"to":"小王","text":"帮个忙"}`)
+	s, out = feed(ToolSend, `{"recipient":"小王","text":"帮个忙"}`)
 	if len(out) != 0 || s.messageID(3) != "" {
 		t.Fatalf("to colleague: %+v", out)
+	}
+	// An older call naming the recipient "to" still streams.
+	if _, out = feed(ToolSend, `{"to":"user","te`, `xt":"旧"}`); joined(out) != "旧" {
+		t.Fatalf("legacy to: %+v", out)
 	}
 	// Other tools never stream.
 	if _, out = feed("notes_update", `{"to":"user","text":"x"}`); len(out) != 0 {
@@ -84,7 +88,7 @@ func TestSendStreamerFollowsRecipient(t *testing.T) {
 
 func TestSendStreamsDeltasUnderFinalMessageID(t *testing.T) {
 	const text = "好的，我来查一下 😀 \"库存\"。"
-	h := newHarness(t, Config{}, toolStep(call(ToolSend, `{"to":"user","text":`+mustJSON(t, text)+`}`)))
+	h := newHarness(t, Config{}, toolStep(call(ToolSend, `{"recipient":"user","text":`+mustJSON(t, text)+`}`)))
 	events, unsubscribe := h.rt.Store().SubscribeEvents(h.sess.SessionID)
 	defer unsubscribe()
 
@@ -154,9 +158,13 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestRecipientFirst(t *testing.T) {
+	// An older call is renamed and reordered.
 	got := string(recipientFirst(json.RawMessage(`{"text":"hi \"x\"","to":"user","attachments":[1]}`)))
-	if got != `{"to":"user","attachments":[1],"text":"hi \"x\""}` {
+	if got != `{"recipient":"user","attachments":[1],"text":"hi \"x\""}` {
 		t.Fatalf("got %s", got)
+	}
+	if got := string(recipientFirst(json.RawMessage(`{"text":"t","recipient":"小王"}`))); got != `{"recipient":"小王","text":"t"}` {
+		t.Fatalf("recipient: %s", got)
 	}
 	if got := string(recipientFirst(json.RawMessage(`{"text":"no recipient"}`))); got != `{"text":"no recipient"}` {
 		t.Fatalf("without to: %s", got)

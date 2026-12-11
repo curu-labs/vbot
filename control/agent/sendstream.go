@@ -12,7 +12,7 @@ import (
 	"github.com/curu-labs/vbot-controld/control/llm"
 )
 
-// Streaming send: while the model streams a send(to="user", text=…) call, the
+// Streaming send: while the model streams a send(recipient="user", text=…) call, the
 // text is decoded from the partial JSON arguments and shown to the user as
 // message_delta events. The message id is chosen when streaming starts and is
 // the id of the final message, so the client can close its draft (C2 §4).
@@ -46,7 +46,10 @@ func (s *sendStreamer) onDelta(d llm.ToolInputDelta) {
 		return
 	}
 	fields := partialStrings(dr.raw.String())
-	to, ok := fields["to"]
+	to, ok := fields["recipient"]
+	if !ok {
+		to, ok = fields["to"] // older calls
+	}
 	if !ok || !to.complete {
 		return // the recipient decides whether the text is for the user
 	}
@@ -73,24 +76,33 @@ func (s *sendStreamer) messageID(index int) string {
 	return ""
 }
 
-// recipientFirst rewrites past send arguments with "to" first. The model
-// copies the key order of its earlier calls, and a send streams only once its
-// recipient is known, so history must not teach it to write the text first.
+// recipientFirst rewrites past send arguments as {"recipient": …, …}: it
+// renames the older "to" and puts the recipient first. The model copies its
+// earlier calls, and a send streams only once its recipient is known. The
+// name "recipient" also sorts before "text", so gateways that re-serialize
+// arguments with sorted keys keep that order.
 func recipientFirst(input json.RawMessage) json.RawMessage {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(input, &fields) != nil || fields["to"] == nil {
+	if json.Unmarshal(input, &fields) != nil {
+		return input
+	}
+	recipient := fields["recipient"]
+	if recipient == nil {
+		recipient = fields["to"]
+	}
+	if recipient == nil {
 		return input
 	}
 	keys := make([]string, 0, len(fields))
 	for k := range fields {
-		if k != "to" {
+		if k != "to" && k != "recipient" {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
 	var b bytes.Buffer
-	b.WriteString(`{"to":`)
-	b.Write(fields["to"])
+	b.WriteString(`{"recipient":`)
+	b.Write(recipient)
 	for _, k := range keys {
 		kj, _ := json.Marshal(k)
 		b.WriteByte(',')
