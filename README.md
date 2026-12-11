@@ -7,14 +7,15 @@
 
 `vbot-controld` 承载常驻 AI 同事的会话循环（Agent Loop）、SSO 登录与租户鉴权、双层记忆、统一待办收件箱（Pending Hub）、周期与事件自唤醒调度、跨同事防环委派、AES-256-GCM 凭据金库、飞书渠道以及外部 MCP 连接；桌面客户端统一由独立仓库 **[`vbot-app`](https://github.com/curu-labs/vbot-app)** 提供，仓库级软件工程任务可委托 **[`vcoder-cloud`](https://github.com/curu-labs/vcoder-cloud)**（依托 K8s Coder）执行。
 
-数字员工运行时（`internal/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vcoder-runner` 执行器来自 **[`agent-core`](https://github.com/curu-labs/agent-core)**。
+数字员工运行时（`control/agent`：一个员工 = 一个单线程循环 + 收件箱 + 笔记 + 一台电脑，见 [设计](docs/design/digital-employee.md)）在本仓实现；`vcoder-runner` 执行器来自 **[`agent-core`](https://github.com/curu-labs/agent-core)**。
 
 ## 目录结构
 
 本仓库为开源纯 Go 项目，按三大服务领域划分顶层包（不使用 `internal/`，支持外部复用与扩展），保持高内聚、单向低耦合：
 
-- **`control/`（Bot 与用户管理）**：账号鉴权与企业 OIDC（`sso`）、Bot 生命周期/记忆/技能/调度/市场（`bot`）、办公提示词与工具解析（`office`）、跨同事防环委派（`delegate`）、飞书渠道（`channel`）、凭据金库与 MCP/BYOK 生态（`ecosystem`）、GitHub/Gitea PR 评审（`gitforge`）、人工接管租约（`takeover`）、`vcoder-cloud` 远端桥接（`vcodercloud`）、SQL/Redis 存储（`storage`）及 HTTP/JSON-RPC 控制面编排（`server`）。
-- **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面反向依赖。
+- **`control/`（Bot 与用户管理）**：HTTP/WS/JSON-RPC 控制面编排（`transport`）、C2 客户端契约镜像（`api`）、数字员工运行时与办公提示词/联网搜索（`agent`、`agent/office`、`agent/websearch`）、模型网关（`llm`）、审批策略（`policy`）、Runner Hub 与协议（`runner`、`runner/protocol`）、企业 OIDC（`identity/sso`）、岗位/记忆/技能/调度/市场（`bot`）、远程桌面接管（`devices`）、飞书/GitForge/SSRF 防护（`connectors/{channel,gitforge,ssrf}`）、MCP/OAuth 目录/BYOK/本地账号（`ecosystem`）、凭据金库（`vault`）、`vcoder-cloud` 远端桥接（`vcoder`）及跨 Pod 总线与 SQL/Redis 存储（`storage`）。
+- **`tenant/`**：租户主体与 JWT 鉴权原语，控制面与沙箱供应商共用的无依赖叶子包。
+- **`sandbox/`（Bot 和用户沙箱环境）**：持久办公沙箱内的桌面与应用环境服务（`package sandbox`，含每 Bot 独立 Xvnc + XFCE 远程桌面生命周期、CDP 浏览器控制及后续沙箱内应用扩展），零控制面依赖。
 - **`sandbox-provider/`（沙箱环境供应商）**：沙箱池契约、多租户配额与休眠唤醒状态机（`package sandboxprovider`），以及三种解耦的计算后端实现：独立宿主机 Docker/Podman 容器供给服务与客户端（`sandbox-provider/docker`）、Kubernetes Pod + 持久 PVC 驱动（`sandbox-provider/kubernetes`）、本地子进程开发驱动（`sandbox-provider/local`）。
 
 ## 二进制入口（`cmd/`）

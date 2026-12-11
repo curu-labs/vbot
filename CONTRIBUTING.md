@@ -17,9 +17,9 @@ Use the checks below to validate your changes before submitting a pull request.
 
 Before submitting changes, make sure your code respects VBot's core boundaries (see [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for full details):
 
-1. **Zero-Secret Sandbox**: Never pass plaintext LLM API keys, GitHub/Gitea PATs, or MCP tokens into `vcoder-runner` environments or tool outputs. All secrets must stay encrypted inside the control plane (`control/ecosystem.Vault`).
+1. **Zero-Secret Sandbox**: Never pass plaintext LLM API keys, GitHub/Gitea PATs, or MCP tokens into `vcoder-runner` environments or tool outputs. All secrets must stay encrypted inside the control plane (`control/vault`).
 2. **Stateless Multi-Pod Control Plane**: Do not store cross-request coordination state solely in process memory inside `controld`; persist inboxes, pending actions, background tasks and schedules in SQL / Redis so horizontal scaling works out of the box.
-3. **The digital-employee runtime lives here**: `internal/agent` (one loop + inbox + notes + computer per employee, see [`docs/design/digital-employee.md`](docs/design/digital-employee.md)). Only the Rust `vcoder-runner` comes from [`agent-core`](https://github.com/curu-labs/agent-core); its version is pinned in `.github/workflows/ci.yml`.
+3. **The digital-employee runtime lives here**: `control/agent` (one loop + inbox + notes + computer per employee, see [`docs/design/digital-employee.md`](docs/design/digital-employee.md)). Only the Rust `vcoder-runner` comes from [`agent-core`](https://github.com/curu-labs/agent-core); its version is pinned in `.github/workflows/ci.yml`.
 4. **Contract-First RPC**: Any change to JSON-RPC frames or event payloads between Client, Control Plane, and Runner must stay compatible with `specs/agent-rpc/` in agent-core and maintain backward compatibility.
 
 ## Pre-Submission Checklist

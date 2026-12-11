@@ -70,7 +70,7 @@
 2. **污点强制升级（Taint）**：本轮消费过 `taint=true` 的收件箱消息（如网页/搜索后台任务结果、已批外部操作返回、被污染同事发来的消息）或本步读取过不可信外部内容后，一切外部动作（`EffectExternal`）、连接器写操作、对外/跨同事 `send` 及“我的电脑”`local__*` 写/执行动作**一律强制需要人工审批**（入职授权与设备 `edit/all` 均不得豁免）。
 3. **入职授权**：`bot_authorizations(org_id, user_id, bot_id, action_kind, scope)` 范围内的动作，在非污点态下免审执行。连接器与服务工具显式声明可授权的 `(action_kind, scope)`。
 4. **设备 4 档授权（“我的电脑”）**：`local__*` 工具按设备表 `never / ask / edit / all`（默认 `ask`）加审批卡勾选的细粒度设备规则判定；主工作区固定留在云端办公电脑。
-5. **浏览器受控通道**：云电脑内 `browser_*` 工具由控制面经正式协议请求 `vm-browserd`，纳入 `Effect` 门禁与 `taint=true` 标记，**严禁拼装 `Bash + curl` 绕过审批**。
+5. **浏览器受控通道**：云电脑内 `browser_*` 工具由控制面经正式协议请求 `sandboxd`，纳入 `Effect` 门禁与 `taint=true` 标记，**严禁拼装 `Bash + curl` 绕过审批**。
 6. **控制面 Fail-closed 基线**：缺失 JWT Secret 或 Vault KEK 启动即报错退出（移除空密钥默认放行与明文 `Bearer org:user` 后门）；JWT、Vault KEK、OIDC/OAuth State 三密钥物理分离；CORS 与 WS `CheckOrigin` 强制白名单，废除 URL `?token=` 传参；派单 `vcoder-cloud` 不得在请求体明文落库驻留用户长期密钥。
 
 ## 5. 同事与租户护栏
@@ -98,7 +98,7 @@
 
 ## 8. 存储、版本化迁移与多 Pod 调度
 
-所有数据库表统一纳入 `internal/storage/migrations/` 版本化 SQL 管理（生产环境强制 Postgres，单机开发 SQLite 共用迁移；**禁止各业务包散装 `CREATE TABLE IF NOT EXISTS`**，并提供旧 `sessions / entries / bots` 历史对话平滑迁移脚本）：
+所有数据库表统一纳入 `control/storage/migrations/` 版本化 SQL 管理（生产环境强制 Postgres，单机开发 SQLite 共用迁移；**禁止各业务包散装 `CREATE TABLE IF NOT EXISTS`**，并提供旧 `sessions / entries / bots` 历史对话平滑迁移脚本）：
 
 | 表 | 作用 | 关键字段与约束 |
 |----|------|----------------|
@@ -133,10 +133,10 @@
 
 | 阶段 | 内容 | 合入与验收门禁 |
 |------|------|----------------|
-| **P0 安全与迁移底座** | Fail-closed 鉴权与三密钥分离、Origin/CORS 白名单与去 `?token=`、`internal/storage/migrations` 版本化 SQL（含旧会话迁移）、持久化 `jobs` 与 `desktop_takeovers` 消除 `ControlPlane` 进程内状态 | 空密钥启动必败；多 Pod 并发记忆整理与接管互斥测试全绿 |
+| **P0 安全与迁移底座** | Fail-closed 鉴权与三密钥分离、Origin/CORS 白名单与去 `?token=`、`control/storage/migrations` 版本化 SQL（含旧会话迁移）、持久化 `jobs` 与 `desktop_takeovers` 消除 `ControlPlane` 进程内状态 | 空密钥启动必败；多 Pod 并发记忆整理与接管互斥测试全绿 |
 | **P1 跨服务契约与 Webhook** | `vcoder-cloud` 接入 `/webhooks/vcoder` HMAC 推送入收件箱（区分 `awaiting_*` 中间态与终态，兜底探活加 `poll_claim_until_ms` 租约）；移除 `swe_propose_pr` 与 `worktree.*` | 研发派单等审批不断联、N 副本零重复轮询 |
 | **P2-A 运行时可靠性闭环** | 两阶段收件箱（`processing → consumed` + DB 退避）、`send` 流式 `message_delta` + `attachments` + 污点传递门禁、Runner 托管可跨 Pod 取消的后台任务、三态门禁（批准前唤醒机器+执行锁+`precondition_hash`、补齐 `AskUserQuestion`、`takeover.release` 专属解锁）、`compact` 模型滑窗整理（防孤立 `tool_result`、扣减 Schema 预算、`notes_version` CAS、`history(include_stream=true)`）、首席 `colleague_notes_read`、员工工作区子目录隔离、恢复租户并发/TPM 限流 | `go test -count=1 -race ./...` 及休眠后批准、崩溃恢复、滑窗边界、污点传染 E2E 全绿 |
-| **P2-B 授权与客户端/岗位库同步** | `bot_authorizations` 入职授权、`local__*` 连接器与设备 4 档授权（默认 `ask`，废除暂行 `all`）、`browser_*` 直通 `vm-browserd`；**同步升级 `vbot-app`（C1 权威 spec + C2 事件流适配）与 `vbot-hub`（C5 全量岗位/技能迁移至新原语）** | **跨仓合入门禁**：`vbot-controld`、`vbot-app`、`vbot-hub` 三仓联调通过后方可合入主干 |
+| **P2-B 授权与客户端/岗位库同步** | `bot_authorizations` 入职授权、`local__*` 连接器与设备 4 档授权（默认 `ask`，废除暂行 `all`）、`browser_*` 直通 `sandboxd`；**同步升级 `vbot-app`（C1 权威 spec + C2 事件流适配）与 `vbot-hub`（C5 全量岗位/技能迁移至新原语）** | **跨仓合入门禁**：`vbot-controld`、`vbot-app`、`vbot-hub` 三仓联调通过后方可合入主干 |
 
 ## 11. 不做
 
